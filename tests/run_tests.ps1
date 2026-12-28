@@ -15,13 +15,16 @@ foreach ($Arch in @("x64", "x86")) {
     Write-Host "`n=== 2. Testing CoMac ($Arch) ===" -ForegroundColor Cyan
 
     $verOut = & $Comac --version
-    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.4\.0") { throw "$Arch --version failed: $verOut" }
+    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.5\.0") { throw "$Arch --version failed: $verOut" }
 
     & $Comac --sim --headless info
     if ($LASTEXITCODE -ne 0) { throw "$Arch info failed" }
 
     $inspOut = (& $Comac inspect (Join-Path $Fixtures "CoMacDemo.app")) -join "`n"
     if ($LASTEXITCODE -ne 0 -or $inspOut -notmatch "Universal/Fat Binary") { throw "$Arch inspect failed" }
+
+    $auditOut = (& $Comac audit (Join-Path $Fixtures "CoMacDemo.app")) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $auditOut -notmatch "READY TO RUN") { throw "$Arch audit failed: $auditOut" }
 
     & $Comac --sim --headless selftest
     if ($LASTEXITCODE -ne 0) { throw "$Arch selftest failed" }
