@@ -268,6 +268,20 @@ typedef struct dylib_command {
     dylib_info_t dylib;
 } dylib_command_t;
 
+typedef struct rpath_command {
+    cm_u32 cmd;        /* LC_RPATH */
+    cm_u32 cmdsize;
+    cm_u32 path_offset;
+} rpath_command_t;
+
+#define EXPORT_SYMBOL_FLAGS_KIND_MASK         0x03u
+#define EXPORT_SYMBOL_FLAGS_KIND_REGULAR      0x00u
+#define EXPORT_SYMBOL_FLAGS_KIND_THREAD_LOCAL 0x01u
+#define EXPORT_SYMBOL_FLAGS_KIND_ABSOLUTE     0x02u
+#define EXPORT_SYMBOL_FLAGS_WEAK_DEFINITION   0x04u
+#define EXPORT_SYMBOL_FLAGS_REEXPORT          0x08u
+#define EXPORT_SYMBOL_FLAGS_STUB_AND_RESOLVER 0x10u
+
 typedef struct symtab_command {
     cm_u32 cmd;        /* LC_SYMTAB */
     cm_u32 cmdsize;

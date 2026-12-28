@@ -890,16 +890,62 @@ cm_i32 darwin_pthread_setspecific(cm_u32 key, const void *val) {
     return TlsSetValue((DWORD)key, (LPVOID)val) ? 0 : DARWIN_EINVAL;
 }
 
-/* ==================== dlopen / stack protector ==================== */
+/* ==================== dlopen / dlsym / stack protector ==================== */
+
+static char g_dlerror_msg[256] = {0};
 
 void *darwin_dlopen(const char *path, cm_i32 mode) {
-    (void)path; (void)mode;
-    return (void *)(cm_usize)1;
+    (void)mode;
+    g_dlerror_msg[0] = '\0';
+    if (!path || !path[0]) return (void *)(cm_usize)1; /* RTLD_DEFAULT handle */
+    if (strncmp(path, "/System/Library/", 16) == 0 || strncmp(path, "/usr/lib/", 9) == 0) {
+        return (void *)(cm_usize)1; /* Built-in CoMac system framework */
+    }
+    if (g_coxnu) {
+        const char *loader = (g_coxnu->active_image && g_coxnu->active_image->exec_path[0])
+                                 ? g_coxnu->active_image->exec_path
+                                 : NULL;
+        coxnu_image_t *img = coxnu_dlopen(g_coxnu, path, loader);
+        if (img) {
+            /* Run static initializers for dynamically opened dylib immediately */
+            if (!img->inits_run) {
+                img->inits_run = 1;
+                char *dummy_argv[2] = { "dlopen", NULL };
+                char *dummy_env[1]  = { NULL };
+                char *dummy_app[1]  = { NULL };
+                for (cm_u32 i = 0; i < img->init_func_count; ++i) {
+                    if (img->init_funcs[i]) {
+                        comac_enter_macho_main(img->init_funcs[i], 1, dummy_argv, dummy_env, dummy_app);
+                    }
+                }
+            }
+            return (void *)img;
+        }
+    }
+    snprintf(g_dlerror_msg, sizeof(g_dlerror_msg), "dlopen(%s): image not found", path);
+    return NULL;
 }
 
 void *darwin_dlsym(void *handle, const char *symbol) {
-    (void)handle;
-    if (!g_coxnu || !g_coxnu->resolve_sym || !symbol) return NULL;
+    if (!g_coxnu || !symbol) return NULL;
+    g_dlerror_msg[0] = '\0';
+    /* Check specific guest dylib handle first if valid */
+    if (handle && handle != (void *)(cm_usize)1 && handle != (void *)(cm_isize)-2 &&
+        handle != (void *)(cm_isize)-1) {
+        for (cm_u32 i = 0; i < g_coxnu->loaded_image_count; ++i) {
+            if (g_coxnu->loaded_images[i] == (coxnu_image_t *)handle) {
+                void *p = coxnu_dlsym(g_coxnu, (const coxnu_image_t *)handle, symbol);
+                if (p) return p;
+                break;
+            }
+        }
+    }
+    /* Global guest dylib exports */
+    void *gp = coxnu_dlsym(g_coxnu, NULL, symbol);
+    if (gp) return gp;
+
+    /* Built-in CoMac Darwin/Cocoa shims */
+    if (!g_coxnu->resolve_sym) return NULL;
     void *fn = g_coxnu->resolve_sym(g_coxnu->dyld_ctx, NULL, symbol);
     if (!fn && symbol[0] != '_') {
         char buf[256];
@@ -907,6 +953,10 @@ void *darwin_dlsym(void *handle, const char *symbol) {
         fn = g_coxnu->resolve_sym(g_coxnu->dyld_ctx, NULL, buf);
     }
     return fn;
+}
+
+const char *darwin_dlerror(void) {
+    return g_dlerror_msg[0] ? g_dlerror_msg : NULL;
 }
 
 cm_i32 darwin_dlclose(void *handle) { (void)handle; return 0; }

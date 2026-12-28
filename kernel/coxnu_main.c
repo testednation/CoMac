@@ -58,6 +58,7 @@ void coxnu_shutdown(coxnu_kernel_t *k) {
             k->mmaps[i].base = NULL;
         }
     }
+    coxnu_unload_all_dylibs(k);
     if (g_coxnu == k) {
         g_coxnu = NULL;
     }
@@ -78,7 +79,18 @@ cm_i32 coxnu_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,
 
     cm_i32 rc = 0;
     k->exit_jmp_armed = 1;
-    /* Invoke any __mod_init_func C/C++/ObjC static initializers */
+    /* Invoke __mod_init_func initializers of dependent guest dylibs first (bottom-up) */
+    for (cm_u32 d = 0; d < k->loaded_image_count && !k->exited; ++d) {
+        coxnu_image_t *dep = k->loaded_images[d];
+        if (!dep || dep->inits_run) continue;
+        dep->inits_run = 1;
+        for (cm_u32 i = 0; i < dep->init_func_count && !k->exited; ++i) {
+            if (dep->init_funcs[i]) {
+                comac_enter_macho_main(dep->init_funcs[i], argc, argv, envp, apple_vec);
+            }
+        }
+    }
+    /* Invoke main executable __mod_init_func C/C++/ObjC static initializers */
     for (cm_u32 i = 0; i < img->init_func_count && !k->exited; ++i) {
         if (img->init_funcs[i]) {
             comac_enter_macho_main(img->init_funcs[i], argc, argv, envp, apple_vec);

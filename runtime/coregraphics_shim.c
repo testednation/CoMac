@@ -9,6 +9,7 @@
  */
 
 #include "darwin_runtime.h"
+#include <string.h>
 
 /* Clean-room 8x8 monochrome bitmap font for printable ASCII (32..126), MSB = left pixel */
 static const cm_u8 g_font8x8[95][8] = {
@@ -227,10 +228,27 @@ void cm_CGContextFillRoundedRect(cg_context_t *ctx, cm_i32 x, cm_i32 y, cm_u32 w
     }
 }
 
+void cm_CGContextClear(cg_context_t *ctx, cm_u32 argb) {
+    if (!ctx || !ctx->pixels) return;
+    for (cm_u32 y = 0; y < ctx->height; ++y) {
+        cm_u32 *row = &ctx->pixels[(cm_usize)y * ctx->stride_pixels];
+        for (cm_u32 x = 0; x < ctx->width; ++x) row[x] = argb;
+    }
+}
+
 void cm_CGContextDrawTextScaled(cg_context_t *ctx, cm_i32 x, cm_i32 y, const char *text, cm_u32 argb, cm_u32 scale) {
     if (!ctx || !ctx->pixels || !text) return;
     if (scale == 0) scale = 1;
     if (scale > 8) scale = 8;
+
+    /* Prefer crisp anti-aliased Win32 TrueType typography for single-line UI text */
+    if (!strchr(text, '\n')) {
+        int pt = (int)(13u * scale);
+        int dy = (int)(3u * scale);
+        if (cm_CGContextDrawTextTrueType(ctx, x, y - dy, text, argb, "Segoe UI", pt, (scale >= 2))) {
+            return;
+        }
+    }
 
     cm_i32 cx = x;
     cm_i32 step = (cm_i32)(8u * scale);

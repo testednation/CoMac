@@ -512,6 +512,8 @@ typedef struct ns_window {
 } ns_window_t;
 
 void         nib_register_objc_classes(void);
+void         cxx_blocks_register_objc_classes(void);
+void         media_gpu_register_objc_classes(void);
 void         appkit_register_objc_classes(void);
 void         appkit_drawing_register_objc_classes(void);
 void         appkit_gfx_push(cg_context_t *cg, cm_i32 ox, cm_i32 oy, cm_i32 vh);
@@ -519,6 +521,7 @@ void         appkit_gfx_pop(void);
 void         appkit_gfx_set_fill(cm_u32 argb);
 void         appkit_gfx_set_stroke(cm_u32 argb);
 void         appkit_render_extended_view(cg_context_t *cg, cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
+int          appkit_render_gpu_view(cg_context_t *cg, cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
 int          appkit_hit_test_extended_view(cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 click_x, cm_i32 click_y);
 void         cm_NSRectFill(cg_rect_t rect);
 void         appkit_queue_simulated_click(cm_i32 x, cm_i32 y);
@@ -535,5 +538,99 @@ void         cm_NSWindow_Close(ns_window_t *win);
 cm_i32       cm_NSApp_PollEvent(coinput_event_t *out_ev);
 void         cm_NSApp_RunLoopOnce(cm_u32 sleep_ms);
 cm_i32       cm_NSApp_IsHeadless(void);
+
+const char  *darwin_dlerror(void);
+void         cm_CGContextClear(cg_context_t *ctx, cm_u32 argb);
+
+/* ==================== Blocks, Block-GCD & C++ / Itanium ABI ==================== */
+extern cm_usize cm_ns_concrete_stack_block[32];
+extern cm_usize cm_ns_concrete_global_block[32];
+extern cm_usize cm_ns_concrete_malloc_block[32];
+void  *cm_Block_copy(const void *aBlock);
+void   cm_Block_release(const void *aBlock);
+void   cm_Block_object_assign(void *destArg, const void *object, cm_i32 flags);
+void   cm_Block_object_dispose(const void *object, cm_i32 flags);
+void   cm_block_invoke_void(void *block);
+
+void   cm_dispatch_sync(void *queue, void *block);
+void   cm_dispatch_async(void *queue, void *block);
+void   cm_dispatch_once(cm_i64 *predicate, void *block);
+void   cm_dispatch_after(cm_u64 when, void *queue, void *block);
+void   cm_dispatch_apply(cm_usize iterations, void *queue, void *block);
+void  *cm_dispatch_group_create(void);
+void   cm_dispatch_group_enter(void *group);
+void   cm_dispatch_group_leave(void *group);
+void   cm_dispatch_group_async(void *group, void *queue, void *block);
+cm_isize cm_dispatch_group_wait(void *group, cm_u64 timeout);
+void   cm_dispatch_group_notify(void *group, void *queue, void *block);
+
+extern cm_usize cm_cxx_vtable_class_type_info[8];
+extern cm_usize cm_cxx_vtable_si_class_type_info[8];
+extern cm_usize cm_cxx_vtable_vmi_class_type_info[8];
+extern cm_usize cm_cxx_std_nothrow_obj[2];
+void  *cm_cxx_new(cm_usize sz);
+void  *cm_cxx_new_nothrow(cm_usize sz, const void *nt);
+void   cm_cxx_delete(void *p);
+void   cm_cxx_delete_sized(void *p, cm_usize sz);
+cm_i32 cm_cxa_guard_acquire(cm_u64 *guard);
+void   cm_cxa_guard_release(cm_u64 *guard);
+void   cm_cxa_guard_abort(cm_u64 *guard);
+cm_i32 cm_cxa_atexit(void *fn, void *arg, void *dso);
+void   cm_cxa_finalize(void *dso);
+void   cm_cxa_pure_virtual(void);
+void  *cm_cxa_allocate_exception(cm_usize thrown_size);
+void   cm_cxa_free_exception(void *thrown_obj);
+void   cm_cxa_throw(void *thrown_obj, void *tinfo, void *dest);
+void  *cm_cxa_begin_catch(void *exc);
+void   cm_cxa_end_catch(void);
+void   cm_unwind_resume(void *exc);
+cm_i32 cm_gxx_personality_v0(cm_i32 ver, cm_i32 act, cm_u64 cls, void *ue, void *ctx);
+void   cm_std_terminate(void);
+void   cm_libcxx_mutex_lock(void *m);
+void   cm_libcxx_mutex_unlock(void *m);
+void   cm_libcxx_mutex_dtor(void *m);
+cm_i64 cm_libcxx_steady_clock_now(void);
+cm_usize cm_libcxx_next_prime(cm_usize n);
+cm_i32 cm_objc_sync_enter(cm_id obj);
+cm_i32 cm_objc_sync_exit(cm_id obj);
+void   cm_objc_exception_throw(cm_id exc);
+cm_id  cm_objc_begin_catch(void *exc);
+void   cm_objc_end_catch(void);
+
+/* ==================== CoreText, ImageIO, Metal & OpenGL ==================== */
+cm_i32        cm_CGContextMeasureTextTrueType(const char *text, int pt_size, int bold);
+int           cm_CGContextDrawTextTrueType(cg_context_t *ctx, cm_i32 x, cm_i32 y, const char *text,
+                                           cm_u32 argb, const char *font_name, int pt_size, int bold);
+void         *cm_CTFontCreateWithName(void *cf_name, double size, const void *matrix);
+double        cm_CTFontGetSize(void *font);
+void         *cm_CTLineCreateWithAttributedString(void *str_or_attr);
+void          cm_CTLineDraw(void *line, cg_context_t *ctx);
+double        cm_CTLineGetTypographicBounds(void *line, double *ascent, double *descent, double *leading);
+
+cg_context_t *cm_decode_image_bytes(const cm_u8 *data, cm_usize size);
+void         *cm_CGImageSourceCreateWithData(void *data_obj, void *opts);
+void         *cm_CGImageSourceCreateWithURL(void *url_or_str, void *opts);
+cm_usize      cm_CGImageSourceGetCount(void *src);
+void         *cm_CGImageSourceCreateImageAtIndex(void *src, cm_usize idx, void *opts);
+
+cm_id         cm_MTLCreateSystemDefaultDevice(void);
+cm_id         cm_MTLCopyAllDevices(void);
+
+void          cm_glViewport(cm_i32 x, cm_i32 y, cm_i32 w, cm_i32 h);
+void          cm_glClearColor(float r, float g, float b, float a);
+void          cm_glClear(cm_u32 mask);
+void          cm_glMatrixMode(cm_u32 mode);
+void          cm_glLoadIdentity(void);
+void          cm_glTranslatef(float x, float y, float z);
+void          cm_glScalef(float x, float y, float z);
+void          cm_glRotatef(float deg, float x, float y, float z);
+void          cm_glColor3f(float r, float g, float b);
+void          cm_glColor4f(float r, float g, float b, float a);
+void          cm_glBegin(cm_u32 mode);
+void          cm_glVertex2f(float x, float y);
+void          cm_glVertex3f(float x, float y, float z);
+void          cm_glEnd(void);
+void          cm_glFlush(void);
+const char   *cm_glGetString(cm_u32 name);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */

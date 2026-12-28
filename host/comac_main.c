@@ -517,7 +517,41 @@ static int run_selftest(comac_host_t *host) {
     printf("  [PASS] bplist00 NSKeyedUnarchiver ('%s') + NSImage/NSBezierPath + NSOpenPanel\n",
            cm_objc_stringUTF8(bp_str));
 
-    printf("[CoMac] All 10 subsystem self-tests passed!\n");
+    /* 11. C++ ABI guards + CoreText TrueType + ImageIO PNG decode + Metal GPU device */
+    cm_u64 cxa_g = 0;
+    int g1 = cm_cxa_guard_acquire(&cxa_g);
+    cm_cxa_guard_release(&cxa_g);
+    int g2 = cm_cxa_guard_acquire(&cxa_g);
+    void *cxx_p = cm_cxx_new(64);
+    cm_cxx_delete(cxx_p);
+
+    /* Minimal valid 1x1 red RGBA PNG (stored DEFLATE block) */
+    static const cm_u8 tiny_png[] = {
+        0x89,'P','N','G',0x0D,0x0A,0x1A,0x0A,
+        0,0,0,13,'I','H','D','R', 0,0,0,1, 0,0,0,1, 8,6,0,0,0, 0x1F,0x15,0xC4,0x89,
+        0,0,0,16,'I','D','A','T',
+        0x78,0x01, 0x01, 0x05,0x00, 0xFA,0xFF, 0x00, 0xFF,0x20,0x40,0xFF, 0x03,0xE3,0x01,0x5F,
+        0,0,0,0,
+        0,0,0,0,'I','E','N','D', 0xAE,0x42,0x60,0x82
+    };
+    cg_context_t *png_ctx = cm_decode_image_bytes(tiny_png, sizeof(tiny_png));
+    cm_u32 png_px = (png_ctx && png_ctx->pixels) ? png_ctx->pixels[0] : 0;
+    if (png_ctx) cm_CGContextRelease(png_ctx);
+
+    cm_i32 tt_w = cm_CGContextMeasureTextTrueType("CoMac 0.5.0", 14, 0);
+    cm_id mtl_dev = cm_MTLCreateSystemDefaultDevice();
+    cm_id mtl_nm  = cm_objc_msgSend(mtl_dev, cm_sel_registerName("name"), 0, 0, 0, 0);
+    cm_id mtl_buf = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newBufferWithLength:options:"), 128, 0, 0, 0);
+    cm_usize mtl_len = (cm_usize)cm_objc_msgSend(mtl_buf, cm_sel_registerName("length"), 0, 0, 0, 0);
+    if (g1 != 1 || g2 != 0 || !cxx_p || png_px != 0xFFFF2040u || tt_w <= 0 || !mtl_dev || mtl_len != 128) {
+        fprintf(stderr, "[FAIL] C++/CoreText/ImageIO/Metal failed (g1=%d g2=%d px=0x%08X tt_w=%d mtl_len=%zu)\n",
+                g1, g2, png_px, tt_w, (size_t)mtl_len);
+        return 1;
+    }
+    printf("  [PASS] C++ ABI + CoreText TrueType (w=%dpx) + ImageIO PNG (0x%08X) + Metal ('%s')\n",
+           tt_w, png_px, cm_objc_stringUTF8(mtl_nm));
+
+    printf("[CoMac] All 11 subsystem self-tests passed!\n");
     return 0;
 }
 
@@ -527,6 +561,7 @@ static void print_usage(void) {
            "  comac [--sim|--driver] [--headless] info\n"
            "  comac [--sim|--driver] [--headless] selftest\n"
            "  comac inspect <mach-o-binary | MyApp.app>\n"
+           "  comac audit   <mach-o-binary | MyApp.app>\n"
            "  comac [--sim|--driver] [--headless] [--click X,Y ...] [--type TEXT] [--screenshot out.png] [--env K=V] run <binary|.app> [args...]\n"
            "  comac --version | --help\n",
            COMAC_VERSION_STR, COMAC_ABI_VERSION);
@@ -603,7 +638,7 @@ int main(int argc, char **argv) {
     }
 
     comac_host_t host;
-    if (comac_host_init(&host, mode, headless) != CM_OK) {
+    if (comac_host_init(&host, mode, (strcmp(cmd, "audit") == 0) ? 1 : headless) != CM_OK) {
         return 1;
     }
     if (screenshot_path) {
@@ -622,6 +657,20 @@ int main(int argc, char **argv) {
         printf("Headless cowin mode     : %s\n", headless ? "yes" : "no");
     } else if (strcmp(cmd, "selftest") == 0) {
         exit_code = run_selftest(&host);
+    } else if (strcmp(cmd, "audit") == 0) {
+        if (argi >= argc) {
+            fprintf(stderr, "[CoMac] Missing Mach-O binary or .app bundle path.\n");
+            exit_code = 1;
+        } else {
+            char exe_path[MAX_PATH * 2];
+            int is_bundle = resolve_app_bundle(argv[argi], exe_path, sizeof(exe_path));
+            if (is_bundle < 0) {
+                fprintf(stderr, "[CoMac] Failed to resolve .app bundle: %s\n", argv[argi]);
+                exit_code = 1;
+            } else {
+                exit_code = (coxnu_macho_audit(&host.kernel, exe_path) == CM_OK) ? 0 : 1;
+            }
+        }
     } else if (strcmp(cmd, "run") == 0) {
         if (argi >= argc) {
             fprintf(stderr, "[CoMac] Missing Mach-O binary or .app bundle path.\n");
@@ -633,48 +682,40 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[CoMac] Failed to resolve .app bundle: %s\n", argv[argi]);
                 exit_code = 1;
             } else {
-                cm_usize fsize = 0;
-                cm_u8 *fdata = read_entire_file(exe_path, &fsize);
-                if (!fdata) {
-                    fprintf(stderr, "[CoMac] Cannot read Mach-O file: %s\n", exe_path);
+                coxnu_image_t img;
+                cm_i32 lrc = coxnu_macho_load_file(&host.kernel, exe_path, &img);
+                if (lrc != CM_OK) {
+                    fprintf(stderr, "[CoMac] Mach-O load failed (%d) for %s\n", lrc, exe_path);
                     exit_code = 1;
                 } else {
-                    coxnu_image_t img;
-                    cm_i32 lrc = coxnu_macho_load(&host.kernel, fdata, fsize, &img);
-                    free(fdata);
-                    if (lrc != CM_OK) {
-                        fprintf(stderr, "[CoMac] Mach-O load failed (%d) for %s\n", lrc, exe_path);
-                        exit_code = 1;
-                    } else {
-                        snprintf(img.exec_path, sizeof(img.exec_path), "%s", exe_path);
-                        printf("[CoMac] Loaded %u-bit Mach-O%s: %s (dylibs=%u, bound_syms=%u, rebased=%u, objc_classes=%u, inits=%u)\n",
-                               img.arch_bits, is_bundle ? " (.app bundle)" : "",
-                               exe_path, img.dylib_count, img.bound_symbols,
-                               img.rebased_ptrs, img.objc_classes_loaded, img.init_func_count);
+                    printf("[CoMac] Loaded %u-bit Mach-O%s: %s (dylibs=%u, guest_deps=%u, bound_syms=%u, rebased=%u, objc_classes=%u, inits=%u)\n",
+                           img.arch_bits, is_bundle ? " (.app bundle)" : "",
+                           exe_path, img.dylib_count, img.loaded_dep_count, img.bound_symbols,
+                           img.rebased_ptrs, img.objc_classes_loaded, img.init_func_count);
 
-                        char env_home[MAX_PATH + 16];
-                        char env_user[128];
-                        const char *uprof = getenv("USERPROFILE");
-                        const char *uname = getenv("USERNAME");
-                        snprintf(env_home, sizeof(env_home), "HOME=%s", uprof ? uprof : "/Users/comac");
-                        snprintf(env_user, sizeof(env_user), "USER=%s", uname ? uname : "comac");
+                    char env_home[MAX_PATH + 16];
+                    char env_user[128];
+                    const char *uprof = getenv("USERPROFILE");
+                    const char *uname = getenv("USERNAME");
+                    snprintf(env_home, sizeof(env_home), "HOME=%s", uprof ? uprof : "/Users/comac");
+                    snprintf(env_user, sizeof(env_user), "USER=%s", uname ? uname : "comac");
 
-                        char *guest_env[48];
-                        int ei = 0;
-                        guest_env[ei++] = "OSTYPE=darwin24";
-                        guest_env[ei++] = "COMAC=1";
-                        guest_env[ei++] = "TMPDIR=/tmp";
-                        guest_env[ei++] = env_home;
-                        guest_env[ei++] = env_user;
-                        for (int k = 0; k < extra_env_count && ei < 47; ++k) {
-                            guest_env[ei++] = extra_envs[k];
-                        }
-                        guest_env[ei] = NULL;
-
-                        exit_code = coxnu_exec_image(&host.kernel, &img,
-                                                     argc - argi, &argv[argi], guest_env);
-                        coxnu_macho_unload(&host.kernel, &img);
+                    char *guest_env[48];
+                    int ei = 0;
+                    guest_env[ei++] = "OSTYPE=darwin24";
+                    guest_env[ei++] = "COMAC=1";
+                    guest_env[ei++] = "TMPDIR=/tmp";
+                    guest_env[ei++] = env_home;
+                    guest_env[ei++] = env_user;
+                    for (int k = 0; k < extra_env_count && ei < 47; ++k) {
+                        guest_env[ei++] = extra_envs[k];
                     }
+                    guest_env[ei] = NULL;
+
+                    exit_code = coxnu_exec_image(&host.kernel, &img,
+                                                 argc - argi, &argv[argi], guest_env);
+                    coxnu_macho_unload(&host.kernel, &img);
+                    coxnu_unload_all_dylibs(&host.kernel);
                 }
             }
         }

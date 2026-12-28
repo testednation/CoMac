@@ -54,5 +54,5 @@ foreach ($Arch in @("x64", "x86")) {
 }
 
 Remove-Item -Force $BadMacho -ErrorAction SilentlyContinue
-Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 0.4.0 builds passed full CLI, Chained Fixups, ObjC 2.0, NIB/bplist00, Cocoa Drawing, CoreFoundation, Foundation/GCD, QuartzCore, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
+Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 0.5.0 builds passed full CLI, Chained Fixups, ObjC 2.0, NIB/bplist00, Cocoa Drawing, CoreFoundation, Foundation/GCD, QuartzCore, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
 exit 0

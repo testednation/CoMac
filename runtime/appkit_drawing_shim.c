@@ -631,6 +631,41 @@ static cm_id imp_panel_noop(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usiz
     return NULL;
 }
 
+static cm_id imp_img_initData(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    ns_image_data_t *im = (ns_image_data_t *)cm_objc_instancePayload(self);
+    cm_id nsdata = (cm_id)a0;
+    if (!im || !nsdata) return NULL;
+    const cm_u8 *bytes = (const cm_u8 *)cm_objc_msgSend(nsdata, cm_sel_registerName("bytes"), 0, 0, 0, 0);
+    cm_usize len = (cm_usize)cm_objc_msgSend(nsdata, cm_sel_registerName("length"), 0, 0, 0, 0);
+    cg_context_t *ctx = cm_decode_image_bytes(bytes, len);
+    if (!ctx) return NULL;
+    im->ctx = ctx; im->width = ctx->width; im->height = ctx->height;
+    return self;
+}
+
+static cm_id imp_img_initFile(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    ns_image_data_t *im = (ns_image_data_t *)cm_objc_instancePayload(self);
+    const char *path = cm_objc_stringUTF8((cm_id)a0);
+    if (!im || !path || !path[0]) return NULL;
+    void *fp = darwin_fopen(path, "rb");
+    if (!fp) return NULL;
+    darwin_fseek(fp, 0, 2);
+    cm_i64 sz = darwin_ftell(fp);
+    darwin_fseek(fp, 0, 0);
+    if (sz <= 0 || sz > 32 * 1024 * 1024) { darwin_fclose(fp); return NULL; }
+    cm_u8 *buf = (cm_u8 *)malloc((cm_usize)sz);
+    if (!buf) { darwin_fclose(fp); return NULL; }
+    cm_usize got = darwin_fread(buf, 1, (cm_usize)sz, fp);
+    darwin_fclose(fp);
+    cg_context_t *ctx = cm_decode_image_bytes(buf, got);
+    free(buf);
+    if (!ctx) return NULL;
+    im->ctx = ctx; im->width = ctx->width; im->height = ctx->height;
+    return self;
+}
+
 void appkit_drawing_register_objc_classes(void) {
     g_gfx_depth = 0;
     g_gfx_ctx_obj = NULL;
@@ -653,6 +688,8 @@ void appkit_drawing_register_objc_classes(void) {
     cm_objc_registerMethod("NSBezierPath", "stroke", imp_bp_stroke);
 
     cm_objc_registerMethod("NSImage", "initWithSize:", imp_img_initSize);
+    cm_objc_registerMethod("NSImage", "initWithData:", imp_img_initData);
+    cm_objc_registerMethod("NSImage", "initWithContentsOfFile:", imp_img_initFile);
     cm_objc_registerMethod("NSImage", "lockFocus", imp_img_lockFocus);
     cm_objc_registerMethod("NSImage", "unlockFocus", imp_img_unlockFocus);
     cm_objc_registerMethod("NSImage", "drawInRect:", imp_img_drawInRect);

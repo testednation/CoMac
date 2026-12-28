@@ -409,6 +409,105 @@ static const dyld_export_t g_exports[] = {
     { "_NSApp_PollEvent",             (void *)cm_NSApp_PollEvent,          DYLD_KIND_FUNC },
     { "_NSApp_RunLoopOnce",           (void *)cm_NSApp_RunLoopOnce,        DYLD_KIND_FUNC },
     { "_NSApp_IsHeadless",            (void *)cm_NSApp_IsHeadless,         DYLD_KIND_FUNC },
+
+    /* dlerror */
+    { "_dlerror",                     (void *)darwin_dlerror,              DYLD_KIND_FUNC },
+
+    /* Objective-C Blocks & Block-based GCD */
+    { "__NSConcreteStackBlock",       (void *)&cm_ns_concrete_stack_block[0],  DYLD_KIND_DATA },
+    { "__NSConcreteGlobalBlock",      (void *)&cm_ns_concrete_global_block[0], DYLD_KIND_DATA },
+    { "__NSConcreteMallocBlock",      (void *)&cm_ns_concrete_malloc_block[0], DYLD_KIND_DATA },
+    { "__Block_copy",                 (void *)cm_Block_copy,               DYLD_KIND_FUNC },
+    { "__Block_release",              (void *)cm_Block_release,            DYLD_KIND_FUNC },
+    { "__Block_object_assign",        (void *)cm_Block_object_assign,      DYLD_KIND_FUNC },
+    { "__Block_object_dispose",       (void *)cm_Block_object_dispose,     DYLD_KIND_FUNC },
+    { "_dispatch_sync",               (void *)cm_dispatch_sync,            DYLD_KIND_FUNC },
+    { "_dispatch_async",              (void *)cm_dispatch_async,           DYLD_KIND_FUNC },
+    { "_dispatch_once",               (void *)cm_dispatch_once,            DYLD_KIND_FUNC },
+    { "_dispatch_after",              (void *)cm_dispatch_after,           DYLD_KIND_FUNC },
+    { "_dispatch_apply",              (void *)cm_dispatch_apply,           DYLD_KIND_FUNC },
+    { "_dispatch_group_create",       (void *)cm_dispatch_group_create,    DYLD_KIND_FUNC },
+    { "_dispatch_group_enter",        (void *)cm_dispatch_group_enter,     DYLD_KIND_FUNC },
+    { "_dispatch_group_leave",        (void *)cm_dispatch_group_leave,     DYLD_KIND_FUNC },
+    { "_dispatch_group_async",        (void *)cm_dispatch_group_async,     DYLD_KIND_FUNC },
+    { "_dispatch_group_wait",         (void *)cm_dispatch_group_wait,      DYLD_KIND_FUNC },
+    { "_dispatch_group_notify",       (void *)cm_dispatch_group_notify,    DYLD_KIND_FUNC },
+
+    /* Itanium C++ / libc++.1.dylib / libc++abi.dylib / ObjC exceptions & @synchronized */
+    { "__Znwm",                       (void *)cm_cxx_new,                  DYLD_KIND_FUNC },
+    { "__Znam",                       (void *)cm_cxx_new,                  DYLD_KIND_FUNC },
+    { "__ZnwmRKSt9nothrow_t",         (void *)cm_cxx_new_nothrow,          DYLD_KIND_FUNC },
+    { "__ZnamRKSt9nothrow_t",         (void *)cm_cxx_new_nothrow,          DYLD_KIND_FUNC },
+    { "__ZdlPv",                      (void *)cm_cxx_delete,               DYLD_KIND_FUNC },
+    { "__ZdaPv",                      (void *)cm_cxx_delete,               DYLD_KIND_FUNC },
+    { "__ZdlPvm",                     (void *)cm_cxx_delete_sized,         DYLD_KIND_FUNC },
+    { "__ZdaPvm",                     (void *)cm_cxx_delete_sized,         DYLD_KIND_FUNC },
+    { "___cxa_guard_acquire",         (void *)cm_cxa_guard_acquire,        DYLD_KIND_FUNC },
+    { "___cxa_guard_release",         (void *)cm_cxa_guard_release,        DYLD_KIND_FUNC },
+    { "___cxa_guard_abort",           (void *)cm_cxa_guard_abort,          DYLD_KIND_FUNC },
+    { "___cxa_atexit",                (void *)cm_cxa_atexit,               DYLD_KIND_FUNC },
+    { "___cxa_finalize",              (void *)cm_cxa_finalize,             DYLD_KIND_FUNC },
+    { "___cxa_pure_virtual",          (void *)cm_cxa_pure_virtual,         DYLD_KIND_FUNC },
+    { "___cxa_deleted_virtual",       (void *)cm_cxa_pure_virtual,         DYLD_KIND_FUNC },
+    { "___cxa_allocate_exception",    (void *)cm_cxa_allocate_exception,   DYLD_KIND_FUNC },
+    { "___cxa_free_exception",        (void *)cm_cxa_free_exception,       DYLD_KIND_FUNC },
+    { "___cxa_throw",                 (void *)cm_cxa_throw,                DYLD_KIND_FUNC },
+    { "___cxa_begin_catch",           (void *)cm_cxa_begin_catch,          DYLD_KIND_FUNC },
+    { "___cxa_end_catch",             (void *)cm_cxa_end_catch,            DYLD_KIND_FUNC },
+    { "__Unwind_Resume",              (void *)cm_unwind_resume,            DYLD_KIND_FUNC },
+    { "___gxx_personality_v0",        (void *)cm_gxx_personality_v0,       DYLD_KIND_FUNC },
+    { "___objc_personality_v0",       (void *)cm_gxx_personality_v0,       DYLD_KIND_FUNC },
+    { "__ZSt9terminatev",             (void *)cm_std_terminate,            DYLD_KIND_FUNC },
+    { "__ZSt7nothrow",                (void *)&cm_cxx_std_nothrow_obj[0],  DYLD_KIND_DATA },
+    { "__ZTVN10__cxxabiv117__class_type_infoE",    (void *)&cm_cxx_vtable_class_type_info[0],     DYLD_KIND_DATA },
+    { "__ZTVN10__cxxabiv120__si_class_type_infoE", (void *)&cm_cxx_vtable_si_class_type_info[0],  DYLD_KIND_DATA },
+    { "__ZTVN10__cxxabiv121__vmi_class_type_infoE",(void *)&cm_cxx_vtable_vmi_class_type_info[0], DYLD_KIND_DATA },
+    { "__ZNSt3__15mutex4lockEv",      (void *)cm_libcxx_mutex_lock,        DYLD_KIND_FUNC },
+    { "__ZNSt3__15mutex6unlockEv",    (void *)cm_libcxx_mutex_unlock,      DYLD_KIND_FUNC },
+    { "__ZNSt3__15mutexD1Ev",         (void *)cm_libcxx_mutex_dtor,        DYLD_KIND_FUNC },
+    { "__ZNSt3__16chrono12steady_clock3nowEv", (void *)cm_libcxx_steady_clock_now, DYLD_KIND_FUNC },
+    { "__ZNSt3__112__next_primeEm",   (void *)cm_libcxx_next_prime,        DYLD_KIND_FUNC },
+    { "_objc_sync_enter",             (void *)cm_objc_sync_enter,          DYLD_KIND_FUNC },
+    { "_objc_sync_exit",              (void *)cm_objc_sync_exit,           DYLD_KIND_FUNC },
+    { "_objc_exception_throw",        (void *)cm_objc_exception_throw,     DYLD_KIND_FUNC },
+    { "_objc_begin_catch",            (void *)cm_objc_begin_catch,         DYLD_KIND_FUNC },
+    { "_objc_end_catch",              (void *)cm_objc_end_catch,           DYLD_KIND_FUNC },
+
+    /* CoreText.framework */
+    { "_CTFontCreateWithName",        (void *)cm_CTFontCreateWithName,     DYLD_KIND_FUNC },
+    { "_CTFontGetSize",               (void *)cm_CTFontGetSize,            DYLD_KIND_FUNC },
+    { "_CTLineCreateWithAttributedString", (void *)cm_CTLineCreateWithAttributedString, DYLD_KIND_FUNC },
+    { "_CTLineDraw",                  (void *)cm_CTLineDraw,               DYLD_KIND_FUNC },
+    { "_CTLineGetTypographicBounds",  (void *)cm_CTLineGetTypographicBounds, DYLD_KIND_FUNC },
+
+    /* ImageIO.framework */
+    { "_CGImageSourceCreateWithData", (void *)cm_CGImageSourceCreateWithData, DYLD_KIND_FUNC },
+    { "_CGImageSourceCreateWithURL",  (void *)cm_CGImageSourceCreateWithURL,  DYLD_KIND_FUNC },
+    { "_CGImageSourceGetCount",       (void *)cm_CGImageSourceGetCount,       DYLD_KIND_FUNC },
+    { "_CGImageSourceCreateImageAtIndex", (void *)cm_CGImageSourceCreateImageAtIndex, DYLD_KIND_FUNC },
+
+    /* Metal.framework */
+    { "_MTLCreateSystemDefaultDevice",(void *)cm_MTLCreateSystemDefaultDevice, DYLD_KIND_FUNC },
+    { "_MTLCopyAllDevices",           (void *)cm_MTLCopyAllDevices,        DYLD_KIND_FUNC },
+
+    /* OpenGL.framework */
+    { "_glViewport",                  (void *)cm_glViewport,               DYLD_KIND_FUNC },
+    { "_glClearColor",                (void *)cm_glClearColor,             DYLD_KIND_FUNC },
+    { "_glClear",                     (void *)cm_glClear,                  DYLD_KIND_FUNC },
+    { "_glMatrixMode",                (void *)cm_glMatrixMode,             DYLD_KIND_FUNC },
+    { "_glLoadIdentity",              (void *)cm_glLoadIdentity,           DYLD_KIND_FUNC },
+    { "_glTranslatef",                (void *)cm_glTranslatef,             DYLD_KIND_FUNC },
+    { "_glScalef",                    (void *)cm_glScalef,                 DYLD_KIND_FUNC },
+    { "_glRotatef",                   (void *)cm_glRotatef,                DYLD_KIND_FUNC },
+    { "_glColor3f",                   (void *)cm_glColor3f,                DYLD_KIND_FUNC },
+    { "_glColor4f",                   (void *)cm_glColor4f,                DYLD_KIND_FUNC },
+    { "_glBegin",                     (void *)cm_glBegin,                  DYLD_KIND_FUNC },
+    { "_glVertex2f",                  (void *)cm_glVertex2f,               DYLD_KIND_FUNC },
+    { "_glVertex3f",                  (void *)cm_glVertex3f,               DYLD_KIND_FUNC },
+    { "_glEnd",                       (void *)cm_glEnd,                    DYLD_KIND_FUNC },
+    { "_glFlush",                     (void *)cm_glFlush,                  DYLD_KIND_FUNC },
+    { "_glFinish",                    (void *)cm_glFlush,                  DYLD_KIND_FUNC },
+    { "_glGetString",                 (void *)cm_glGetString,              DYLD_KIND_FUNC },
 };
 
 cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
@@ -418,7 +517,7 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     ds->alloc_exec = alloc_exec;
     ds->free_exec = free_exec;
     ds->mem_ctx = mem_ctx;
-    ds->trampoline_pool_size = CM_PAGE_SIZE * 16u; /* 64 KB = 512 trampolines @ 128B */
+    ds->trampoline_pool_size = CM_PAGE_SIZE * 24u; /* 96 KB = 768 trampolines @ 128B */
     ds->trampoline_pool = (cm_u8 *)alloc_exec(mem_ctx, ds->trampoline_pool_size);
     if (!ds->trampoline_pool) return CM_ERR_NOMEM;
 
@@ -427,9 +526,11 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     cf_runtime_init();
     foundation_register_objc_classes();
     nib_register_objc_classes();
+    cxx_blocks_register_objc_classes();
     quartzcore_register_objc_classes();
     appkit_register_objc_classes();
     appkit_drawing_register_objc_classes();
+    media_gpu_register_objc_classes();
     return CM_OK;
 }
 

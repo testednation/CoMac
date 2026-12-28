@@ -833,6 +833,7 @@ static cm_id dispatch_on_class(cm_id self, const objc_class_rec_t *cls, cm_SEL s
     if (!rec || !rec->imp) return NULL;
 
     if (rec->is_guest_imp) {
+        if (extra) extra->ret_fp = 0.0;
         return (cm_id)comac_call_sysv_imp3((void *)rec->imp, self, sel, a0, a1, a2);
     }
 

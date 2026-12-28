@@ -10,6 +10,8 @@
 #define COXNU_MAX_FDS          64
 #define COXNU_MAX_PORTS        64
 #define COXNU_MAX_DYLIBS       64
+#define COXNU_MAX_RPATHS       16
+#define COXNU_MAX_IMAGES       64
 #define COXNU_MAX_MMAPS        64
 #define COXNU_MAX_INIT_FUNCS   32
 #define COXNU_PORT_MSG_MAX     256
@@ -41,19 +43,33 @@ typedef struct coxnu_mmap_rec {
     cm_usize size;
 } coxnu_mmap_rec_t;
 
+typedef struct coxnu_sym_export {
+    char  *name;
+    cm_u64 rva;        /* Offset from mapped_base */
+} coxnu_sym_export_t;
+
 typedef struct coxnu_image {
     cm_u32    arch_bits;         /* 64 or 32 */
+    cm_u32    filetype;          /* MH_EXECUTE / MH_DYLIB / MH_BUNDLE */
     cm_u8    *mapped_base;
     cm_usize  mapped_size;
     cm_u64    vm_base;           /* Lowest mapped segment vmaddr */
     cm_i64    aslr_slide;        /* (mapped_base - vm_base) */
-    void     *entry_point;       /* Resolved native entry pointer */
+    void     *entry_point;       /* Resolved native entry pointer (NULL for dylibs) */
     cm_u32    dylib_count;
-    char      dylibs[COXNU_MAX_DYLIBS][128];
+    char      dylibs[COXNU_MAX_DYLIBS][192];
+    cm_u32    rpath_count;
+    char      rpaths[COXNU_MAX_RPATHS][256];
     cm_u32    bound_symbols;
     cm_u32    rebased_ptrs;
     cm_u32    init_func_count;
     void     *init_funcs[COXNU_MAX_INIT_FUNCS];
+    int       inits_run;
+    /* Export lookup tables (for MH_DYLIB / MH_BUNDLE guest exports) */
+    cm_u8              *export_trie;
+    cm_usize            export_trie_sz;
+    coxnu_sym_export_t *sym_exports;
+    cm_u32              sym_export_count;
     /* Mach-O Objective-C 2.0 metadata sections (mapped host addresses) */
     void     *objc_classlist;    cm_usize objc_classlist_sz;
     void     *objc_catlist;      cm_usize objc_catlist_sz;
@@ -62,6 +78,7 @@ typedef struct coxnu_image {
     void     *objc_superrefs;    cm_usize objc_superrefs_sz;
     void     *objc_nlclslist;    cm_usize objc_nlclslist_sz;
     cm_u32    objc_classes_loaded;
+    cm_u32    loaded_dep_count;
     char      exec_path[COMAC_MAX_PATH];
 } coxnu_image_t;
 
@@ -93,6 +110,11 @@ typedef struct coxnu_kernel {
     coxnu_mmap_rec_t     mmaps[COXNU_MAX_MMAPS];
     cm_u32               next_port_name;
     const coxnu_image_t *active_image;
+
+    /* Loaded guest dylibs / frameworks registry (recursive LC_LOAD_DYLIB & dlopen) */
+    coxnu_image_t       *loaded_images[COXNU_MAX_IMAGES];
+    cm_u32               loaded_image_count;
+    char                 exec_dir[COMAC_MAX_PATH];
 } coxnu_kernel_t;
 
 /* Global active kernel pointer for guest syscalls & runtime shims */
@@ -128,13 +150,18 @@ cm_i32 coxnu_vfs_chdir(coxnu_kernel_t *k, const char *path);
 cm_i32 coxnu_vfs_dup(coxnu_kernel_t *k, cm_i32 oldfd);
 cm_i32 coxnu_vfs_dup2(coxnu_kernel_t *k, cm_i32 oldfd, cm_i32 newfd);
 
-/* Mach-O & .app loader + inspector */
+/* Mach-O & .app loader, multi-dylib dlopen/dlsym, inspector & recursive dependency auditor */
 cm_i32 coxnu_macho_load(coxnu_kernel_t *k, const cm_u8 *file_data, cm_usize file_size,
                         coxnu_image_t *out_img);
+cm_i32 coxnu_macho_load_file(coxnu_kernel_t *k, const char *host_path, coxnu_image_t *out_img);
 void   coxnu_macho_unload(coxnu_kernel_t *k, coxnu_image_t *img);
+void   coxnu_unload_all_dylibs(coxnu_kernel_t *k);
+coxnu_image_t *coxnu_dlopen(coxnu_kernel_t *k, const char *dylib_spec, const char *loader_path);
+void  *coxnu_dlsym(coxnu_kernel_t *k, const coxnu_image_t *img_or_null, const char *sym_name);
 cm_i32 coxnu_macho_inspect(const cm_u8 *file_data, cm_usize file_size, const char *label);
+cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path);
 
-/* Execute a loaded Mach-O image (runs __mod_init_func + LC_MAIN with Darwin ABI trampoline) */
+/* Execute a loaded Mach-O image (runs dependency & app __mod_init_func + LC_MAIN) */
 cm_i32 coxnu_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,
                         int argc, char **argv, char **envp);
 

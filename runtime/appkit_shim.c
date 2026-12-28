@@ -403,22 +403,32 @@ static void cocoa_render_view_tree(cg_context_t *cg, cm_id view_obj,
         /* macOS circular slider thumb */
         cm_CGContextSetRGBFillColor(cg, 0xF2, 0xF4, 0xF8, 0xFF);
         cm_CGContextFillCircle(cg, kx, vy + vh / 2, 9);
-    } else if (cm_objc_isKindOfClassName(view_obj, "NSImageView") ||
-               cm_objc_isKindOfClassName(view_obj, "NSScrollView") ||
-               cm_objc_isKindOfClassName(view_obj, "NSTableView")) {
-        appkit_render_extended_view(cg, view_obj, vx, vy, vw, vh);
-    } else if (vd->bg_argb) {
-        cm_CGContextSetRGBFillColor(cg, (vd->bg_argb >> 16) & 0xFF, (vd->bg_argb >> 8) & 0xFF,
-                                    vd->bg_argb & 0xFF, (vd->bg_argb >> 24) & 0xFF);
-        cm_CGContextFillRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh);
     }
 
-    /* Invoke guest Objective-C custom -drawRect: if overridden on this NSView subclass! */
-    if (cm_objc_hasGuestMethod(view_obj, "drawRect:")) {
-        double local_rect[4] = { 0.0, 0.0, (double)vw, (double)vh };
-        appkit_gfx_push(cg, vx, vy, vh);
-        cm_objc_sendRect(view_obj, "drawRect:", local_rect);
-        appkit_gfx_pop();
+    int handled_gpu = appkit_render_gpu_view(cg, view_obj, vx, vy, vw, vh);
+    if (!handled_gpu) {
+        if (cm_objc_isKindOfClassName(view_obj, "NSImageView") ||
+            cm_objc_isKindOfClassName(view_obj, "NSScrollView") ||
+            cm_objc_isKindOfClassName(view_obj, "NSTableView")) {
+            appkit_render_extended_view(cg, view_obj, vx, vy, vw, vh);
+        } else if (vd->bg_argb &&
+                   !cm_objc_isKindOfClassName(view_obj, "NSButton") &&
+                   !cm_objc_isKindOfClassName(view_obj, "NSTextField") &&
+                   !cm_objc_isKindOfClassName(view_obj, "NSBox") &&
+                   !cm_objc_isKindOfClassName(view_obj, "NSProgressIndicator") &&
+                   !cm_objc_isKindOfClassName(view_obj, "NSSlider")) {
+            cm_CGContextSetRGBFillColor(cg, (vd->bg_argb >> 16) & 0xFF, (vd->bg_argb >> 8) & 0xFF,
+                                        vd->bg_argb & 0xFF, (vd->bg_argb >> 24) & 0xFF);
+            cm_CGContextFillRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh);
+        }
+
+        /* Invoke guest Objective-C custom -drawRect: if overridden on this NSView subclass! */
+        if (cm_objc_hasGuestMethod(view_obj, "drawRect:")) {
+            double local_rect[4] = { 0.0, 0.0, (double)vw, (double)vh };
+            appkit_gfx_push(cg, vx, vy, vh);
+            cm_objc_sendRect(view_obj, "drawRect:", local_rect);
+            appkit_gfx_pop();
+        }
     }
 
     for (cm_u32 i = 0; i < vd->subview_count; ++i) {
