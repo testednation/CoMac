@@ -1,11 +1,11 @@
 # CoMac — Cooperative macOS/Darwin Runtime for Windows
 
-**Version:** `0.5.0` | **Architectures:** Windows x64 & x86 (32-bit) | **Language:** Pure C11 + MASM/GAS Assembly
+**Version:** `0.6.0` | **Architectures:** Windows x64 & x86 (32-bit) | **Language:** Pure C11 + MASM/GAS Assembly
 
-| Multi-Dylib C++ / Blocks / Metal / OpenGL (`MacProCut.app`) | ObjC 2.0 `@implementation` + NIB (`MacStudio.app`) | Objective-C ARC Panel (`MacPanel.app`) |
+| Swift 5 + AVFoundation + D3D11 Metal (`MacStudioPro.app`) | Multi-Dylib C++ / Blocks / Metal / OpenGL (`MacProCut.app`) | ObjC 2.0 `@implementation` + NIB (`MacStudio.app`) |
 | :---: | :---: | :---: |
-| ![Multi-dylib Objective-C++ + Blocks + TrueType + PNG + Metal + OpenGL on CoMac 0.5.0](screenshots/macos-procut.png) | ![Real Objective-C 2.0 @implementation + MainMenu.nib + drawRect: + NSTableView on CoMac](screenshots/macos-studio.png) | ![Objective-C ARC Control Panel running on CoMac](screenshots/macos-panel.png) |
-| *`@rpath/ProEngine.framework` (C++ / GCD Blocks), TrueType, ImageIO PNG, `MTKView` Metal & `NSOpenGLView`* | *Clang ObjC 2.0 `@implementation`, `bplist00` `MainMenu.nib`, custom `drawRect:`, `NSTableView`* | *Clang ObjC ARC (`NSBox`, `NSSlider`, `NSProgressIndicator`, checkbox, typing)* |
+| ![Swift 5 ABI + AVFoundation PCM WAV + Direct3D 11 Metal MSL->HLSL on CoMac 0.6.0](screenshots/macos-studiopro.png) | ![Multi-dylib Objective-C++ + Blocks + TrueType + PNG + Metal + OpenGL on CoMac](screenshots/macos-procut.png) | ![Real Objective-C 2.0 @implementation + MainMenu.nib + drawRect: + NSTableView on CoMac](screenshots/macos-studio.png) |
+| *Swift 5.10 ABI (`ARC`/weak/String), `AVPlayerView` (44.1kHz WAV + SMPTE HUD), `MTKView` (MSL→HLSL→Direct3D 11 FL 11.0)* | *`@rpath/ProEngine.framework` (C++ / GCD Blocks), TrueType, ImageIO PNG, `MTKView` Metal & `NSOpenGLView`* | *Clang ObjC 2.0 `@implementation`, `bplist00` `MainMenu.nib`, custom `drawRect:`, `NSTableView`* |
 
 **CoMac** is a clean-room, **coLinux-style** cooperative Darwin/XNU runtime for Windows that loads and executes native macOS Mach-O binaries (`x86_64`, `i386`, Fat/Universal, and multi-framework `.dylib` / `.app` bundles) directly on Windows with zero external runtime DLL dependencies.
 
@@ -35,12 +35,12 @@
 |                                                 |                 |
 |                                 +---------------v---------------+ |
 |                                 | Clean-Room Darwin Userland    | |
-|                                 |  - dyld (450+ syms, dlopen)   | |
+|                                 |  - dyld (660+ syms, dlopen)   | |
 |                                 |  - libSystem / ObjC 2.0 / ARC | |
-|                                 |  - Blocks, Block-GCD, libc++  | |
-|                                 |  - bplist00 / NSNib / CF      | |
-|                                 |  - CoreText (TT) & ImageIO PNG| |
-|                                 |  - Metal (MTKView) & OpenGL   | |
+|                                 |  - Swift 5 ABI / Blocks / C++ | |
+|                                 |  - AVFoundation/CoreMedia/Aud | |
+|                                 |  - CoreText (UTF-16) / PNG    | |
+|                                 |  - Metal (MSL->HLSL->D3D11)   | |
 |                                 +---------------+---------------+ |
 |                                                 |                 |
 |                                 +---------------v---------------+ |
@@ -49,18 +49,20 @@
 +-------------------------------------------------------------------+
 ```
 
-### Key Components & Framework Coverage (450+ Exported Symbols)
+### Key Components & Framework Coverage (660+ Exported Symbols)
 - **Ring-0 Cooperative Driver (`driver/`)**: Pure C11 WDM driver (`comac.sys`) with Admin/SYSTEM-only `IoCreateDeviceSecure` ACL, refcounted VM lifetime, `IRP_MJ_CLEANUP` auto-teardown, executable Passage Page with position-independent MASM switchers (`passage_x64.asm`, `passage_x86.asm`) preserving `CR3`, `GDTR`, `IDTR`, `LSTAR`/`GS_BASE`/`SYSENTER` MSRs, `XMM6–XMM15`, and `MXCSR`.
 - **Cooperative Guest Kernel (`kernel/coXNU`)**: Clean-room cooperative Darwin/XNU kernel supporting Fat32/Fat64 Universal binaries, recursive **multi-dylib / `.framework` loading** (`LC_LOAD_DYLIB`, `LC_REEXPORT_DYLIB`, `LC_RPATH`, `@rpath`/`@executable_path`/`@loader_path`, `LC_DYLD_EXPORTS_TRIE`, `dlopen`/`dlsym`/`dlerror`), `LC_DYLD_INFO(_ONLY)`, `LC_DYLD_CHAINED_FIXUPS`, `LC_DYSYMTAB`, `LC_UNIXTHREAD`, bottom-up `__mod_init_func`, automatic `__objc_*` section discovery, per-segment W^X `VirtualProtect`, XML & binary `bplist00` `.app` bundles, `comac audit` recursive binary/symbol coverage analyzer, VEH raw `syscall`/`int 0x80` trapping, 144-byte Darwin `stat64`, CSPRNG `getentropy`, and `mmap`/`munmap`.
 - **Clean-Room Darwin Frameworks (`runtime/`)**:
-  - **`dyld` & ABI Bridge**: `dyld_stub_binder`, dynamic `_OBJC_CLASS_$_*` / `_OBJC_METACLASS_$_*` resolution across both built-in shims and loaded guest `.framework`s, cached x64 System V ↔ Win64 trampolines (`XMM6–XMM15`-safe, stack `NSRect` + `XMM0..3` floating-point args & return bridging, 3-arg IMPs, and 32-byte `NSRect` `drawRect:` callouts).
+  - **`dyld` & ABI Bridge**: `dyld_stub_binder`, dynamic `_OBJC_CLASS_$_*` / `_OBJC_METACLASS_$_*` resolution across built-in shims & guest `.framework`s, cached x64 System V ↔ Win64 trampolines (`XMM6–XMM15`-safe, stack `NSRect`, 24-byte `CMTime` struct-passing trampolines, 8-arg mixed `snprintf`, floating-point args/returns, and `drawRect:` callouts).
   - **`libSystem.B.dylib`**: POSIX/VFS syscalls, `FILE*` stdio, `clock_gettime`/`localtime_r`/`strftime`, `opendir`/`readdir`, `setenv`, SysV-safe `qsort`/`bsearch`, full `libm` math, native Win32-backed **pthreads**, and real `dlopen`/`dlsym`/`dlerror`.
-  - **`libobjc.A.dylib` (Objective-C 2.0)**: Automatic Mach-O metadata loader (`__objc_classlist`, `__objc_catlist`, `__objc_selrefs`, `__objc_classrefs`, `__objc_superrefs`, `__objc_empty_cache`) with Apple-ABI-exact instance layout (`isa` at offset 0, guest ivars at offset 8, hidden 32-byte pre-header for CoMac payloads/ARC) supporting real Clang `@implementation` classes across executables & bundled frameworks, subclasses, ivars, categories, `[super ...]` (`objc_msgSendSuper2`), Clang `@"literal"` `CFConstantString`, `@synchronized`, and full **ARC**.
+  - **`libobjc.A.dylib` (Objective-C 2.0)**: Automatic Mach-O metadata loader (`__objc_classlist`, `__objc_catlist`, `__objc_selrefs`, `__objc_classrefs`, `__objc_superrefs`, `__objc_empty_cache`) with Apple-ABI-exact instance layout (`isa` at offset 0, guest ivars at offset 8) supporting real Clang `@implementation` classes across executables & bundled frameworks, categories, `[super ...]` (`objc_msgSendSuper2`), Clang `@"literal"` `CFConstantString`, `@synchronized`, and full **ARC**.
+  - **Swift 5 ABI Runtime (`swift_shim.c`)**: 170+ explicit Swift 5 runtime & stdlib/Foundation/Dispatch/AppKit symbols — HeapObject atomic ARC (`swift_allocObject`/`retain`/`release`/`bridgeObjectRetain`/`Release`/`isUniquelyReferenced_*`), weak reference auto-zeroing side-table, boxes, errors, `swift_once`, Type Metadata & Value Witness Tables, dynamic casting, Swift Concurrency (`swift_task_*`, `swift_continuation_*`), Swift 5 inline small-string / `NSString` bridging, `DispatchTime.now()`, and Swift `AppKit.NSApplicationMain`.
   - **Objective-C Blocks, Block-GCD & C++ ABI (`cxx_shim.c`)**: Apple Blocks ABI (`_NSConcreteStackBlock`/`GlobalBlock`/`MallocBlock`, `_Block_copy`/`_Block_release`, `_Block_object_assign`/`dispose` with `__block` byref), block-based GCD (`dispatch_async`, `dispatch_sync`, `dispatch_once`, `dispatch_after`, `dispatch_apply`, `dispatch_group_*`, `NSOperationQueue`), and core Itanium C++ / `libc++` / `libc++abi` symbols (`operator new`/`delete`, `__cxa_guard_acquire`/`release`, `__cxa_atexit`, RTTI `type_info` vtables, `std::__1::mutex`, `steady_clock::now`).
+  - **AVFoundation, CoreMedia, CoreVideo & CoreAudio (`avfoundation_shim.c`)**: `CMTime` / `CMSampleBuffer` / `CMFormatDescription`, `CVPixelBuffer` ARGB32/BGRA32 pixel surfaces, clean-room pure-C RIFF/WAVE PCM (8/16-bit) decoder, dynamic `winmm.dll` audio output & `mfplat.dll` Media Foundation probe (zero extra PE imports), `AudioQueue`/`AudioUnit`, and full `AVAsset`/`AVURLAsset`/`AVPlayerItem`/`AVPlayer`/`AVPlayerLayer`/`AVPlayerView` (SMPTE color bars + live WAV waveform + timecode HUD)/`AVAudioPlayer`/`AVAudioEngine`.
+  - **Real Direct3D 11 GPU Backend & MSL→HLSL Transpiler (`d3d11_metal_shim.c`, `media_gpu_shim.c`)**: Clean-room Apple Metal Shading Language (`MSL`) → HLSL SM 4.0/5.0 transpiler (`[[position]]`→`SV_Position`, `[[color(0)]]`→`SV_Target`, `half`→`float`, `mix`→`lerp`, `fract`→`frac`), dynamic `d3d11.dll` + `d3dcompiler_47.dll` Hardware/WARP GPU offscreen render-target + staging readback (zero extra PE imports, transparent software shader fallback), `MTLDevice`/`MTLLibrary`/`MTLFunction`/`MTLRenderPipelineDescriptor`/`MTLRenderPipelineState`/`MTLBuffer`/`MTLTexture`/`MTLCommandQueue`/`MTLRenderCommandEncoder`/`CAMetalLayer`/`MTKView`, plus `NSOpenGLView` & `gl*`.
+  - **Typography (`CoreText`) & Image Decoding (`ImageIO`) (`media_gpu_shim.c`)**: UTF-16 Unicode anti-aliased Win32 GDI **TrueType** font rendering (`TextOutW`, `CTFont`/`CTLine` APIs) and clean-room pure-C RFC 1950/1951 **PNG (DEFLATE + all 5 filters) & BMP** decoder (`CGImageSource*`, `[NSImage initWithContentsOfFile:]`, `[NSImage initWithData:]`).
   - **Binary Plist & NIB Loader (`nib_shim.c`)**: Clean-room `bplist00` decoder, `NSKeyedUnarchiver`, `NSNib`, and `[NSBundle loadNibNamed:owner:topLevelObjects:]`.
-  - **Typography (`CoreText`) & Image Decoding (`ImageIO`) (`media_gpu_shim.c`)**: Anti-aliased Win32 GDI **TrueType** font rendering (`Segoe UI` / `Arial` with 8×8 fallback, `CTFont`/`CTLine` APIs) and clean-room pure-C RFC 1950/1951 **PNG (DEFLATE + all 5 filters) & BMP** decoder (`CGImageSource*`, `[NSImage initWithContentsOfFile:]`, `[NSImage initWithData:]`) with zero extra PE DLLs.
-  - **GPU Rendering (`Metal.framework` & `OpenGL.framework`) (`media_gpu_shim.c`)**: `MTLCreateSystemDefaultDevice` (with dynamic `dxgi.dll` host GPU detection), `MTLDevice`, `MTLBuffer`, `MTLTexture`, `MTLCommandQueue`, `MTLCommandBuffer`, `MTLRenderCommandEncoder` (barycentric Gouraud triangle rasterizer), `CAMetalLayer`, `MTKView`, plus `NSOpenGLView` & `gl*` immediate-mode rendering.
-  - **`CoreFoundation`, `Foundation`, `CoreGraphics`, `QuartzCore`, `AppKit`**: `CF*` types/RunLoop/Preferences, `NSString`/`NSArray`/`NSDictionary`/`NSData`/`NSUserDefaults`/`NSTimer`/`NSBundle`, `CGBitmapContext`/`CGImage`/`CGPath`, `CALayer`/`CATransform3D`, `NSApplication`/`NSWindow`/`NSView` (`drawRect:`, `setNeedsDisplay:`), `NSGraphicsContext`, `NSBezierPath`, `NSImageView`, `NSScrollView`, `NSTableView`/`NSTableColumn`, `NSOpenPanel`/`NSSavePanel` (dynamic `comdlg32.dll`), `NSBox`, `NSButton`, `NSTextField`, `NSProgressIndicator`, `NSSlider`, `NSPasteboard`, `NSAlert`.
+  - **`CoreFoundation`, `Foundation`, `CoreGraphics`, `QuartzCore`, `AppKit`**: `CF*` types/RunLoop/Preferences, `NSString`/`NSURL`/`NSArray`/`NSDictionary`/`NSData`/`NSUserDefaults`/`NSTimer`/`NSBundle`, `CGBitmapContext`/`CGImage`/`CGPath`, `CALayer`/`CATransform3D`, `NSApplication`/`NSWindow`/`NSView` (`drawRect:`, `setNeedsDisplay:`), `NSGraphicsContext`, `NSBezierPath`, `NSImageView`, `NSScrollView`, `NSTableView`/`NSTableColumn`, `NSOpenPanel`/`NSSavePanel` (dynamic `comdlg32.dll`), `NSBox`, `NSButton`, `NSTextField`, `NSProgressIndicator`, `NSSlider`, `NSPasteboard`, `NSAlert`.
 - **Seamless Windows Host Integration (`host/`)**:
   - **Dual-mode backend**: Connects to `\\.\CoMacMonitor` (`comac.sys`) when loaded (`CREATE_VM` + `MAP_PASSAGE`), or runs in user-mode `--sim` harness with zero Ring-0 risk.
   - **`cofs`**: UTF-16 Win32 host filesystem mapping `/tmp`, `/Users`, `/c/...`, `/dev/null`, `/dev/zero`, `/dev/urandom`, real `FILETIME` timestamps, POSIX `O_APPEND`, and Darwin `errno` mapping.
@@ -71,10 +73,10 @@
 ## Installation
 
 ### Option 1: Windows Installer (Recommended)
-Download and run **`CoMac-0.5.0-Setup.exe`** from the [GitHub Releases](https://github.com/testednation/CoMac/releases) page. It installs the native x64 or x86 binary, adds `comac` to `PATH` (and cleans it up on uninstall), and includes the sample Mach-O CLI & `CoMacDemo.app` fixtures.
+Download and run **`CoMac-0.6.0-Setup.exe`** from the [GitHub Releases](https://github.com/testednation/CoMac/releases) page. It installs the native x64 or x86 binary, adds `comac` to `PATH` (and cleans it up on uninstall), and includes the sample Mach-O CLI & `CoMacDemo.app` fixtures.
 
 ### Option 2: Portable ZIP
-Extract **`CoMac-0.5.0-win-x64-portable.zip`** or **`CoMac-0.5.0-win-x86-portable.zip`** anywhere and run `comac.exe` (both include `mk_macho.exe`).
+Extract **`CoMac-0.6.0-win-x64-portable.zip`** or **`CoMac-0.6.0-win-x86-portable.zip`** anywhere and run `comac.exe` (both include `mk_macho.exe`).
 
 ### Option 3: Build from Source
 
@@ -83,7 +85,7 @@ Extract **`CoMac-0.5.0-win-x64-portable.zip`** or **`CoMac-0.5.0-win-x86-portabl
 # Build x64 & x86 binaries + assemble Ring-0 passage switchers
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -Arch both
 
-# Run automated x64 & x86 Mach-O CLI, Chained Fixups, ObjC 2.0, NIB, C++, CoreText, ImageIO PNG & Metal tests
+# Run automated x64 & x86 Mach-O CLI, Chained Fixups, ObjC 2.0, Swift 5, AVFoundation, D3D11 Metal & audit tests
 powershell -ExecutionPolicy Bypass -File .\tests\run_tests.ps1
 
 # Package Inno Setup installer + portable ZIPs + SHA256SUMS.txt
@@ -104,7 +106,7 @@ make all   # builds zero-extra-dep build/x64/comac.exe, build/x86/comac.exe & mk
 comac --version
 comac info
 
-# Run all 11 built-in subsystem self-tests (coXNU, Mach, cofs, ObjC 2.0, CG/TrueType, AppKit, CF, Foundation/GCD, pthreads/libm, NIB, C++/PNG/Metal)
+# Run all 12 built-in subsystem self-tests (coXNU, Mach, cofs, ObjC 2.0, CG/TrueType, AppKit, CF, Foundation/GCD, pthreads/libm, NIB, C++/PNG/Metal, Swift 5/AVFoundation/D3D11 MSL->HLSL)
 comac --sim selftest
 
 # Inspect Mach-O / Fat headers, segments, LC_RPATH, dylibs, and fixups (like otool -l/-L)

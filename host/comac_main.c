@@ -551,7 +551,79 @@ static int run_selftest(comac_host_t *host) {
     printf("  [PASS] C++ ABI + CoreText TrueType (w=%dpx) + ImageIO PNG (0x%08X) + Metal ('%s')\n",
            tt_w, png_px, cm_objc_stringUTF8(mtl_nm));
 
-    printf("[CoMac] All 11 subsystem self-tests passed!\n");
+    /* 12. Swift 5 ABI + AVFoundation/CoreMedia/CoreVideo/WAV + MSL->HLSL + D3D11 Metal */
+    void *sw_obj = cm_swift_allocObject(NULL, 32, 7);
+    cm_u8 uniq1 = cm_swift_isUniquelyReferenced_nonNull_native(sw_obj);
+    void *sw_weak = NULL;
+    cm_swift_weakInit(&sw_weak, sw_obj);
+    cm_swift_retain(sw_obj);
+    cm_u8 uniq2 = cm_swift_isUniquelyReferenced_nonNull_native(sw_obj);
+    cm_swift_release(sw_obj);
+    cm_swift_release(sw_obj); /* deallocates sw_obj and zeros sw_weak */
+    cm_u8 weak_cleared = (sw_weak == NULL) ? 1 : 0;
+
+    /* Swift 5 inline small String "CoMac6" -> NSString bridge */
+    cm_u64 sw_w0 = 0, sw_w1 = 0;
+    {
+        cm_u8 raw[16] = { 'C','o','M','a','c','6', 0,0, 0,0,0,0, 0,0,0, (cm_u8)(0xE0u | 6u) };
+        memcpy(&sw_w0, raw, 8);
+        memcpy(&sw_w1, raw + 8, 8);
+    }
+    cm_id sw_ns = cm_swift_string_bridge_to_objc(sw_w0, sw_w1);
+
+    /* CoreMedia CMTime + CoreVideo CVPixelBuffer + AVAudioPlayer pure-C WAV decode */
+    cm_time_t t1 = cm_CMTimeMake(30, 30);
+    cm_time_t t2 = cm_CMTimeMake(15, 30);
+    double tsum = cm_CMTimeGetSeconds(cm_CMTimeAdd(t1, t2));
+    void *cv_pb = NULL;
+    cm_i32 cv_rc = cm_CVPixelBufferCreate(NULL, 64, 36, 0x42475241u, NULL, &cv_pb);
+    cm_usize cv_w = cm_CVPixelBufferGetWidth(cv_pb);
+    cm_CVPixelBufferRelease(cv_pb);
+
+    /* Minimal valid 44.1kHz mono 16-bit RIFF/WAVE (4 samples) */
+    static const cm_u8 tiny_wav[52] = {
+        'R','I','F','F', 44,0,0,0, 'W','A','V','E',
+        'f','m','t',' ', 16,0,0,0, 1,0, 1,0, 0x44,0xAC,0,0, 0x88,0x58,0x01,0, 2,0, 16,0,
+        'd','a','t','a', 8,0,0,0, 0x00,0x40, 0xFF,0x7F, 0x00,0xC0, 0x01,0x80
+    };
+    cm_id wav_data = cm_objc_msgSend(cm_objc_getClass("NSData"), cm_sel_registerName("dataWithBytes:length:"),
+                                     (cm_usize)tiny_wav, sizeof(tiny_wav), 0, 0);
+    cm_id av_ap = cm_objc_msgSend(cm_objc_getClass("AVAudioPlayer"), cm_sel_registerName("alloc"), 0, 0, 0, 0);
+    av_ap = cm_objc_msgSend(av_ap, cm_sel_registerName("initWithData:error:"), (cm_usize)wav_data, 0, 0, 0);
+    cm_usize wav_rate = (cm_usize)cm_objc_msgSend(av_ap, cm_sel_registerName("sampleRate"), 0, 0, 0, 0);
+
+    /* MSL -> HLSL transpiler + MTLLibrary / MTLRenderPipelineState */
+    static const char sample_msl[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct VOut { float4 pos [[position]]; half4 col; };\n"
+        "fragment half4 frag_main(VOut in [[stage_in]]) { return mix(in.col, half4(1.0), fract(0.5)); }\n";
+    char hlsl_out[1024];
+    cm_usize hlsl_len = cm_msl_to_hlsl(sample_msl, hlsl_out, sizeof(hlsl_out));
+    cm_id msl_ns = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)sample_msl, 0, 0, 0);
+    cm_id mtl_lib = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newLibraryWithSource:options:error:"),
+                                    (cm_usize)msl_ns, 0, 0, 0);
+    cm_id mtl_fn = cm_objc_msgSend(mtl_lib, cm_sel_registerName("newFunctionWithName:"),
+                                   (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"),
+                                                             (cm_usize)"frag_main", 0, 0, 0), 0, 0, 0);
+    cm_id pso_d = cm_objc_msgSend(cm_objc_getClass("MTLRenderPipelineDescriptor"), cm_sel_registerName("alloc"), 0, 0, 0, 0);
+    pso_d = cm_objc_msgSend(pso_d, cm_sel_registerName("init"), 0, 0, 0, 0);
+    cm_objc_msgSend(pso_d, cm_sel_registerName("setFragmentFunction:"), (cm_usize)mtl_fn, 0, 0, 0);
+    cm_id mtl_pso = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newRenderPipelineStateWithDescriptor:error:"),
+                                    (cm_usize)pso_d, 0, 0, 0);
+    int hlsl_ok = (hlsl_len > 0 && strstr(hlsl_out, "SV_Position") && strstr(hlsl_out, "SV_Target") &&
+                   strstr(hlsl_out, "lerp(") && strstr(hlsl_out, "frac(") && strstr(hlsl_out, "float4"));
+
+    if (uniq1 != 1 || uniq2 != 0 || !weak_cleared || strcmp(cm_objc_stringUTF8(sw_ns), "CoMac6") != 0 ||
+        tsum < 1.49 || tsum > 1.51 || cv_rc != 0 || cv_w != 64 || wav_rate != 44100 || !hlsl_ok || !mtl_pso) {
+        fprintf(stderr, "[FAIL] Swift5/AVFoundation/MSL->HLSL failed (u1=%u u2=%u wk=%u sw='%s' t=%.2f cv=%zu wav=%zu hlsl=%d)\n",
+                uniq1, uniq2, weak_cleared, cm_objc_stringUTF8(sw_ns), tsum, (size_t)cv_w, (size_t)wav_rate, hlsl_ok);
+        return 1;
+    }
+    printf("  [PASS] Swift 5 ABI ('%s', weak-zeroed) + AVFoundation/WAV (%zuHz, CMTime=%.1fs) + MSL->HLSL (%s)\n",
+           cm_objc_stringUTF8(sw_ns), (size_t)wav_rate, tsum, cm_d3d11_backend_name());
+
+    printf("[CoMac] All 12 subsystem self-tests passed!\n");
     return 0;
 }
 

@@ -25,7 +25,7 @@
  *                        NSProcessInfo, NSApplicationMain)
  */
 
-#define DYLD_MAX_TRAMPOLINES 512
+#define DYLD_MAX_TRAMPOLINES 1536
 
 typedef struct dyld_cache_entry {
     const char *name;
@@ -108,7 +108,7 @@ cm_i32 darwin_printf(const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_
 cm_i32 darwin_fprintf(void *stream, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 cm_i32 darwin_sprintf(char *buf, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3);
-cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, cm_usize int_a2, double fp0);
+cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, cm_usize int_a2, const cm_usize *stack_args, double fp0);
 cm_i32 darwin_sscanf(const char *str, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 void  *darwin_fopen(const char *path, const char *mode);
 cm_i32 darwin_fclose(void *fp);
@@ -632,5 +632,50 @@ void          cm_glVertex3f(float x, float y, float z);
 void          cm_glEnd(void);
 void          cm_glFlush(void);
 const char   *cm_glGetString(cm_u32 name);
+
+/* ==================== Swift 5 ABI Runtime (swift_shim.c) ==================== */
+void         *swift_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
+void          swift_register_objc_classes(void);
+void         *cm_swift_allocObject(void *metadata, cm_usize required_size, cm_usize align_mask);
+void         *cm_swift_retain(void *object);
+void          cm_swift_release(void *object);
+cm_u8         cm_swift_isUniquelyReferenced_nonNull_native(void *object);
+void         *cm_swift_weakInit(void **ref, void *value);
+void         *cm_swift_weakLoadStrong(void **ref);
+void          cm_swift_weakDestroy(void **ref);
+cm_id         cm_swift_string_bridge_to_objc(cm_u64 w0, cm_u64 w1);
+cm_isize      cm_swift_string_count(cm_u64 w0, cm_u64 w1);
+
+/* ==================== AVFoundation / CoreMedia / CoreVideo / CoreAudio ==================== */
+typedef struct cm_time {
+    cm_i64 value;
+    cm_i32 timescale;
+    cm_u32 flags;
+    cm_i64 epoch;
+} cm_time_t;
+
+void         *avfoundation_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
+void          avfoundation_register_objc_classes(void);
+int           appkit_render_av_view(cg_context_t *cg, cm_id view_obj,
+                                    cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
+cm_time_t     cm_CMTimeMake(cm_i64 value, cm_i32 timescale);
+cm_time_t     cm_CMTimeAdd(cm_time_t a, cm_time_t b);
+double        cm_CMTimeGetSeconds(cm_time_t t);
+cm_i32        cm_CVPixelBufferCreate(void *alloc, cm_usize width, cm_usize height, cm_u32 pixel_fmt,
+                                     void *attrs, void **out_pb);
+cm_usize      cm_CVPixelBufferGetWidth(void *pb_ptr);
+cm_usize      cm_CVPixelBufferGetHeight(void *pb_ptr);
+void         *cm_CVPixelBufferGetBaseAddress(void *pb_ptr);
+void          cm_CVPixelBufferRelease(void *pb_ptr);
+int           cm_av_media_foundation_available(void);
+
+/* ==================== Direct3D 11 Backend & MSL->HLSL Transpiler ==================== */
+cm_usize      cm_msl_to_hlsl(const char *msl_src, char *out_hlsl, cm_usize out_cap);
+int           cm_d3d11_init(void);
+int           cm_d3d11_is_available(void);
+const char   *cm_d3d11_backend_name(void);
+int           cm_d3d11_render_triangles(cg_context_t *fb, cm_u32 clear_argb,
+                                        const float *verts, cm_usize vert_count,
+                                        const float uniform_tint[4], const float uniform_params[4]);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */

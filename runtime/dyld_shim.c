@@ -16,10 +16,14 @@
 #include "darwin_runtime.h"
 #include <string.h>
 
-#define DYLD_KIND_FUNC       0
-#define DYLD_KIND_DATA       1
-#define DYLD_KIND_OBJC_SEND  2
-#define DYLD_KIND_SNPRINTF   3
+#define DYLD_KIND_FUNC          0
+#define DYLD_KIND_DATA          1
+#define DYLD_KIND_OBJC_SEND     2
+#define DYLD_KIND_SNPRINTF      3
+#define DYLD_KIND_CMTIME_1      4
+#define DYLD_KIND_CMTIME_2_RET  5
+#define DYLD_KIND_CMTIME_2_INT  6
+#define DYLD_KIND_CMTIME_SEC    7
 
 typedef struct dyld_export {
     const char *name;
@@ -517,7 +521,7 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     ds->alloc_exec = alloc_exec;
     ds->free_exec = free_exec;
     ds->mem_ctx = mem_ctx;
-    ds->trampoline_pool_size = CM_PAGE_SIZE * 24u; /* 96 KB = 768 trampolines @ 128B */
+    ds->trampoline_pool_size = CM_PAGE_SIZE * 48u; /* 192 KB = 1536 trampolines @ 128B */
     ds->trampoline_pool = (cm_u8 *)alloc_exec(mem_ctx, ds->trampoline_pool_size);
     if (!ds->trampoline_pool) return CM_ERR_NOMEM;
 
@@ -527,10 +531,12 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     foundation_register_objc_classes();
     nib_register_objc_classes();
     cxx_blocks_register_objc_classes();
+    swift_register_objc_classes();
     quartzcore_register_objc_classes();
     appkit_register_objc_classes();
     appkit_drawing_register_objc_classes();
     media_gpu_register_objc_classes();
+    avfoundation_register_objc_classes();
     return CM_OK;
 }
 
@@ -590,12 +596,15 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x68;
         p[o++] = 0xC3;
     } else if (kind == DYLD_KIND_SNPRINTF) {
-        /* sub rsp, 72 (0x48: 32 shadow + 24 stack args + 8 align + 8 ret = 80 mod 16 == 0) */
+        /* lea r10, [rsp+8]          (SysV caller stack args a3, a4, a5, ...) */
+        p[o++] = 0x4C; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x08;
+        /* sub rsp, 72 (0x48: 32 shadow + 32 stack args + 8 align + 8 ret = 80 mod 16 == 0) */
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x48;
-        /* mov [rsp+0x20], r8; mov [rsp+0x28], r9; movsd [rsp+0x30], xmm0 */
+        /* mov [rsp+0x20], r8 (int_a1); mov [rsp+0x28], r9 (int_a2); mov [rsp+0x30], r10 (stack_args); movsd [rsp+0x38], xmm0 (fp0) */
         p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
         p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x28;
-        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30;
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x30;
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x38;
         /* mov r9, rcx; mov r8, rdx; mov rdx, rsi; mov rcx, rdi */
         p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xC9;
         p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xD0;
@@ -606,6 +615,47 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
         memcpy(p + o, &addr, 8); o += 8;
         p[o++] = 0xFF; p[o++] = 0xD0;
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x48;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CMTIME_1) {
+        /* lea rcx, [rsp+8]; sub rsp, 0x28; movabs rax, addr; call rax; add rsp, 0x28; ret */
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x08;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CMTIME_2_RET) {
+        /* mov rcx, rdi; lea rdx, [rsp+8]; lea r8, [rsp+32]; sub rsp, 0x28; call; add rsp, 0x28; ret */
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x08;
+        p[o++] = 0x4C; p[o++] = 0x8D; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CMTIME_2_INT) {
+        /* lea rcx, [rsp+8]; lea rdx, [rsp+32]; sub rsp, 0x28; call; add rsp, 0x28; ret */
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x08;
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x20;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CMTIME_SEC) {
+        /* mov rcx, rdi; movapd xmm1, xmm0; mov r8, rsi; sub rsp, 0x28; call; add rsp, 0x28; ret */
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
+        p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x28; p[o++] = 0xC8;
+        p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xF0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
         p[o++] = 0xC3;
     } else {
         /* sub rsp, 56 */
@@ -668,5 +718,32 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
 #endif
         }
     }
+
+    /* Modular subsystem symbol tables: Swift 5 ABI & AVFoundation/CoreMedia/CoreVideo/CoreAudio */
+    int sub_kind = 0;
+    const char *canon_name = NULL;
+    void *sub_ptr = swift_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    int from_av = 0;
+    if (!sub_ptr) {
+        sub_ptr = avfoundation_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+        from_av = 1;
+    }
+    if (sub_ptr) {
+        (void)from_av;
+        if (sub_kind == 1) return sub_ptr;
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+        int tk = DYLD_KIND_FUNC;
+        if (from_av) {
+            if (sub_kind == 2) tk = DYLD_KIND_CMTIME_1;
+            else if (sub_kind == 3) tk = DYLD_KIND_CMTIME_2_RET;
+            else if (sub_kind == 4) tk = DYLD_KIND_CMTIME_2_INT;
+            else if (sub_kind == 5) tk = DYLD_KIND_CMTIME_SEC;
+        }
+        return emit_sysv_trampoline(ds, canon_name ? canon_name : sym_name, sub_ptr, tk);
+#else
+        return sub_ptr;
+#endif
+    }
+
     return NULL;
 }

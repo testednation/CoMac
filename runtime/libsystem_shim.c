@@ -368,22 +368,50 @@ cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, c
 }
 
 cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt,
-                            cm_usize int_a0, cm_usize int_a1, cm_usize int_a2, double fp0) {
+                            cm_usize int_a0, cm_usize int_a1, cm_usize int_a2,
+                            const cm_usize *stack_args, double fp0) {
     if (!buf || !fmt) return -1;
-    for (const char *p = fmt; *p; ++p) {
-        if (*p == '%') {
+    cm_u64 fp0_bits = 0;
+    memcpy(&fp0_bits, &fp0, sizeof(fp0_bits));
+
+    cm_u64 slots[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    int first_is_fp = 0;
+    int slot_idx = 0;
+    int int_idx = 0;
+    int fp_idx = 0;
+
+    for (const char *p = fmt; *p && slot_idx < 8; ++p) {
+        if (*p != '%') continue;
+        p++;
+        if (*p == '%') continue;
+        /* Flags, width, precision, length modifiers */
+        while (*p && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' ||
+                      (*p >= '0' && *p <= '9') || *p == '.' ||
+                      *p == 'l' || *p == 'h' || *p == 'z' || *p == 't' || *p == 'j')) {
             p++;
-            if (*p == '%') continue;
-            while (*p && ((*p >= '0' && *p <= '9') || *p == '.' || *p == '-' || *p == '+' || *p == ' ' || *p == '#')) {
-                p++;
-            }
-            if (*p == 'f' || *p == 'g' || *p == 'e' || *p == 'F' || *p == 'G' || *p == 'E') {
-                return snprintf(buf, size, fmt, fp0, int_a0, int_a1);
-            }
-            break;
+        }
+        if (!*p) break;
+        if (*p == 'f' || *p == 'g' || *p == 'e' || *p == 'F' || *p == 'G' || *p == 'E') {
+            if (slot_idx == 0) first_is_fp = 1;
+            slots[slot_idx++] = (fp_idx == 0) ? fp0_bits : 0;
+            fp_idx++;
+        } else {
+            cm_usize v = 0;
+            if (int_idx == 0) v = int_a0;
+            else if (int_idx == 1) v = int_a1;
+            else if (int_idx == 2) v = int_a2;
+            else if (stack_args) v = stack_args[int_idx - 3];
+            slots[slot_idx++] = (cm_u64)v;
+            int_idx++;
         }
     }
-    return snprintf(buf, size, fmt, int_a0, int_a1, int_a2);
+
+    if (first_is_fp) {
+        return snprintf(buf, size, fmt, fp0,
+                        slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
+    }
+    return snprintf(buf, size, fmt,
+                    slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
 }
 
 cm_i32 darwin_sscanf(const char *str, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4) {

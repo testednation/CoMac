@@ -577,6 +577,44 @@ static cm_id imp_pool_drain(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, c
     return NULL;
 }
 
+/* ==================== NSURL ==================== */
+typedef struct nsurl_data {
+    char *path_str;
+} nsurl_data_t;
+
+static cm_id imp_nsurl_make(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    const char *cs = cm_objc_stringUTF8((cm_id)a0);
+    cm_id u = cm_objc_allocInstance("NSURL", sizeof(nsurl_data_t));
+    nsurl_data_t *d = (nsurl_data_t *)cm_objc_instancePayload(u);
+    if (d && cs) {
+        if (strncmp(cs, "file://", 7) == 0) cs += 7;
+        cm_usize len = strlen(cs);
+        d->path_str = (char *)malloc(len + 1);
+        if (d->path_str) memcpy(d->path_str, cs, len + 1);
+    }
+    return u;
+}
+
+static cm_id imp_nsurl_init(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s;
+    return imp_nsurl_make(s, c, a0, a1, a2, a3);
+}
+
+static cm_id imp_nsurl_path(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    nsurl_data_t *d = (nsurl_data_t *)cm_objc_instancePayload(s);
+    const char *p = (d && d->path_str) ? d->path_str : "";
+    return cm_objc_msgSend(cm_objc_getClass("NSString"), cm_sel_registerName("stringWithUTF8String:"),
+                           (cm_usize)p, 0, 0, 0);
+}
+
+static cm_id imp_nsurl_utf8(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    nsurl_data_t *d = (nsurl_data_t *)cm_objc_instancePayload(s);
+    return (cm_id)((d && d->path_str) ? d->path_str : "");
+}
+
 void foundation_register_objc_classes(void) {
     g_std_defaults = NULL;
     g_std_defaults_dict = NULL;
@@ -585,6 +623,13 @@ void foundation_register_objc_classes(void) {
     g_ns_timer_count = 0;
     g_main_bundle = NULL;
     g_file_mgr = NULL;
+
+    cm_objc_registerMethod("NSURL", "fileURLWithPath:", imp_nsurl_make);
+    cm_objc_registerMethod("NSURL", "URLWithString:", imp_nsurl_make);
+    cm_objc_registerMethod("NSURL", "initFileURLWithPath:", imp_nsurl_init);
+    cm_objc_registerMethod("NSURL", "path", imp_nsurl_path);
+    cm_objc_registerMethod("NSURL", "absoluteString", imp_nsurl_path);
+    cm_objc_registerMethod("NSURL", "UTF8String", imp_nsurl_utf8);
 
     cm_objc_registerMethod("NSString", "isEqualToString:", imp_nsstr_isEqual);
     cm_objc_registerMethod("NSString", "hasPrefix:", imp_nsstr_hasPrefix);
