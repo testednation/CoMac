@@ -202,6 +202,25 @@ static cm_id test_objc_hello(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, 
     return (cm_id)(a0 + 42);
 }
 
+static cm_id g_selftest_label = NULL;
+static cm_id g_selftest_app = NULL;
+static int   g_selftest_clicks = 0;
+
+static cm_id test_appkit_on_click(cm_id self, cm_SEL _cmd, cm_usize sender, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)sender; (void)a1; (void)a2; (void)a3;
+    g_selftest_clicks++;
+    if (g_selftest_label) {
+        cm_id s = cm_objc_msgSend(cm_objc_getClass("NSString"),
+                                  cm_sel_registerName("stringWithUTF8String:"),
+                                  (cm_usize)"Clicked!", 0, 0, 0);
+        cm_objc_msgSend(g_selftest_label, cm_sel_registerName("setStringValue:"), (cm_usize)s, 0, 0, 0);
+    }
+    if (g_selftest_app) {
+        cm_objc_msgSend(g_selftest_app, cm_sel_registerName("terminate:"), 0, 0, 0, 0);
+    }
+    return NULL;
+}
+
 static int run_selftest(comac_host_t *host) {
     printf("[CoMac %s] Running cooperative coXNU self-test (%s)...\n",
            COMAC_VERSION_STR,
@@ -330,7 +349,7 @@ static int run_selftest(comac_host_t *host) {
     cg_context_t *cg = cm_NSWindow_GetCGContext(win);
     cm_CGContextSetRGBFillColor(cg, 0x20, 0x60, 0xC0, 0xFF);
     cm_CGContextFillRect(cg, 10, 10, 100, 50);
-    cm_CGContextDrawText(cg, 20, 80, "CoMac 0.2.0", 0xFFFFFFFFu);
+    cm_CGContextDrawText(cg, 20, 80, "CoMac 0.2.1", 0xFFFFFFFFu);
     cm_NSWindow_Flush(win);
     cm_u32 sample_pixel = cg->pixels[20 * cg->stride_pixels + 20];
     cm_NSWindow_Close(win);
@@ -339,6 +358,56 @@ static int run_selftest(comac_host_t *host) {
         return 1;
     }
     printf("  [PASS] cowin + CoreGraphics 8x8 font + resize + title (pixel=0x%08X)\n", sample_pixel);
+
+    /* 6. Cocoa AppKit widget tree + objc_allocateClassPair + hit-test click dispatch */
+    cm_id ctrl_cls = cm_objc_allocateClassPair(cm_objc_getClass("NSObject"), "SelfTestController", 0);
+    cm_objc_registerClassPair(ctrl_cls);
+    cm_objc_registerMethod("SelfTestController", "onBtn:", test_appkit_on_click);
+    cm_id ctrl = cm_objc_msgSend(ctrl_cls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+    ctrl = cm_objc_msgSend(ctrl, cm_sel_registerName("init"), 0, 0, 0, 0);
+
+    cm_id app = cm_objc_msgSend(cm_objc_getClass("NSApplication"),
+                                cm_sel_registerName("sharedApplication"), 0, 0, 0, 0);
+    g_selftest_app = app;
+    g_selftest_clicks = 0;
+
+    double wrect[4] = {0.0, 0.0, 240.0, 120.0};
+    cm_id nswin = cm_objc_msgSend(cm_objc_getClass("NSWindow"), cm_sel_registerName("alloc"), 0, 0, 0, 0);
+    nswin = cm_objc_msgSend_ex(nswin, cm_sel_registerName("initWithContentRect:styleMask:backing:defer:"),
+                               15, 2, 0, wrect);
+    cm_id cv = cm_objc_msgSend(nswin, cm_sel_registerName("contentView"), 0, 0, 0, 0);
+
+    double lrect[4] = {20.0, 75.0, 200.0, 30.0};
+    cm_id lbl = cm_objc_msgSend(cm_objc_getClass("NSTextField"), cm_sel_registerName("alloc"), 0, 0, 0, 0);
+    lbl = cm_objc_msgSend_ex(lbl, cm_sel_registerName("initWithFrame:"), 0, 0, 0, lrect);
+    g_selftest_label = lbl;
+    cm_id init_str = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"),
+                                     (cm_usize)"Ready", 0, 0, 0);
+    cm_objc_msgSend(lbl, cm_sel_registerName("setStringValue:"), (cm_usize)init_str, 0, 0, 0);
+    cm_objc_msgSend(cv, cm_sel_registerName("addSubview:"), (cm_usize)lbl, 0, 0, 0);
+
+    double brect[4] = {40.0, 20.0, 160.0, 40.0};
+    cm_id btn = cm_objc_msgSend(cm_objc_getClass("NSButton"), cm_sel_registerName("alloc"), 0, 0, 0, 0);
+    btn = cm_objc_msgSend_ex(btn, cm_sel_registerName("initWithFrame:"), 0, 0, 0, brect);
+    cm_id btitle = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"),
+                                   (cm_usize)"Press", 0, 0, 0);
+    cm_objc_msgSend(btn, cm_sel_registerName("setTitle:"), (cm_usize)btitle, 0, 0, 0);
+    cm_objc_msgSend(btn, cm_sel_registerName("setTarget:"), (cm_usize)ctrl, 0, 0, 0);
+    cm_objc_msgSend(btn, cm_sel_registerName("setAction:"), (cm_usize)cm_sel_registerName("onBtn:"), 0, 0, 0);
+    cm_objc_msgSend(cv, cm_sel_registerName("addSubview:"), (cm_usize)btn, 0, 0, 0);
+    cm_objc_msgSend(nswin, cm_sel_registerName("makeKeyAndOrderFront:"), 0, 0, 0, 0);
+
+    appkit_queue_simulated_click(120, 114);
+    cm_objc_msgSend(app, cm_sel_registerName("run"), 0, 0, 0, 0);
+
+    cm_id final_ns = cm_objc_msgSend(lbl, cm_sel_registerName("stringValue"), 0, 0, 0, 0);
+    const char *final_txt = (const char *)cm_objc_msgSend(final_ns, cm_sel_registerName("UTF8String"), 0, 0, 0, 0);
+    if (g_selftest_clicks != 1 || !final_txt || strcmp(final_txt, "Clicked!") != 0) {
+        fprintf(stderr, "[FAIL] Cocoa AppKit click dispatch failed (clicks=%d, text='%s')\n",
+                g_selftest_clicks, final_txt ? final_txt : "(null)");
+        return 1;
+    }
+    printf("  [PASS] Cocoa AppKit (NSApplication, NSWindow, NSButton, NSTextField, click='%s')\n", final_txt);
 
     printf("[CoMac] All self-tests passed!\n");
     return 0;
@@ -350,7 +419,7 @@ static void print_usage(void) {
            "  comac [--sim|--driver] [--headless] info\n"
            "  comac [--sim|--driver] [--headless] selftest\n"
            "  comac inspect <mach-o-binary | MyApp.app>\n"
-           "  comac [--sim|--driver] [--headless] [--screenshot out.png] [--env K=V] run <binary|.app> [args...]\n"
+           "  comac [--sim|--driver] [--headless] [--click X,Y ...] [--screenshot out.png] [--env K=V] run <binary|.app> [args...]\n"
            "  comac --version | --help\n",
            COMAC_VERSION_STR, COMAC_ABI_VERSION);
 }
@@ -369,6 +438,11 @@ int main(int argc, char **argv) {
         else if (strcmp(argv[argi], "--headless") == 0) headless = 1;
         else if (strcmp(argv[argi], "--screenshot") == 0 && argi + 1 < argc) {
             screenshot_path = argv[++argi];
+        } else if (strcmp(argv[argi], "--click") == 0 && argi + 1 < argc) {
+            int cx = 0, cy = 0;
+            if (sscanf(argv[++argi], "%d,%d", &cx, &cy) == 2) {
+                appkit_queue_simulated_click(cx, cy);
+            }
         } else if (strcmp(argv[argi], "--env") == 0 && argi + 1 < argc) {
             if (extra_env_count < 32) extra_envs[extra_env_count++] = argv[++argi];
         } else if (strcmp(argv[argi], "--version") == 0 || strcmp(argv[argi], "-v") == 0) {

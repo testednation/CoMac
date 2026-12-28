@@ -12,7 +12,7 @@
  *   3. comac.exe      (Host daemon, CLI runner, cofs/cowin/coinput bridge, and --sim harness)
  */
 
-#define COMAC_VERSION_STR       "0.2.0"
+#define COMAC_VERSION_STR       "0.2.1"
 #define COMAC_ABI_VERSION       0x00020000u
 #define COMAC_DEVICE_NAME_NT    L"\\Device\\CoMacMonitor"
 #define COMAC_SYMLINK_NAME_NT   L"\\DosDevices\\CoMacMonitor"

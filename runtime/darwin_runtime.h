@@ -4,12 +4,12 @@
 #include "../kernel/coxnu.h"
 
 /*
- * Clean-Room C11 Darwin Userland Runtime (v0.2.0):
- *   - dyld symbol resolver (cached x64 SysV->Win64 trampolines + data symbol binding)
- *   - libSystem.B.dylib (POSIX/BSD/Mach/stdio/string/alloc/random APIs)
- *   - libobjc.A.dylib   (interned selectors, classes, instances, superclass lookup, NSString, ARC)
+ * Clean-Room C11 Darwin Userland Runtime (v0.2.1):
+ *   - dyld symbol resolver (cached x64 SysV->Win64 trampolines + objc_msgSend/snprintf ABI bridges)
+ *   - libSystem.B.dylib (POSIX/BSD/Mach/stdio/string/alloc/math/random APIs)
+ *   - libobjc.A.dylib   (interned selectors, dynamic class pairs, guest IMP callouts, NSString, ARC)
  *   - CoreGraphics      (ARGB32 2D software renderer with real 8x8 ASCII bitmap font & alpha blending)
- *   - AppKit            (NSApplication, NSWindow, resize/title/screenshot, NSEvent)
+ *   - AppKit            (Full Cocoa NSApplication/NSWindow/NSView/NSButton/NSTextField/NSMenu/NSProcessInfo)
  */
 
 #define DYLD_MAX_TRAMPOLINES 256
@@ -34,6 +34,9 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
                  coxnu_free_exec_fn free_exec, void *mem_ctx);
 void   dyld_shutdown(dyld_state_t *ds);
 void  *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_name);
+
+/* Architecture-specific Win64 -> SysV guest ObjC IMP callout */
+extern void *comac_call_sysv_imp(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1);
 
 /* --- libSystem.B.dylib clean-room exports --- */
 cm_i64 darwin_write(cm_i32 fd, const void *buf, cm_usize count);
@@ -61,6 +64,7 @@ cm_i32 darwin_puts(const char *s);
 cm_i32 darwin_putchar(cm_i32 ch);
 cm_i32 darwin_printf(const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4, cm_usize a5);
 cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3);
+cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, double fp0);
 cm_i32 darwin_getpid(void);
 cm_i32 darwin_getppid(void);
 cm_u32 darwin_getuid(void);
@@ -100,10 +104,13 @@ char  *darwin_strchr(const char *s, cm_i32 c);
 char  *darwin_strstr(const char *haystack, const char *needle);
 char  *darwin_strdup(const char *s);
 cm_i32 darwin_atoi(const char *s);
+double darwin_atof(const char *s);
+double darwin_strtod(const char *s, char **endptr);
 void  *darwin_dlopen(const char *path, cm_i32 mode);
 void  *darwin_dlsym(void *handle, const char *symbol);
 cm_i32 darwin_dlclose(void *handle);
 void   darwin_stack_chk_fail(void);
+void   darwin_dyld_stub_binder(void);
 extern cm_usize darwin_stack_chk_guard;
 extern cm_u32   darwin_mach_task_self_var;
 
@@ -118,14 +125,21 @@ const char *cm_sel_getName(cm_SEL sel);
 cm_id  cm_objc_getClass(const char *name);
 cm_i32 cm_objc_registerClass(const char *name);
 cm_i32 cm_objc_registerSubclass(const char *name, const char *super_name);
+cm_id  cm_objc_allocateClassPair(cm_id superclass, const char *name, cm_usize extra_bytes);
+void   cm_objc_registerClassPair(cm_id cls);
+cm_i32 cm_class_addMethod(cm_id cls, cm_SEL sel, void *guest_imp, const char *types);
 cm_i32 cm_objc_registerMethod(const char *class_name, const char *sel_name, cm_IMP imp);
 cm_id  cm_objc_allocInstance(const char *class_name, cm_usize extra_bytes);
+void  *cm_objc_instancePayload(cm_id obj);
+const char *cm_objc_className(cm_id obj);
+const void *cm_objc_get_stack_args(void);
 cm_id  cm_objc_retain(cm_id obj);
 void   cm_objc_release(cm_id obj);
 cm_id  cm_objc_autorelease(cm_id obj);
 void  *cm_objc_autoreleasePoolPush(void);
 void   cm_objc_autoreleasePoolPop(void *pool);
 cm_id  cm_objc_msgSend(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3);
+cm_id  cm_objc_msgSend_ex(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, const void *stack_args);
 
 /* --- CoreGraphics (2D ARGB32 Canvas backed by cowin) --- */
 typedef struct cg_context {
@@ -147,7 +161,7 @@ void cm_CGContextFillCircle(cg_context_t *ctx, cm_i32 cx, cm_i32 cy, cm_i32 radi
 void cm_CGContextDrawText(cg_context_t *ctx, cm_i32 x, cm_i32 y, const char *text, cm_u32 argb);
 void cm_CGContextDrawTextScaled(cg_context_t *ctx, cm_i32 x, cm_i32 y, const char *text, cm_u32 argb, cm_u32 scale);
 
-/* --- AppKit (NSApplication / NSWindow / NSEvent backed by cowin + coinput) --- */
+/* --- AppKit (NSApplication / NSWindow / NSView / NSButton / NSTextField / NSMenu) --- */
 typedef struct ns_window {
     cm_u32       window_id;
     cm_u32       width;
@@ -157,6 +171,8 @@ typedef struct ns_window {
     char         title[COMAC_MAX_TITLE];
 } ns_window_t;
 
+void         appkit_register_objc_classes(void);
+void         appkit_queue_simulated_click(cm_i32 x, cm_i32 y);
 ns_window_t *cm_NSWindow_Create(const char *title, cm_u32 width, cm_u32 height);
 void         cm_NSWindow_SetTitle(ns_window_t *win, const char *title);
 cm_i32       cm_NSWindow_Resize(ns_window_t *win, cm_u32 width, cm_u32 height);

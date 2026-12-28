@@ -162,6 +162,25 @@ cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, c
     return snprintf(buf, size, fmt, a1, a2, a3);
 }
 
+cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, double fp0) {
+    if (!buf || !fmt) return -1;
+    /* Detect floating-point format specifier (%f/%g/%e/%F/%G/%E) */
+    for (const char *p = fmt; *p; ++p) {
+        if (*p == '%') {
+            p++;
+            if (*p == '%') continue;
+            while (*p && ((*p >= '0' && *p <= '9') || *p == '.' || *p == '-' || *p == '+' || *p == ' ' || *p == '#')) {
+                p++;
+            }
+            if (*p == 'f' || *p == 'g' || *p == 'e' || *p == 'F' || *p == 'G' || *p == 'E') {
+                return snprintf(buf, size, fmt, fp0, int_a0);
+            }
+            break;
+        }
+    }
+    return snprintf(buf, size, fmt, int_a0, int_a1);
+}
+
 cm_i32 darwin_getpid(void) {
     return (cm_i32)coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_getpid), 0, 0, 0, 0, 0, 0);
 }
@@ -326,6 +345,8 @@ char  *darwin_strdup(const char *s) {
     return p;
 }
 cm_i32 darwin_atoi(const char *s) { return s ? atoi(s) : 0; }
+double darwin_atof(const char *s) { return s ? atof(s) : 0.0; }
+double darwin_strtod(const char *s, char **endptr) { return s ? strtod(s, endptr) : 0.0; }
 
 void *darwin_dlopen(const char *path, cm_i32 mode) {
     (void)path; (void)mode;
@@ -352,4 +373,8 @@ cm_i32 darwin_dlclose(void *handle) {
 void darwin_stack_chk_fail(void) {
     fprintf(stderr, "[CoMac] Stack smashing detected (__stack_chk_fail)\n");
     darwin_abort();
+}
+
+void darwin_dyld_stub_binder(void) {
+    /* All lazy pointers are eagerly bound at load time by coXNU */
 }

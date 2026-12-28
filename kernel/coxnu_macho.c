@@ -338,6 +338,10 @@ static cm_i32 process_dyld_bind(coxnu_kernel_t *k, coxnu_image_t *img,
                                              : NULL;
                 void *resolved = sym_name ? k->resolve_sym(k->dyld_ctx, dylib_hint, sym_name) : NULL;
                 if (!resolved && !is_weak) {
+                    fprintf(stderr, "[CoMac] Unresolved symbol: %s%s%s\n",
+                            sym_name ? sym_name : "(null)",
+                            dylib_hint ? " from " : "",
+                            dylib_hint ? dylib_hint : "");
                     return CM_ERR_NOENT;
                 }
                 cm_u64 val = resolved ? (cm_u64)((cm_i64)(cm_usize)resolved + addend) : 0;
@@ -459,7 +463,10 @@ static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
                         }
                         if (!strtab_is_nul_terminated(sym_pool, sym_pool_sz, name_off)) return CM_ERR_BADFMT;
                         void *resolved = k->resolve_sym ? k->resolve_sym(k->dyld_ctx, NULL, sym_pool + name_off) : NULL;
-                        if (!resolved && !weak) return CM_ERR_NOENT;
+                        if (!resolved && !weak) {
+                            fprintf(stderr, "[CoMac] Unresolved chained symbol: %s\n", sym_pool + name_off);
+                            return CM_ERR_NOENT;
+                        }
                         *(cm_u64 *)(img->mapped_base + dst) =
                             resolved ? (cm_u64)((cm_i64)(cm_usize)resolved + inline_addend + imp_addend) : 0;
                         img->bound_symbols++;
@@ -488,7 +495,10 @@ static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
                         int weak = (int)((imp->packed >> 8) & 1u);
                         if (!strtab_is_nul_terminated(sym_pool, sym_pool_sz, name_off)) return CM_ERR_BADFMT;
                         void *resolved = k->resolve_sym ? k->resolve_sym(k->dyld_ctx, NULL, sym_pool + name_off) : NULL;
-                        if (!resolved && !weak) return CM_ERR_NOENT;
+                        if (!resolved && !weak) {
+                            fprintf(stderr, "[CoMac] Unresolved chained symbol: %s\n", sym_pool + name_off);
+                            return CM_ERR_NOENT;
+                        }
                         *(cm_u32 *)(img->mapped_base + dst) =
                             resolved ? (cm_u32)((cm_usize)resolved + addend) : 0;
                         img->bound_symbols++;

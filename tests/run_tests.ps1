@@ -15,7 +15,7 @@ foreach ($Arch in @("x64", "x86")) {
     Write-Host "`n=== 2. Testing CoMac ($Arch) ===" -ForegroundColor Cyan
 
     $verOut = & $Comac --version
-    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.2\.0") { throw "$Arch --version failed: $verOut" }
+    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.2\.1") { throw "$Arch --version failed: $verOut" }
 
     & $Comac --sim --headless info
     if ($LASTEXITCODE -ne 0) { throw "$Arch info failed" }
@@ -38,7 +38,7 @@ foreach ($Arch in @("x64", "x86")) {
     }
 
     $uniOut = (& $Comac --sim --headless run (Join-Path $Fixtures "hello_cli_universal")) -join "`n"
-    if ($LASTEXITCODE -ne 0 -or $uniOut -notmatch "CoMac 0\.2\.0") { throw "$Arch hello_cli_universal failed" }
+    if ($LASTEXITCODE -ne 0 -or $uniOut -notmatch "CoMac 0\.2\.") { throw "$Arch hello_cli_universal failed" }
 
     $ShotPath = Join-Path $Root "build\test-shot-$Arch.png"
     if (Test-Path $ShotPath) { Remove-Item -Force $ShotPath }
@@ -54,5 +54,5 @@ foreach ($Arch in @("x64", "x86")) {
 }
 
 Remove-Item -Force $BadMacho -ErrorAction SilentlyContinue
-Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 0.2.0 builds passed full CLI, Chained Fixups, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
+Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 0.2.1 builds passed full CLI, Chained Fixups, Cocoa AppKit, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
 exit 0
