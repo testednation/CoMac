@@ -235,7 +235,8 @@ static const dyld_export_t g_exports[] = {
     { "_objc_msgSend",                (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
     { "_objc_msgSend_stret",          (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
     { "_objc_msgSend_fpret",          (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
-    { "_objc_msgSendSuper2",          (void *)cm_objc_msgSendSuper2,       DYLD_KIND_FUNC },
+    { "_objc_msgSendSuper2",          (void *)cm_objc_msgSendSuper2_sysv,  DYLD_KIND_OBJC_SEND },
+    { "__objc_empty_cache",           (void *)&cm_objc_empty_cache[0],     DYLD_KIND_DATA },
     { "_objc_retain",                 (void *)cm_objc_retain,              DYLD_KIND_FUNC },
     { "_objc_release",                (void *)cm_objc_release,             DYLD_KIND_FUNC },
     { "_objc_autorelease",            (void *)cm_objc_autorelease,         DYLD_KIND_FUNC },
@@ -396,6 +397,7 @@ static const dyld_export_t g_exports[] = {
 
     /* AppKit.framework */
     { "_NSApplicationMain",           (void *)cm_NSApplicationMain,        DYLD_KIND_FUNC },
+    { "_NSRectFill",                  (void *)cm_NSRectFill,               DYLD_KIND_FUNC },
     { "_NSWindow_Create",             (void *)cm_NSWindow_Create,          DYLD_KIND_FUNC },
     { "_NSWindow_SetTitle",           (void *)cm_NSWindow_SetTitle,        DYLD_KIND_FUNC },
     { "_NSWindow_Resize",             (void *)cm_NSWindow_Resize,          DYLD_KIND_FUNC },
@@ -424,8 +426,10 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     objc_runtime_init();
     cf_runtime_init();
     foundation_register_objc_classes();
+    nib_register_objc_classes();
     quartzcore_register_objc_classes();
     appkit_register_objc_classes();
+    appkit_drawing_register_objc_classes();
     return CM_OK;
 }
 
@@ -484,18 +488,30 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
         /* add rsp, 0x68; ret */
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x68;
         p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_SNPRINTF) {
+        /* sub rsp, 72 (0x48: 32 shadow + 24 stack args + 8 align + 8 ret = 80 mod 16 == 0) */
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x48;
+        /* mov [rsp+0x20], r8; mov [rsp+0x28], r9; movsd [rsp+0x30], xmm0 */
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x28;
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30;
+        /* mov r9, rcx; mov r8, rdx; mov rdx, rsi; mov rcx, rdi */
+        p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xC9;
+        p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF2;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
+        /* movabs rax, addr; call rax; add rsp, 72; ret */
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x48;
+        p[o++] = 0xC3;
     } else {
         /* sub rsp, 56 */
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x38;
-        if (kind == DYLD_KIND_SNPRINTF) {
-            /* mov [rsp+0x20], r8; movsd [rsp+0x28], xmm0 */
-            p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
-            p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x28;
-        } else {
-            /* mov [rsp+0x20], r8; mov [rsp+0x28], r9 */
-            p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
-            p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x28;
-        }
+        /* mov [rsp+0x20], r8; mov [rsp+0x28], r9 */
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x28;
         /* mov r9, rcx; mov r8, rdx; mov rdx, rsi; mov rcx, rdi */
         p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xC9;
         p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xD0;

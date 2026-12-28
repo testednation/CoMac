@@ -49,7 +49,11 @@ void   dyld_shutdown(dyld_state_t *ds);
 void  *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_name);
 
 /* Architecture-specific Win64 -> SysV guest callout (ObjC IMP / pthread / dispatch / qsort) */
-extern void *comac_call_sysv_imp(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1);
+extern void *comac_call_sysv_imp3(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1, cm_usize a2);
+static inline void *comac_call_sysv_imp(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1) {
+    return comac_call_sysv_imp3(imp, self, sel, a0, a1, 0);
+}
+extern void *comac_call_sysv_imp_rect(void *imp, void *self, const char *sel, const double rect[4]);
 
 /* ==================== libSystem.B.dylib ==================== */
 typedef struct darwin_dirent {
@@ -104,7 +108,7 @@ cm_i32 darwin_printf(const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_
 cm_i32 darwin_fprintf(void *stream, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 cm_i32 darwin_sprintf(char *buf, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3);
-cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, double fp0);
+cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, cm_usize int_a2, double fp0);
 cm_i32 darwin_sscanf(const char *str, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 void  *darwin_fopen(const char *path, const char *mode);
 cm_i32 darwin_fclose(void *fp);
@@ -260,8 +264,10 @@ typedef struct cf_constant_string {
 } cf_constant_string_t;
 
 extern cm_usize cm_cf_constant_string_class[4];
+extern cm_u64   cm_objc_empty_cache[4];
 
 void   objc_runtime_init(void);
+void   objc_register_macho_image(coxnu_image_t *img);
 cm_SEL cm_sel_registerName(const char *name);
 const char *cm_sel_getName(cm_SEL sel);
 cm_id  cm_objc_getClass(const char *name);
@@ -278,6 +284,9 @@ cm_i32 cm_objc_registerMethod(const char *class_name, const char *sel_name, cm_I
 cm_id  cm_objc_allocInstance(const char *class_name, cm_usize extra_bytes);
 void  *cm_objc_instancePayload(cm_id obj);
 const char *cm_objc_className(cm_id obj);
+int    cm_objc_isKindOfClassName(cm_id obj, const char *class_name);
+int    cm_objc_hasGuestMethod(cm_id obj, const char *sel_name);
+void   cm_objc_sendRect(cm_id obj, const char *sel_name, const double rect[4]);
 int    cm_objc_isConstantString(cm_id obj);
 const char *cm_objc_stringUTF8(cm_id nsstr);
 const void *cm_objc_get_stack_args(void);
@@ -304,6 +313,7 @@ cm_id  cm_objc_msgSend(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usiz
 cm_id  cm_objc_msgSend_ex(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, const void *stack_args);
 cm_id  cm_objc_msgSend_sysv(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, objc_call_extra_t *extra);
 cm_id  cm_objc_msgSendSuper2(objc_super_t *super_info, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3);
+cm_id  cm_objc_msgSendSuper2_sysv(objc_super_t *super_info, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, objc_call_extra_t *extra);
 
 /* ==================== CoreFoundation.framework ==================== */
 typedef const void *cm_CFTypeRef;
@@ -501,7 +511,16 @@ typedef struct ns_window {
     char         title[COMAC_MAX_TITLE];
 } ns_window_t;
 
+void         nib_register_objc_classes(void);
 void         appkit_register_objc_classes(void);
+void         appkit_drawing_register_objc_classes(void);
+void         appkit_gfx_push(cg_context_t *cg, cm_i32 ox, cm_i32 oy, cm_i32 vh);
+void         appkit_gfx_pop(void);
+void         appkit_gfx_set_fill(cm_u32 argb);
+void         appkit_gfx_set_stroke(cm_u32 argb);
+void         appkit_render_extended_view(cg_context_t *cg, cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
+int          appkit_hit_test_extended_view(cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 click_x, cm_i32 click_y);
+void         cm_NSRectFill(cg_rect_t rect);
 void         appkit_queue_simulated_click(cm_i32 x, cm_i32 y);
 void         appkit_queue_simulated_text(const char *text);
 cm_i32       cm_NSApplicationMain(cm_i32 argc, const char **argv);

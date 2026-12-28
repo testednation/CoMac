@@ -286,14 +286,13 @@ static void cocoa_render_view_tree(cg_context_t *cg, cm_id view_obj,
     cocoa_view_data_t *vd = (cocoa_view_data_t *)cm_objc_instancePayload(view_obj);
     if (!vd || vd->hidden) return;
 
-    const char *cname = cm_objc_className(view_obj);
     cm_i32 vx = parent_x + (cm_i32)vd->frame.x;
     cm_i32 vw = (cm_i32)vd->frame.w;
     cm_i32 vh = (cm_i32)vd->frame.h;
     /* Flip Cocoa bottom-left Y to Win32 top-down Y within parent */
     cm_i32 vy = parent_y + (parent_h - (cm_i32)(vd->frame.y + vd->frame.h));
 
-    if (strcmp(cname, "NSBox") == 0) {
+    if (cm_objc_isKindOfClassName(view_obj, "NSBox")) {
         cm_u32 fill = vd->bg_argb ? vd->bg_argb : 0xFF23252Bu;
         cm_CGContextSetRGBFillColor(cg, (fill >> 16) & 0xFF, (fill >> 8) & 0xFF, fill & 0xFF, (fill >> 24) & 0xFF);
         cm_CGContextFillRoundedRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh, vd->corner_radius > 0 ? (cm_u32)vd->corner_radius : 10);
@@ -302,7 +301,7 @@ static void cocoa_render_view_tree(cg_context_t *cg, cm_id view_obj,
         if (vd->text[0]) {
             cm_CGContextDrawTextScaled(cg, vx + 12, vy + 8, vd->text, 0xFFB8C0D0u, 1);
         }
-    } else if (strcmp(cname, "NSButton") == 0) {
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSButton")) {
         if (vd->button_type == 3) {
             /* macOS Switch / Checkbox */
             cm_i32 box_sz = 18;
@@ -352,7 +351,7 @@ static void cocoa_render_view_tree(cg_context_t *cg, cm_id view_obj,
             cm_u32 fg = vd->fg_argb ? vd->fg_argb : 0xFFFFFFFFu;
             cm_CGContextDrawTextScaled(cg, tx, ty, vd->text, fg, scale);
         }
-    } else if (strcmp(cname, "NSTextField") == 0) {
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSTextField")) {
         if (vd->draws_bg || vd->bezeled || vd->bg_argb) {
             cm_u32 bg = vd->bg_argb ? vd->bg_argb : 0xFF141519u;
             cm_CGContextSetRGBFillColor(cg, (bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF, (bg >> 24) & 0xFF);
@@ -373,7 +372,7 @@ static void cocoa_render_view_tree(cg_context_t *cg, cm_id view_obj,
         cm_i32 ty = vy + (vh - th_px) / 2;
         cm_u32 fg = vd->fg_argb ? vd->fg_argb : 0xFFFFFFFFu;
         cm_CGContextDrawTextScaled(cg, tx, ty, vd->text, fg, scale);
-    } else if (strcmp(cname, "NSProgressIndicator") == 0) {
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSProgressIndicator")) {
         cm_i32 bar_h = (vh > 14) ? 12 : (vh > 4 ? vh : 10);
         cm_i32 by = vy + (vh - bar_h) / 2;
         cm_CGContextSetRGBFillColor(cg, 0x2C, 0x2E, 0x36, 0xFF);
@@ -387,7 +386,7 @@ static void cocoa_render_view_tree(cg_context_t *cg, cm_id view_obj,
             cm_CGContextSetRGBFillColor(cg, 0x0A, 0x84, 0xFF, 0xFF);
             cm_CGContextFillRoundedRect(cg, vx, by, fw, (cm_u32)bar_h, (cm_u32)(bar_h / 2));
         }
-    } else if (strcmp(cname, "NSSlider") == 0) {
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSSlider")) {
         cm_i32 track_h = 6;
         cm_i32 ty = vy + (vh - track_h) / 2;
         cm_CGContextSetRGBFillColor(cg, 0x34, 0x36, 0x40, 0xFF);
@@ -404,10 +403,22 @@ static void cocoa_render_view_tree(cg_context_t *cg, cm_id view_obj,
         /* macOS circular slider thumb */
         cm_CGContextSetRGBFillColor(cg, 0xF2, 0xF4, 0xF8, 0xFF);
         cm_CGContextFillCircle(cg, kx, vy + vh / 2, 9);
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSImageView") ||
+               cm_objc_isKindOfClassName(view_obj, "NSScrollView") ||
+               cm_objc_isKindOfClassName(view_obj, "NSTableView")) {
+        appkit_render_extended_view(cg, view_obj, vx, vy, vw, vh);
     } else if (vd->bg_argb) {
         cm_CGContextSetRGBFillColor(cg, (vd->bg_argb >> 16) & 0xFF, (vd->bg_argb >> 8) & 0xFF,
                                     vd->bg_argb & 0xFF, (vd->bg_argb >> 24) & 0xFF);
         cm_CGContextFillRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh);
+    }
+
+    /* Invoke guest Objective-C custom -drawRect: if overridden on this NSView subclass! */
+    if (cm_objc_hasGuestMethod(view_obj, "drawRect:")) {
+        double local_rect[4] = { 0.0, 0.0, (double)vw, (double)vh };
+        appkit_gfx_push(cg, vx, vy, vh);
+        cm_objc_sendRect(view_obj, "drawRect:", local_rect);
+        appkit_gfx_pop();
     }
 
     for (cm_u32 i = 0; i < vd->subview_count; ++i) {
@@ -489,8 +500,7 @@ static int cocoa_hit_test_tree(cm_id win_obj, cocoa_window_data_t *wd, cm_id vie
 
     if (click_x < vx || click_x >= vx + vw || click_y < vy || click_y >= vy + vh) return 0;
 
-    const char *cname = cm_objc_className(view_obj);
-    if (strcmp(cname, "NSButton") == 0) {
+    if (cm_objc_isKindOfClassName(view_obj, "NSButton")) {
         if (vd->button_type == 3 || vd->button_type == 2) {
             vd->state = vd->state ? 0 : 1;
         }
@@ -499,7 +509,7 @@ static int cocoa_hit_test_tree(cm_id win_obj, cocoa_window_data_t *wd, cm_id vie
         }
         cocoa_render_window(win_obj);
         return 1;
-    } else if (strcmp(cname, "NSSlider") == 0) {
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSSlider")) {
         double frac = (vw > 0) ? ((double)(click_x - vx) / (double)vw) : 0.0;
         if (frac < 0.0) frac = 0.0;
         if (frac > 1.0) frac = 1.0;
@@ -510,8 +520,11 @@ static int cocoa_hit_test_tree(cm_id win_obj, cocoa_window_data_t *wd, cm_id vie
         }
         cocoa_render_window(win_obj);
         return 1;
-    } else if (strcmp(cname, "NSTextField") == 0 && vd->editable) {
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSTextField") && vd->editable) {
         wd->focused_view = view_obj;
+        cocoa_render_window(win_obj);
+        return 1;
+    } else if (appkit_hit_test_extended_view(view_obj, vx, vy, click_x, click_y)) {
         cocoa_render_window(win_obj);
         return 1;
     }
@@ -718,7 +731,7 @@ static cm_id imp_nswin_initWithContentRect(cm_id self, cm_SEL _cmd, cm_usize a0,
 
     if (!g_shared_app) g_shared_app = cm_objc_allocInstance("NSApplication", sizeof(cocoa_app_data_t));
     cocoa_app_data_t *ad = (cocoa_app_data_t *)cm_objc_instancePayload(g_shared_app);
-    if (ad && ad->window_count < COCOA_MAX_WINDOWS) ad->windows[ad->window_count++] = self;
+    if (ad && ad->window_count < COCOA_MAX_WINDOWS) ad->windows[ad->window_count++] = cm_objc_retain(self);
     return self;
 }
 
@@ -787,10 +800,22 @@ static cm_id imp_nsview_addSubview(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usiz
     cocoa_view_data_t *parent = (cocoa_view_data_t *)cm_objc_instancePayload(self);
     cocoa_view_data_t *child = (cocoa_view_data_t *)cm_objc_instancePayload((cm_id)a0);
     if (parent && child && parent->subview_count < COCOA_MAX_SUBVIEWS) {
-        parent->subviews[parent->subview_count++] = (cm_id)a0;
+        parent->subviews[parent->subview_count++] = cm_objc_retain((cm_id)a0);
         if (parent->owner_window) propagate_owner_window((cm_id)a0, parent->owner_window);
     }
     return NULL;
+}
+
+static cm_id imp_nsview_subviews(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cocoa_view_data_t *vd = (cocoa_view_data_t *)cm_objc_instancePayload(self);
+    cm_id arr = cm_objc_msgSend(cm_objc_getClass("NSMutableArray"), cm_sel_registerName("array"), 0, 0, 0, 0);
+    if (vd && arr) {
+        for (cm_u32 i = 0; i < vd->subview_count; ++i) {
+            cm_objc_msgSend(arr, cm_sel_registerName("addObject:"), (cm_usize)vd->subviews[i], 0, 0, 0);
+        }
+    }
+    return arr;
 }
 
 static cm_id imp_nsview_layer(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -805,6 +830,13 @@ static cm_id imp_nsview_setHidden(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize
     (void)_cmd; (void)a1; (void)a2; (void)a3;
     cocoa_view_data_t *vd = (cocoa_view_data_t *)cm_objc_instancePayload(self);
     if (vd) vd->hidden = a0 ? 1 : 0;
+    return NULL;
+}
+
+static cm_id imp_nsview_setNeedsDisplay(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    cocoa_view_data_t *vd = (cocoa_view_data_t *)cm_objc_instancePayload(self);
+    if (a0 && vd && vd->owner_window) cocoa_render_window(vd->owner_window);
     return NULL;
 }
 
@@ -982,6 +1014,9 @@ static cm_id imp_color_gray(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usiz
 static cm_id imp_color_dark(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3)   { (void)s;(void)c;(void)a0;(void)a1;(void)a2;(void)a3; return make_nscolor(0xFF2C2C2Eu); }
 static cm_id imp_color_clear(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3)  { (void)s;(void)c;(void)a0;(void)a1;(void)a2;(void)a3; return make_nscolor(0x00000000u); }
 static cm_id imp_color_cg(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3)     { (void)c;(void)a0;(void)a1;(void)a2;(void)a3; return s; }
+static cm_id imp_color_setFill(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3)   { (void)c;(void)a0;(void)a1;(void)a2;(void)a3; appkit_gfx_set_fill(color_argb(s, 0xFFFFFFFFu)); return NULL; }
+static cm_id imp_color_setStroke(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) { (void)c;(void)a0;(void)a1;(void)a2;(void)a3; appkit_gfx_set_stroke(color_argb(s, 0xFFFFFFFFu)); return NULL; }
+static cm_id imp_color_set(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3)       { (void)c;(void)a0;(void)a1;(void)a2;(void)a3; cm_u32 col = color_argb(s, 0xFFFFFFFFu); appkit_gfx_set_fill(col); appkit_gfx_set_stroke(col); return NULL; }
 
 static cm_id imp_font_sys(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
@@ -1125,10 +1160,11 @@ void appkit_register_objc_classes(void) {
 
     cm_objc_registerMethod("NSView", "initWithFrame:", imp_nsview_initWithFrame);
     cm_objc_registerMethod("NSView", "addSubview:", imp_nsview_addSubview);
+    cm_objc_registerMethod("NSView", "subviews", imp_nsview_subviews);
     cm_objc_registerMethod("NSView", "setWantsLayer:", imp_nsapp_noop);
     cm_objc_registerMethod("NSView", "layer", imp_nsview_layer);
     cm_objc_registerMethod("NSView", "setHidden:", imp_nsview_setHidden);
-    cm_objc_registerMethod("NSView", "setNeedsDisplay:", imp_nsapp_noop);
+    cm_objc_registerMethod("NSView", "setNeedsDisplay:", imp_nsview_setNeedsDisplay);
 
     cm_objc_registerMethod("NSControl", "setTarget:", imp_btn_setTarget);
     cm_objc_registerMethod("NSControl", "setAction:", imp_btn_setAction);
@@ -1199,6 +1235,9 @@ void appkit_register_objc_classes(void) {
     cm_objc_registerMethod("NSColor", "controlBackgroundColor", imp_color_dark);
     cm_objc_registerMethod("NSColor", "clearColor", imp_color_clear);
     cm_objc_registerMethod("NSColor", "CGColor", imp_color_cg);
+    cm_objc_registerMethod("NSColor", "setFill", imp_color_setFill);
+    cm_objc_registerMethod("NSColor", "setStroke", imp_color_setStroke);
+    cm_objc_registerMethod("NSColor", "set", imp_color_set);
 
     cm_objc_registerMethod("NSFont", "systemFontOfSize:", imp_font_sys);
     cm_objc_registerMethod("NSFont", "boldSystemFontOfSize:", imp_font_sys);

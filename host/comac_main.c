@@ -481,7 +481,43 @@ static int run_selftest(comac_host_t *host) {
     }
     printf("  [PASS] pthreads + libm (sqrt=%.1f) + CGBitmapContext (%zux32) + NSPasteboard\n", hyp, (size_t)iw);
 
-    printf("[CoMac] All 9 subsystem self-tests passed!\n");
+    /* 10. bplist00 NSKeyedUnarchiver + NSImage/NSBezierPath offscreen focus + NSOpenPanel */
+    /* Minimal valid bplist00 containing a single ASCII string "CoMacNIB" */
+    static const cm_u8 sample_bplist[] = {
+        'b','p','l','i','s','t','0','0',
+        0x58, 'C','o','M','a','c','N','I','B', /* obj 0 at offset 8: 8-char ASCII string */
+        0x08,                                  /* offset table at offset 17: 1-byte offset = 8 */
+        0,0,0,0,0,0, 1, 1,                     /* unused[6], offsetIntSize=1, objectRefSize=1 */
+        0,0,0,0,0,0,0,1,                       /* numObjects = 1 */
+        0,0,0,0,0,0,0,0,                       /* topObject = 0 */
+        0,0,0,0,0,0,0,17                       /* offsetTableOffset = 17 */
+    };
+    cm_id bp_data = cm_objc_msgSend(cm_objc_getClass("NSData"), cm_sel_registerName("dataWithBytes:length:"),
+                                    (cm_usize)sample_bplist, sizeof(sample_bplist), 0, 0);
+    cm_id bp_str = cm_objc_msgSend(cm_objc_getClass("NSKeyedUnarchiver"),
+                                   cm_sel_registerName("unarchiveObjectWithData:"), (cm_usize)bp_data, 0, 0, 0);
+    cm_id img = cm_objc_msgSend(cm_objc_getClass("NSImage"), cm_sel_registerName("alloc"), 0, 0, 0, 0);
+    img = cm_objc_msgSend(img, cm_sel_registerName("initWithSize:"), 0, 0, 0, 0);
+    cm_objc_msgSend(img, cm_sel_registerName("lockFocus"), 0, 0, 0, 0);
+    cm_id ocol = cm_objc_msgSend(cm_objc_getClass("NSColor"), cm_sel_registerName("systemOrangeColor"), 0, 0, 0, 0);
+    cm_objc_msgSend(ocol, cm_sel_registerName("setFill"), 0, 0, 0, 0);
+    double r16[4] = { 0.0, 0.0, 32.0, 32.0 };
+    cm_id bp = cm_objc_msgSend_ex(cm_objc_getClass("NSBezierPath"), cm_sel_registerName("bezierPathWithOvalInRect:"),
+                                  0, 0, 0, r16);
+    cm_objc_msgSend(bp, cm_sel_registerName("fill"), 0, 0, 0, 0);
+    cm_objc_msgSend(img, cm_sel_registerName("unlockFocus"), 0, 0, 0, 0);
+
+    cm_id op = cm_objc_msgSend(cm_objc_getClass("NSOpenPanel"), cm_sel_registerName("openPanel"), 0, 0, 0, 0);
+    cm_isize opr = (cm_isize)cm_objc_msgSend(op, cm_sel_registerName("runModal"), 0, 0, 0, 0);
+    if (!bp_str || strcmp(cm_objc_stringUTF8(bp_str), "CoMacNIB") != 0 || opr != 1) {
+        fprintf(stderr, "[FAIL] bplist00/NSImage/NSOpenPanel failed (bp='%s', opr=%lld)\n",
+                bp_str ? cm_objc_stringUTF8(bp_str) : "(null)", (long long)opr);
+        return 1;
+    }
+    printf("  [PASS] bplist00 NSKeyedUnarchiver ('%s') + NSImage/NSBezierPath + NSOpenPanel\n",
+           cm_objc_stringUTF8(bp_str));
+
+    printf("[CoMac] All 10 subsystem self-tests passed!\n");
     return 0;
 }
 
@@ -611,10 +647,10 @@ int main(int argc, char **argv) {
                         exit_code = 1;
                     } else {
                         snprintf(img.exec_path, sizeof(img.exec_path), "%s", exe_path);
-                        printf("[CoMac] Loaded %u-bit Mach-O%s: %s (dylibs=%u, bound_syms=%u, rebased=%u, inits=%u)\n",
+                        printf("[CoMac] Loaded %u-bit Mach-O%s: %s (dylibs=%u, bound_syms=%u, rebased=%u, objc_classes=%u, inits=%u)\n",
                                img.arch_bits, is_bundle ? " (.app bundle)" : "",
                                exe_path, img.dylib_count, img.bound_symbols,
-                               img.rebased_ptrs, img.init_func_count);
+                               img.rebased_ptrs, img.objc_classes_loaded, img.init_func_count);
 
                         char env_home[MAX_PATH + 16];
                         char env_user[128];

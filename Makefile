@@ -17,9 +17,11 @@ CORE_SRCS := \
 	runtime/objc_shim.c \
 	runtime/corefoundation_shim.c \
 	runtime/foundation_shim.c \
+	runtime/nib_shim.c \
 	runtime/coregraphics_shim.c \
 	runtime/quartzcore_shim.c \
 	runtime/appkit_shim.c \
+	runtime/appkit_drawing_shim.c \
 	host/comac_backend.c \
 	host/comac_cofs.c \
 	host/comac_cowin.c \

@@ -16,7 +16,8 @@ g_comac_exit_rbp QWORD 0
 .CODE
 
 PUBLIC comac_enter_macho_main
-PUBLIC comac_call_sysv_imp
+PUBLIC comac_call_sysv_imp3
+PUBLIC comac_call_sysv_imp_rect
 PUBLIC comac_unwind_exit
 
 comac_enter_macho_main PROC FRAME
@@ -111,8 +112,8 @@ comac_exit_epilog_x64::
     ret
 comac_enter_macho_main ENDP
 
-; void *comac_call_sysv_imp(void *imp, void *self, const char *sel, uint64_t a0, uint64_t a1)
-comac_call_sysv_imp PROC FRAME
+; void *comac_call_sysv_imp3(void *imp, void *self, const char *sel, uint64_t a0, uint64_t a1, uint64_t a2)
+comac_call_sysv_imp3 PROC FRAME
     push rbp
     .pushreg rbp
     mov  rbp, rsp
@@ -157,13 +158,14 @@ comac_call_sysv_imp PROC FRAME
     .savexmm128 xmm15, 144
     .endprolog
 
-    ; Win64: RCX=imp, RDX=self, R8=sel, R9=a0, [rbp+48]=a1
-    ; SysV : RDI=self, RSI=sel, RDX=a0, RCX=a1
+    ; Win64: RCX=imp, RDX=self, R8=sel, R9=a0, [rbp+48]=a1, [rbp+56]=a2
+    ; SysV : RDI=self, RSI=sel, RDX=a0, RCX=a1, R8=a2
     mov  rax, rcx
     mov  rdi, rdx
     mov  rsi, r8
     mov  rdx, r9
     mov  rcx, qword ptr [rbp + 48]
+    mov  r8,  qword ptr [rbp + 56]
 
     call rax
 
@@ -188,7 +190,91 @@ comac_call_sysv_imp PROC FRAME
     pop  rbx
     pop  rbp
     ret
-comac_call_sysv_imp ENDP
+comac_call_sysv_imp3 ENDP
+
+; void *comac_call_sysv_imp_rect(void *imp, void *self, const char *sel, const double rect[4])
+comac_call_sysv_imp_rect PROC FRAME
+    push rbp
+    .pushreg rbp
+    mov  rbp, rsp
+    .setframe rbp, 0
+    push rbx
+    .pushreg rbx
+    push rdi
+    .pushreg rdi
+    push rsi
+    .pushreg rsi
+    push r12
+    .pushreg r12
+    push r13
+    .pushreg r13
+    push r14
+    .pushreg r14
+    push r15
+    .pushreg r15
+
+    sub  rsp, 200
+    .allocstack 200
+
+    movdqa xmmword ptr [rsp + 32],  xmm6
+    .savexmm128 xmm6, 32
+    movdqa xmmword ptr [rsp + 48],  xmm7
+    .savexmm128 xmm7, 48
+    movdqa xmmword ptr [rsp + 64],  xmm8
+    .savexmm128 xmm8, 64
+    movdqa xmmword ptr [rsp + 80],  xmm9
+    .savexmm128 xmm9, 80
+    movdqa xmmword ptr [rsp + 96],  xmm10
+    .savexmm128 xmm10, 96
+    movdqa xmmword ptr [rsp + 112], xmm11
+    .savexmm128 xmm11, 112
+    movdqa xmmword ptr [rsp + 128], xmm12
+    .savexmm128 xmm12, 128
+    movdqa xmmword ptr [rsp + 144], xmm13
+    .savexmm128 xmm13, 144
+    movdqa xmmword ptr [rsp + 160], xmm14
+    .savexmm128 xmm14, 160
+    movdqa xmmword ptr [rsp + 176], xmm15
+    .savexmm128 xmm15, 176
+    .endprolog
+
+    mov  rax, qword ptr [r9 + 0]
+    mov  qword ptr [rsp + 0], rax
+    mov  rax, qword ptr [r9 + 8]
+    mov  qword ptr [rsp + 8], rax
+    mov  rax, qword ptr [r9 + 16]
+    mov  qword ptr [rsp + 16], rax
+    mov  rax, qword ptr [r9 + 24]
+    mov  qword ptr [rsp + 24], rax
+
+    mov  rax, rcx
+    mov  rdi, rdx
+    mov  rsi, r8
+
+    call rax
+
+    movdqa xmm6,  xmmword ptr [rsp + 32]
+    movdqa xmm7,  xmmword ptr [rsp + 48]
+    movdqa xmm8,  xmmword ptr [rsp + 64]
+    movdqa xmm9,  xmmword ptr [rsp + 80]
+    movdqa xmm10, xmmword ptr [rsp + 96]
+    movdqa xmm11, xmmword ptr [rsp + 112]
+    movdqa xmm12, xmmword ptr [rsp + 128]
+    movdqa xmm13, xmmword ptr [rsp + 144]
+    movdqa xmm14, xmmword ptr [rsp + 160]
+    movdqa xmm15, xmmword ptr [rsp + 176]
+
+    add  rsp, 200
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rsi
+    pop  rdi
+    pop  rbx
+    pop  rbp
+    ret
+comac_call_sysv_imp_rect ENDP
 
 comac_unwind_exit PROC
     mov  eax, ecx

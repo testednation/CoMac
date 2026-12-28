@@ -54,8 +54,18 @@ typedef struct coxnu_image {
     cm_u32    rebased_ptrs;
     cm_u32    init_func_count;
     void     *init_funcs[COXNU_MAX_INIT_FUNCS];
+    /* Mach-O Objective-C 2.0 metadata sections (mapped host addresses) */
+    void     *objc_classlist;    cm_usize objc_classlist_sz;
+    void     *objc_catlist;      cm_usize objc_catlist_sz;
+    void     *objc_selrefs;      cm_usize objc_selrefs_sz;
+    void     *objc_classrefs;    cm_usize objc_classrefs_sz;
+    void     *objc_superrefs;    cm_usize objc_superrefs_sz;
+    void     *objc_nlclslist;    cm_usize objc_nlclslist_sz;
+    cm_u32    objc_classes_loaded;
     char      exec_path[COMAC_MAX_PATH];
 } coxnu_image_t;
+
+typedef void (*coxnu_objc_init_fn)(coxnu_image_t *img);
 
 typedef struct coxnu_kernel {
     comac_hal_t          hal;
@@ -65,6 +75,7 @@ typedef struct coxnu_kernel {
     void                *mem_ctx;
     coxnu_resolve_sym_fn resolve_sym;
     void                *dyld_ctx;
+    coxnu_objc_init_fn   objc_init;
 
     cm_i32               pid;
     cm_i32               ppid;

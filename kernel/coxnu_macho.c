@@ -927,9 +927,30 @@ static cm_i32 load_macho_common(coxnu_kernel_t *k, const cm_u8 *slice, cm_usize 
                         }
                     }
                 }
+
+                /* Collect Mach-O Objective-C 2.0 metadata sections (__DATA / __DATA_CONST) */
+                char secname[17];
+                memcpy(secname, secp, 16);
+                secname[16] = '\0';
+                cm_u64 saddr = is64 ? ((const section_64_t *)secp)->addr : ((const section_32_t *)secp)->addr;
+                cm_u64 ssz   = is64 ? ((const section_64_t *)secp)->size : ((const section_32_t *)secp)->size;
+                if (ssz > 0 && saddr >= min_vm && (saddr - min_vm) + ssz <= total_size) {
+                    void *sptr = base + (cm_usize)(saddr - min_vm);
+                    if (strcmp(secname, "__objc_classlist") == 0)      { img->objc_classlist = sptr; img->objc_classlist_sz = (cm_usize)ssz; }
+                    else if (strcmp(secname, "__objc_catlist") == 0)   { img->objc_catlist   = sptr; img->objc_catlist_sz   = (cm_usize)ssz; }
+                    else if (strcmp(secname, "__objc_selrefs") == 0)   { img->objc_selrefs   = sptr; img->objc_selrefs_sz   = (cm_usize)ssz; }
+                    else if (strcmp(secname, "__objc_classrefs") == 0) { img->objc_classrefs = sptr; img->objc_classrefs_sz = (cm_usize)ssz; }
+                    else if (strcmp(secname, "__objc_superrefs") == 0) { img->objc_superrefs = sptr; img->objc_superrefs_sz = (cm_usize)ssz; }
+                    else if (strcmp(secname, "__objc_nlclslist") == 0) { img->objc_nlclslist = sptr; img->objc_nlclslist_sz = (cm_usize)ssz; }
+                }
             }
         }
         off += lc->cmdsize;
+    }
+
+    /* Register Mach-O Objective-C 2.0 classes, methods, ivars & selrefs before W^X lock */
+    if (k->objc_init) {
+        k->objc_init(img);
     }
 
     /* Pass 5: Apply per-segment W^X page protections */

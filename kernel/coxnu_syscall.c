@@ -263,7 +263,7 @@ static cm_i64 handle_unix_syscall(coxnu_kernel_t *k, cm_u32 num,
             const char *str_val = NULL;
             if (mib[0] == 1 && mib[1] == 1) str_val = "Darwin";
             else if (mib[0] == 1 && mib[1] == 2) str_val = "24.0.0-CoMac";
-            else if (mib[0] == 1 && mib[1] == 4) str_val = "CoMac coXNU 0.3.0 Cooperative Kernel";
+            else if (mib[0] == 1 && mib[1] == 4) str_val = "CoMac coXNU 0.4.0 Cooperative Kernel";
             else if (mib[0] == 1 && mib[1] == 65) str_val = "24A335";
             else if (mib[0] == 6 && mib[1] == 1) {
 #if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)

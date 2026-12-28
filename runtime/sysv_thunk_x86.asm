@@ -13,7 +13,8 @@ g_comac_exit_ebp DWORD 0
 .CODE
 
 PUBLIC comac_enter_macho_main
-PUBLIC comac_call_sysv_imp
+PUBLIC comac_call_sysv_imp3
+PUBLIC comac_call_sysv_imp_rect
 PUBLIC comac_unwind_exit
 
 comac_enter_macho_main PROC
@@ -44,7 +45,7 @@ comac_exit_epilog_x86::
     ret
 comac_enter_macho_main ENDP
 
-comac_call_sysv_imp PROC
+comac_call_sysv_imp3 PROC
     push ebp
     mov  ebp, esp
     push ebx
@@ -52,6 +53,8 @@ comac_call_sysv_imp PROC
     push edi
 
     and  esp, -16
+    sub  esp, 12
+    push dword ptr [ebp + 28]   ; a2
     push dword ptr [ebp + 24]   ; a1
     push dword ptr [ebp + 20]   ; a0
     push dword ptr [ebp + 16]   ; sel
@@ -65,7 +68,37 @@ comac_call_sysv_imp PROC
     pop  ebx
     pop  ebp
     ret
-comac_call_sysv_imp ENDP
+comac_call_sysv_imp3 ENDP
+
+comac_call_sysv_imp_rect PROC
+    push ebp
+    mov  ebp, esp
+    push ebx
+    push esi
+    push edi
+
+    and  esp, -16
+    mov  edx, [ebp + 20]        ; rect ptr
+    push dword ptr [edx + 28]
+    push dword ptr [edx + 24]
+    push dword ptr [edx + 20]
+    push dword ptr [edx + 16]
+    push dword ptr [edx + 12]
+    push dword ptr [edx + 8]
+    push dword ptr [edx + 4]
+    push dword ptr [edx + 0]
+    push dword ptr [ebp + 16]   ; sel
+    push dword ptr [ebp + 12]   ; self
+    mov  eax, [ebp + 8]         ; imp
+    call eax
+
+    lea  esp, [ebp - 12]
+    pop  edi
+    pop  esi
+    pop  ebx
+    pop  ebp
+    ret
+comac_call_sysv_imp_rect ENDP
 
 comac_unwind_exit PROC
     mov  eax, [esp + 4]

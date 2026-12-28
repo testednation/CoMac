@@ -304,6 +304,7 @@ cm_i32 comac_host_init(comac_host_t *host, comac_backend_mode_t mode, int headle
         comac_host_shutdown(host);
         return rc;
     }
+    host->kernel.objc_init = objc_register_macho_image;
 
     host->veh_handle = AddVectoredExceptionHandler(1, comac_syscall_veh);
     return CM_OK;

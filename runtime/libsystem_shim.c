@@ -367,7 +367,8 @@ cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, c
     return snprintf(buf, size, fmt, a1, a2, a3);
 }
 
-cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, double fp0) {
+cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt,
+                            cm_usize int_a0, cm_usize int_a1, cm_usize int_a2, double fp0) {
     if (!buf || !fmt) return -1;
     for (const char *p = fmt; *p; ++p) {
         if (*p == '%') {
@@ -377,12 +378,12 @@ cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize 
                 p++;
             }
             if (*p == 'f' || *p == 'g' || *p == 'e' || *p == 'F' || *p == 'G' || *p == 'E') {
-                return snprintf(buf, size, fmt, fp0, int_a0);
+                return snprintf(buf, size, fmt, fp0, int_a0, int_a1);
             }
             break;
         }
     }
-    return snprintf(buf, size, fmt, int_a0, int_a1);
+    return snprintf(buf, size, fmt, int_a0, int_a1, int_a2);
 }
 
 cm_i32 darwin_sscanf(const char *str, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4) {

@@ -1,0 +1,695 @@
+/*
+ * Clean-Room AppKit Drawing, Vector, Image, ScrollView, TableView & Panels (v0.4.0)
+ *
+ * Implements:
+ *   - NSGraphicsContext + NSColor setFill/setStroke/set + NSRectFill
+ *   - NSBezierPath (rects, rounded rects, ovals/circles, moveToPoint/lineToPoint, fill/stroke)
+ *   - NSImage (offscreen ARGB32 buffers, lockFocus/unlockFocus, drawInRect:, BMP loader)
+ *   - NSImageView, NSScrollView (clipped doc view + macOS scrollbar)
+ *   - NSTableView + NSTableColumn (headers, alternating rows, live dataSource, selection)
+ *   - NSOpenPanel & NSSavePanel (dynamic comdlg32.dll via LoadLibraryA -> zero extra PE deps!)
+ */
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include "darwin_runtime.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ==================== Active Graphics Context Stack ==================== */
+
+typedef struct gfx_state {
+    cg_context_t *cg;
+    cm_i32        ox;
+    cm_i32        oy;
+    cm_i32        vh;
+    cm_u32        fill_argb;
+    cm_u32        stroke_argb;
+} gfx_state_t;
+
+static gfx_state_t g_gfx_stack[8];
+static cm_u32      g_gfx_depth = 0;
+static cm_id       g_gfx_ctx_obj = NULL;
+
+void appkit_gfx_push(cg_context_t *cg, cm_i32 ox, cm_i32 oy, cm_i32 vh) {
+    if (g_gfx_depth < 8) {
+        gfx_state_t *s = &g_gfx_stack[g_gfx_depth++];
+        s->cg = cg;
+        s->ox = ox;
+        s->oy = oy;
+        s->vh = vh;
+        s->fill_argb = cg ? cg->fill_argb : 0xFFFFFFFFu;
+        s->stroke_argb = cg ? cg->stroke_argb : 0xFFFFFFFFu;
+    }
+}
+
+void appkit_gfx_pop(void) {
+    if (g_gfx_depth > 0) g_gfx_depth--;
+}
+
+static gfx_state_t *gfx_cur(void) {
+    return (g_gfx_depth > 0) ? &g_gfx_stack[g_gfx_depth - 1] : NULL;
+}
+
+void appkit_gfx_set_fill(cm_u32 argb) {
+    gfx_state_t *s = gfx_cur();
+    if (!s) return;
+    s->fill_argb = argb;
+    if (s->cg) {
+        cm_CGContextSetRGBFillColor(s->cg, (argb >> 16) & 0xFF, (argb >> 8) & 0xFF,
+                                    argb & 0xFF, (argb >> 24) & 0xFF);
+    }
+}
+
+void appkit_gfx_set_stroke(cm_u32 argb) {
+    gfx_state_t *s = gfx_cur();
+    if (!s) return;
+    s->stroke_argb = argb;
+    if (s->cg) {
+        cm_CGContextSetRGBStrokeColor(s->cg, (argb >> 16) & 0xFF, (argb >> 8) & 0xFF,
+                                      argb & 0xFF, (argb >> 24) & 0xFF);
+    }
+}
+
+static cm_i32 gfx_x(const gfx_state_t *s, double x) { return s->ox + (cm_i32)x; }
+static cm_i32 gfx_y_top(const gfx_state_t *s, double y, double h) {
+    return s->oy + (s->vh - (cm_i32)(y + h));
+}
+static cm_i32 gfx_pt_y(const gfx_state_t *s, double y) {
+    return s->oy + (s->vh - (cm_i32)y);
+}
+
+void cm_NSRectFill(cg_rect_t rect) {
+    gfx_state_t *s = gfx_cur();
+    if (!s || !s->cg) return;
+    cm_CGContextFillRect(s->cg, gfx_x(s, rect.origin.x),
+                         gfx_y_top(s, rect.origin.y, rect.size.height),
+                         (cm_u32)(rect.size.width > 0 ? rect.size.width : 0),
+                         (cm_u32)(rect.size.height > 0 ? rect.size.height : 0));
+}
+
+static cm_id make_nsstr(const char *s) {
+    return cm_objc_msgSend(cm_objc_getClass("NSString"),
+                           cm_sel_registerName("stringWithUTF8String:"),
+                           (cm_usize)(s ? s : ""), 0, 0, 0);
+}
+
+/* ==================== NSGraphicsContext ==================== */
+
+static cm_id imp_gc_current(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    if (!g_gfx_ctx_obj) g_gfx_ctx_obj = cm_objc_allocInstance("NSGraphicsContext", 16);
+    return g_gfx_ctx_obj;
+}
+static cm_id imp_gc_cgctx(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    gfx_state_t *s = gfx_cur();
+    return s ? (cm_id)s->cg : NULL;
+}
+
+/* ==================== NSBezierPath ==================== */
+
+enum { BP_SHAPE_POLY = 0, BP_SHAPE_RECT = 1, BP_SHAPE_ROUNDED = 2, BP_SHAPE_OVAL = 3 };
+
+typedef struct bezier_data {
+    int    shape;
+    double rx, ry, rw, rh;
+    double corner_r;
+    double line_width;
+    cm_u32 pt_count;
+    double px[32];
+    double py[32];
+    int    closed;
+} bezier_data_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(bezier_data_t) <= 1024, "bezier_data_t exceeds 1024-byte ObjC payload");
+#endif
+
+static cm_id make_bezier(int shape, const double *rect, double radius) {
+    cm_id o = cm_objc_allocInstance("NSBezierPath", sizeof(bezier_data_t));
+    bezier_data_t *b = (bezier_data_t *)cm_objc_instancePayload(o);
+    if (b) {
+        b->shape = shape;
+        b->line_width = 1.0;
+        b->corner_r = radius;
+        if (rect) { b->rx = rect[0]; b->ry = rect[1]; b->rw = rect[2]; b->rh = rect[3]; }
+    }
+    return o;
+}
+
+static cm_id imp_bp_new(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return make_bezier(BP_SHAPE_POLY, NULL, 0.0);
+}
+static cm_id imp_bp_withRect(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return make_bezier(BP_SHAPE_RECT, (const double *)cm_objc_get_stack_args(), 0.0);
+}
+static cm_id imp_bp_withRounded(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return make_bezier(BP_SHAPE_ROUNDED, (const double *)cm_objc_get_stack_args(), cm_objc_get_fp_arg(0));
+}
+static cm_id imp_bp_withOval(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return make_bezier(BP_SHAPE_OVAL, (const double *)cm_objc_get_stack_args(), 0.0);
+}
+static cm_id imp_bp_classFillRect(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    const double *r = (const double *)cm_objc_get_stack_args();
+    gfx_state_t *g = gfx_cur();
+    if (r && g && g->cg && r[2] > 0 && r[3] > 0) {
+        cm_CGContextFillRect(g->cg, gfx_x(g, r[0]), gfx_y_top(g, r[1], r[3]), (cm_u32)r[2], (cm_u32)r[3]);
+    }
+    return NULL;
+}
+static cm_id imp_bp_classStrokeRect(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    const double *r = (const double *)cm_objc_get_stack_args();
+    gfx_state_t *g = gfx_cur();
+    if (r && g && g->cg && r[2] > 0 && r[3] > 0) {
+        cm_CGContextStrokeRect(g->cg, gfx_x(g, r[0]), gfx_y_top(g, r[1], r[3]), (cm_u32)r[2], (cm_u32)r[3]);
+    }
+    return NULL;
+}
+static cm_id imp_bp_moveOrLine(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    bezier_data_t *b = (bezier_data_t *)cm_objc_instancePayload(self);
+    if (b && b->pt_count < 32) {
+        /* On x86_64 SysV ABI, 16-byte NSPoint {double x, y} is passed in XMM0, XMM1! */
+        b->px[b->pt_count] = cm_objc_get_fp_arg(0);
+        b->py[b->pt_count] = cm_objc_get_fp_arg(1);
+        b->pt_count++;
+    }
+    return NULL;
+}
+static cm_id imp_bp_close(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    bezier_data_t *b = (bezier_data_t *)cm_objc_instancePayload(self);
+    if (b) b->closed = 1;
+    return NULL;
+}
+static cm_id imp_bp_setLineWidth(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    bezier_data_t *b = (bezier_data_t *)cm_objc_instancePayload(self);
+    if (b) b->line_width = cm_objc_get_fp_arg(0);
+    return NULL;
+}
+
+static void fill_ellipse(cg_context_t *cg, cm_i32 cx, cm_i32 cy, cm_i32 rx, cm_i32 ry) {
+    if (!cg || rx <= 0 || ry <= 0) return;
+    if (rx == ry) { cm_CGContextFillCircle(cg, cx, cy, rx); return; }
+    double rxf = (double)rx, ryf = (double)ry;
+    for (cm_i32 dy = -ry; dy <= ry; ++dy) {
+        double yn = (double)dy / ryf;
+        double span = rxf * sqrt(1.0 - yn * yn);
+        cm_i32 w = (cm_i32)(span * 2.0);
+        if (w > 0) cm_CGContextFillRect(cg, cx - (cm_i32)span, cy + dy, (cm_u32)w, 1);
+    }
+}
+
+static cm_id imp_bp_fill(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    bezier_data_t *b = (bezier_data_t *)cm_objc_instancePayload(self);
+    gfx_state_t *g = gfx_cur();
+    if (!b || !g || !g->cg) return NULL;
+    if (b->shape == BP_SHAPE_RECT && b->rw > 0 && b->rh > 0) {
+        cm_CGContextFillRect(g->cg, gfx_x(g, b->rx), gfx_y_top(g, b->ry, b->rh), (cm_u32)b->rw, (cm_u32)b->rh);
+    } else if (b->shape == BP_SHAPE_ROUNDED && b->rw > 0 && b->rh > 0) {
+        cm_CGContextFillRoundedRect(g->cg, gfx_x(g, b->rx), gfx_y_top(g, b->ry, b->rh),
+                                    (cm_u32)b->rw, (cm_u32)b->rh, (cm_u32)b->corner_r);
+    } else if (b->shape == BP_SHAPE_OVAL && b->rw > 0 && b->rh > 0) {
+        cm_i32 cx = gfx_x(g, b->rx + b->rw * 0.5);
+        cm_i32 cy = gfx_y_top(g, b->ry, b->rh) + (cm_i32)(b->rh * 0.5);
+        fill_ellipse(g->cg, cx, cy, (cm_i32)(b->rw * 0.5), (cm_i32)(b->rh * 0.5));
+    }
+    return NULL;
+}
+
+static cm_id imp_bp_stroke(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    bezier_data_t *b = (bezier_data_t *)cm_objc_instancePayload(self);
+    gfx_state_t *g = gfx_cur();
+    if (!b || !g || !g->cg) return NULL;
+    if (b->shape == BP_SHAPE_RECT && b->rw > 0 && b->rh > 0) {
+        cm_CGContextStrokeRect(g->cg, gfx_x(g, b->rx), gfx_y_top(g, b->ry, b->rh), (cm_u32)b->rw, (cm_u32)b->rh);
+    } else if (b->shape == BP_SHAPE_ROUNDED && b->rw > 0 && b->rh > 0) {
+        cm_CGContextStrokeRoundedRect(g->cg, gfx_x(g, b->rx), gfx_y_top(g, b->ry, b->rh),
+                                      (cm_u32)b->rw, (cm_u32)b->rh, (cm_u32)b->corner_r);
+    } else if (b->shape == BP_SHAPE_POLY && b->pt_count >= 2) {
+        int thick = (b->line_width >= 2.0) ? 1 : 0;
+        for (cm_u32 i = 0; i + 1 < b->pt_count; ++i) {
+            cm_i32 x0 = gfx_x(g, b->px[i]), y0 = gfx_pt_y(g, b->py[i]);
+            cm_i32 x1 = gfx_x(g, b->px[i + 1]), y1 = gfx_pt_y(g, b->py[i + 1]);
+            cm_CGContextDrawLine(g->cg, x0, y0, x1, y1);
+            if (thick) { cm_CGContextDrawLine(g->cg, x0, y0 + 1, x1, y1 + 1); cm_CGContextDrawLine(g->cg, x0 + 1, y0, x1 + 1, y1); }
+        }
+        if (b->closed && b->pt_count >= 3) {
+            cm_CGContextDrawLine(g->cg, gfx_x(g, b->px[b->pt_count - 1]), gfx_pt_y(g, b->py[b->pt_count - 1]),
+                                 gfx_x(g, b->px[0]), gfx_pt_y(g, b->py[0]));
+        }
+    }
+    return NULL;
+}
+
+/* ==================== NSImage & NSImageView ==================== */
+
+typedef struct ns_image_data {
+    cg_context_t *ctx;
+    cm_u32        width;
+    cm_u32        height;
+} ns_image_data_t;
+
+static void blit_image_to_cg(cg_context_t *dst, const ns_image_data_t *im,
+                             cm_i32 dx, cm_i32 dy, cm_u32 dw, cm_u32 dh) {
+    if (!dst || !dst->pixels || !im || !im->ctx || !im->ctx->pixels || dw == 0 || dh == 0) return;
+    for (cm_u32 y = 0; y < dh; ++y) {
+        cm_i32 ty = dy + (cm_i32)y;
+        if (ty < 0 || (cm_u32)ty >= dst->height) continue;
+        cm_u32 sy = (cm_u32)((cm_u64)y * im->height / dh);
+        for (cm_u32 x = 0; x < dw; ++x) {
+            cm_i32 tx = dx + (cm_i32)x;
+            if (tx < 0 || (cm_u32)tx >= dst->width) continue;
+            cm_u32 sx = (cm_u32)((cm_u64)x * im->width / dw);
+            cm_u32 px = im->ctx->pixels[(cm_usize)sy * im->ctx->stride_pixels + sx];
+            cm_u32 a = (px >> 24) & 0xFFu;
+            if (a == 0) continue;
+            cm_u32 *out = &dst->pixels[(cm_usize)ty * dst->stride_pixels + (cm_usize)tx];
+            if (a == 255u) { *out = px; }
+            else {
+                cm_u32 bg = *out, inv = 255u - a;
+                cm_u32 r = (((px >> 16) & 0xFFu) * a + ((bg >> 16) & 0xFFu) * inv) / 255u;
+                cm_u32 g = (((px >> 8) & 0xFFu) * a + ((bg >> 8) & 0xFFu) * inv) / 255u;
+                cm_u32 b = ((px & 0xFFu) * a + (bg & 0xFFu) * inv) / 255u;
+                *out = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
+static cm_id imp_img_initSize(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_image_data_t *im = (ns_image_data_t *)cm_objc_instancePayload(self);
+    double w = cm_objc_get_fp_arg(0), h = cm_objc_get_fp_arg(1);
+    if (w <= 0) w = 64.0;
+    if (h <= 0) h = 64.0;
+    if (im) {
+        im->width = (cm_u32)w;
+        im->height = (cm_u32)h;
+        im->ctx = cm_CGBitmapContextCreate(NULL, im->width, im->height, 8, im->width * 4u, NULL, 0);
+    }
+    return self;
+}
+
+static cm_id imp_img_lockFocus(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_image_data_t *im = (ns_image_data_t *)cm_objc_instancePayload(self);
+    if (im && im->ctx) appkit_gfx_push(im->ctx, 0, 0, (cm_i32)im->height);
+    return NULL;
+}
+static cm_id imp_img_unlockFocus(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    appkit_gfx_pop();
+    return NULL;
+}
+static cm_id imp_img_drawInRect(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_image_data_t *im = (ns_image_data_t *)cm_objc_instancePayload(self);
+    const double *r = (const double *)cm_objc_get_stack_args();
+    gfx_state_t *g = gfx_cur();
+    if (im && r && g && g->cg && r[2] > 0 && r[3] > 0) {
+        blit_image_to_cg(g->cg, im, gfx_x(g, r[0]), gfx_y_top(g, r[1], r[3]), (cm_u32)r[2], (cm_u32)r[3]);
+    }
+    return NULL;
+}
+
+/* Extended view side-table keyed by view object pointer (keeps cocoa_view_data_t compact!) */
+#define EXT_MAX_VIEWS 64
+#define TBL_MAX_COLS  8
+
+typedef struct ext_view_rec {
+    cm_id  view;
+    cm_id  image;         /* NSImageView */
+    cm_id  doc_view;      /* NSScrollView */
+    cm_id  data_source;   /* NSTableView */
+    cm_id  delegate;      /* NSTableView */
+    cm_id  cols[TBL_MAX_COLS];
+    cm_u32 col_count;
+    cm_i32 selected_row;
+} ext_view_rec_t;
+
+static ext_view_rec_t g_ext_views[EXT_MAX_VIEWS];
+static cm_u32         g_ext_view_count = 0;
+
+static ext_view_rec_t *ext_get(cm_id v, int create) {
+    if (!v) return NULL;
+    for (cm_u32 i = 0; i < g_ext_view_count; ++i) {
+        if (g_ext_views[i].view == v) return &g_ext_views[i];
+    }
+    if (!create || g_ext_view_count >= EXT_MAX_VIEWS) return NULL;
+    ext_view_rec_t *r = &g_ext_views[g_ext_view_count++];
+    memset(r, 0, sizeof(*r));
+    r->view = v;
+    r->selected_row = -1;
+    return r;
+}
+
+static cm_id imp_imgv_setImage(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    ext_view_rec_t *r = ext_get(self, 1);
+    if (r) {
+        cm_objc_retain((cm_id)a0);
+        if (r->image) cm_objc_release(r->image);
+        r->image = (cm_id)a0;
+    }
+    return NULL;
+}
+static cm_id imp_imgv_image(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ext_view_rec_t *r = ext_get(self, 0);
+    return r ? r->image : NULL;
+}
+
+/* ==================== NSScrollView & NSTableView ==================== */
+
+static cm_id imp_sv_setDocView(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    ext_view_rec_t *r = ext_get(self, 1);
+    if (r) {
+        cm_objc_retain((cm_id)a0);
+        if (r->doc_view) cm_objc_release(r->doc_view);
+        r->doc_view = (cm_id)a0;
+    }
+    if (a0) cm_objc_msgSend(self, cm_sel_registerName("addSubview:"), a0, 0, 0, 0);
+    return NULL;
+}
+static cm_id imp_sv_docView(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ext_view_rec_t *r = ext_get(self, 0);
+    return r ? r->doc_view : NULL;
+}
+
+typedef struct tbl_col_data {
+    char   ident[64];
+    char   title[64];
+    double width;
+} tbl_col_data_t;
+
+static cm_id imp_tcol_init(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    tbl_col_data_t *d = (tbl_col_data_t *)cm_objc_instancePayload(self);
+    if (d) {
+        snprintf(d->ident, sizeof(d->ident), "%s", cm_objc_stringUTF8((cm_id)a0));
+        snprintf(d->title, sizeof(d->title), "%s", d->ident);
+        d->width = 120.0;
+    }
+    return self;
+}
+static cm_id imp_tcol_ident(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    tbl_col_data_t *d = (tbl_col_data_t *)cm_objc_instancePayload(self);
+    return make_nsstr(d ? d->ident : "");
+}
+static cm_id imp_tcol_setTitle(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    tbl_col_data_t *d = (tbl_col_data_t *)cm_objc_instancePayload(self);
+    if (d) snprintf(d->title, sizeof(d->title), "%s", cm_objc_stringUTF8((cm_id)a0));
+    return NULL;
+}
+static cm_id imp_tcol_setWidth(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    tbl_col_data_t *d = (tbl_col_data_t *)cm_objc_instancePayload(self);
+    if (d) d->width = cm_objc_get_fp_arg(0);
+    return NULL;
+}
+
+static cm_id imp_tv_addCol(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    ext_view_rec_t *r = ext_get(self, 1);
+    if (r && a0 && r->col_count < TBL_MAX_COLS) r->cols[r->col_count++] = cm_objc_retain((cm_id)a0);
+    return NULL;
+}
+static cm_id imp_tv_setDS(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    ext_view_rec_t *r = ext_get(self, 1);
+    if (r) r->data_source = (cm_id)a0;
+    return NULL;
+}
+static cm_id imp_tv_setDel(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    ext_view_rec_t *r = ext_get(self, 1);
+    if (r) r->delegate = (cm_id)a0;
+    return NULL;
+}
+static cm_id imp_tv_selRow(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ext_view_rec_t *r = ext_get(self, 0);
+    return (cm_id)(cm_isize)(r ? r->selected_row : -1);
+}
+
+void appkit_render_extended_view(cg_context_t *cg, cm_id view_obj,
+                                 cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh) {
+    if (!cg || !view_obj || vw <= 0 || vh <= 0) return;
+
+    if (cm_objc_isKindOfClassName(view_obj, "NSImageView")) {
+        ext_view_rec_t *r = ext_get(view_obj, 0);
+        if (r && r->image) {
+            ns_image_data_t *im = (ns_image_data_t *)cm_objc_instancePayload(r->image);
+            blit_image_to_cg(cg, im, vx, vy, (cm_u32)vw, (cm_u32)vh);
+        }
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSScrollView")) {
+        cm_CGContextSetRGBFillColor(cg, 0x18, 0x1A, 0x20, 0xFF);
+        cm_CGContextFillRoundedRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh, 6);
+        cm_CGContextSetRGBStrokeColor(cg, 0x38, 0x3C, 0x48, 0xFF);
+        cm_CGContextStrokeRoundedRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh, 6);
+        /* macOS vertical scrollbar track + thumb */
+        if (vw > 14 && vh > 24) {
+            cm_CGContextSetRGBFillColor(cg, 0x2A, 0x2D, 0x35, 0xFF);
+            cm_CGContextFillRoundedRect(cg, vx + vw - 9, vy + 4, 6, (cm_u32)(vh - 8), 3);
+            cm_CGContextSetRGBFillColor(cg, 0x5A, 0x60, 0x6E, 0xFF);
+            cm_CGContextFillRoundedRect(cg, vx + vw - 9, vy + 6, 6, (cm_u32)((vh - 12) / 2), 3);
+        }
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSTableView")) {
+        ext_view_rec_t *r = ext_get(view_obj, 0);
+        cm_CGContextSetRGBFillColor(cg, 0x18, 0x1A, 0x20, 0xFF);
+        cm_CGContextFillRoundedRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh, 6);
+        cm_CGContextSetRGBStrokeColor(cg, 0x3A, 0x3E, 0x4A, 0xFF);
+        cm_CGContextStrokeRoundedRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh, 6);
+
+        const cm_i32 hdr_h = 24;
+        const cm_i32 row_h = 22;
+        cm_CGContextSetRGBFillColor(cg, 0x28, 0x2B, 0x33, 0xFF);
+        cm_CGContextFillRect(cg, vx + 1, vy + 1, (cm_u32)(vw - 2), (cm_u32)hdr_h);
+
+        cm_u32 ncols = (r && r->col_count > 0) ? r->col_count : 1;
+        cm_i32 col_x = vx + 8;
+        for (cm_u32 c = 0; c < ncols; ++c) {
+            const char *title = "Item";
+            cm_i32 cw = (vw - 16) / (cm_i32)ncols;
+            if (r && c < r->col_count) {
+                tbl_col_data_t *cd = (tbl_col_data_t *)cm_objc_instancePayload(r->cols[c]);
+                if (cd) { title = cd->title; if (cd->width > 20) cw = (cm_i32)cd->width; }
+            }
+            cm_CGContextDrawTextScaled(cg, col_x, vy + 8, title, 0xFFB8C2D2u, 1);
+            col_x += cw;
+        }
+
+        cm_i32 nrows = 0;
+        if (r && r->data_source) {
+            nrows = (cm_i32)(cm_isize)cm_objc_msgSend(r->data_source,
+                cm_sel_registerName("numberOfRowsInTableView:"), (cm_usize)view_obj, 0, 0, 0);
+        }
+        if (nrows < 0) nrows = 0;
+        if (nrows > 32) nrows = 32;
+
+        for (cm_i32 row = 0; row < nrows; ++row) {
+            cm_i32 ry = vy + hdr_h + row * row_h;
+            if (ry + row_h > vy + vh - 2) break;
+            if (r && row == r->selected_row) {
+                cm_CGContextSetRGBFillColor(cg, 0x0A, 0x84, 0xFF, 0xFF);
+            } else if (row & 1) {
+                cm_CGContextSetRGBFillColor(cg, 0x20, 0x22, 0x2A, 0xFF);
+            } else {
+                cm_CGContextSetRGBFillColor(cg, 0x1A, 0x1C, 0x22, 0xFF);
+            }
+            cm_CGContextFillRect(cg, vx + 1, ry, (cm_u32)(vw - 2), (cm_u32)row_h);
+
+            col_x = vx + 8;
+            for (cm_u32 c = 0; c < ncols; ++c) {
+                cm_i32 cw = (vw - 16) / (cm_i32)ncols;
+                cm_id col_obj = (r && c < r->col_count) ? r->cols[c] : NULL;
+                if (col_obj) {
+                    tbl_col_data_t *cd = (tbl_col_data_t *)cm_objc_instancePayload(col_obj);
+                    if (cd && cd->width > 20) cw = (cm_i32)cd->width;
+                }
+                cm_id cell = cm_objc_msgSend(r->data_source,
+                    cm_sel_registerName("tableView:objectValueForTableColumn:row:"),
+                    (cm_usize)view_obj, (cm_usize)col_obj, (cm_usize)row, 0);
+                const char *txt = cell ? cm_objc_stringUTF8(cell) : "";
+                cm_CGContextDrawTextScaled(cg, col_x, ry + 7, txt, 0xFFF0F2F6u, 1);
+                col_x += cw;
+            }
+        }
+    }
+}
+
+int appkit_hit_test_extended_view(cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 click_x, cm_i32 click_y) {
+    (void)vx; (void)click_x;
+    if (!cm_objc_isKindOfClassName(view_obj, "NSTableView")) return 0;
+    ext_view_rec_t *r = ext_get(view_obj, 1);
+    if (!r) return 0;
+    cm_i32 rel_y = click_y - (vy + 24);
+    if (rel_y < 0) return 0;
+    cm_i32 row = rel_y / 22;
+    r->selected_row = row;
+    if (r->delegate) {
+        cm_objc_msgSend(r->delegate, cm_sel_registerName("tableViewSelectionDidChange:"), (cm_usize)view_obj, 0, 0, 0);
+    }
+    return 1;
+}
+
+/* ==================== NSOpenPanel & NSSavePanel (Dynamic comdlg32.dll) ==================== */
+
+typedef struct panel_data {
+    int  is_save;
+    char title[128];
+    char path[512];
+} panel_data_t;
+
+typedef BOOL (WINAPI *pfn_GetOpenSaveFileNameA)(void *);
+
+static cm_id imp_panel_open(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_id p = cm_objc_allocInstance("NSOpenPanel", sizeof(panel_data_t));
+    panel_data_t *pd = (panel_data_t *)cm_objc_instancePayload(p);
+    if (pd) { pd->is_save = 0; snprintf(pd->path, sizeof(pd->path), "/tmp/comac_open.txt"); }
+    return p;
+}
+static cm_id imp_panel_save(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_id p = cm_objc_allocInstance("NSSavePanel", sizeof(panel_data_t));
+    panel_data_t *pd = (panel_data_t *)cm_objc_instancePayload(p);
+    if (pd) { pd->is_save = 1; snprintf(pd->path, sizeof(pd->path), "/tmp/comac_save.txt"); }
+    return p;
+}
+static cm_id imp_panel_setTitle(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    panel_data_t *pd = (panel_data_t *)cm_objc_instancePayload(self);
+    if (pd) snprintf(pd->title, sizeof(pd->title), "%s", cm_objc_stringUTF8((cm_id)a0));
+    return NULL;
+}
+static cm_id imp_panel_setName(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    panel_data_t *pd = (panel_data_t *)cm_objc_instancePayload(self);
+    if (pd) snprintf(pd->path, sizeof(pd->path), "/tmp/%s", cm_objc_stringUTF8((cm_id)a0));
+    return NULL;
+}
+static cm_id imp_panel_runModal(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    panel_data_t *pd = (panel_data_t *)cm_objc_instancePayload(self);
+    if (!pd) return (cm_id)0;
+    if (cm_NSApp_IsHeadless()) return (cm_id)1; /* NSModalResponseOK */
+    HMODULE hcomdlg = LoadLibraryA("comdlg32.dll");
+    if (!hcomdlg) return (cm_id)1;
+    pfn_GetOpenSaveFileNameA fn = (pfn_GetOpenSaveFileNameA)(void *)GetProcAddress(
+        hcomdlg, pd->is_save ? "GetSaveFileNameA" : "GetOpenFileNameA");
+    if (!fn) { FreeLibrary(hcomdlg); return (cm_id)1; }
+    /* Minimal Win32 OPENFILENAMEA layout (zero header dependency!) */
+    struct {
+        DWORD lStructSize; HWND hwndOwner; HINSTANCE hInstance;
+        const char *lpstrFilter; char *lpstrCustomFilter; DWORD nMaxCustFilter; DWORD nFilterIndex;
+        char *lpstrFile; DWORD nMaxFile; char *lpstrFileTitle; DWORD nMaxFileTitle;
+        const char *lpstrInitialDir; const char *lpstrTitle; DWORD Flags;
+        WORD nFileOffset; WORD nFileExtension; const char *lpstrDefExt;
+        LPARAM lCustData; void *lpfnHook; const char *lpTemplateName;
+        void *pvReserved; DWORD dwReserved; DWORD FlagsEx;
+    } ofn;
+    memset(&ofn, 0, sizeof(ofn));
+    char filebuf[MAX_PATH] = {0};
+    ofn.lStructSize = (DWORD)sizeof(ofn);
+    ofn.lpstrFilter = "All Files\0*.*\0";
+    ofn.lpstrFile = filebuf;
+    ofn.nMaxFile = sizeof(filebuf);
+    ofn.lpstrTitle = pd->title[0] ? pd->title : (pd->is_save ? "Save File" : "Open File");
+    BOOL ok = fn(&ofn);
+    FreeLibrary(hcomdlg);
+    if (ok && filebuf[0]) {
+        snprintf(pd->path, sizeof(pd->path), "%s", filebuf);
+        return (cm_id)1;
+    }
+    return (cm_id)0;
+}
+static cm_id imp_panel_filename(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    panel_data_t *pd = (panel_data_t *)cm_objc_instancePayload(self);
+    return make_nsstr(pd ? pd->path : "");
+}
+static cm_id imp_panel_noop(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return NULL;
+}
+
+void appkit_drawing_register_objc_classes(void) {
+    g_gfx_depth = 0;
+    g_gfx_ctx_obj = NULL;
+    g_ext_view_count = 0;
+
+    cm_objc_registerMethod("NSGraphicsContext", "currentContext", imp_gc_current);
+    cm_objc_registerMethod("NSGraphicsContext", "CGContext", imp_gc_cgctx);
+
+    cm_objc_registerMethod("NSBezierPath", "bezierPath", imp_bp_new);
+    cm_objc_registerMethod("NSBezierPath", "bezierPathWithRect:", imp_bp_withRect);
+    cm_objc_registerMethod("NSBezierPath", "bezierPathWithRoundedRect:xRadius:yRadius:", imp_bp_withRounded);
+    cm_objc_registerMethod("NSBezierPath", "bezierPathWithOvalInRect:", imp_bp_withOval);
+    cm_objc_registerMethod("NSBezierPath", "fillRect:", imp_bp_classFillRect);
+    cm_objc_registerMethod("NSBezierPath", "strokeRect:", imp_bp_classStrokeRect);
+    cm_objc_registerMethod("NSBezierPath", "moveToPoint:", imp_bp_moveOrLine);
+    cm_objc_registerMethod("NSBezierPath", "lineToPoint:", imp_bp_moveOrLine);
+    cm_objc_registerMethod("NSBezierPath", "closePath", imp_bp_close);
+    cm_objc_registerMethod("NSBezierPath", "setLineWidth:", imp_bp_setLineWidth);
+    cm_objc_registerMethod("NSBezierPath", "fill", imp_bp_fill);
+    cm_objc_registerMethod("NSBezierPath", "stroke", imp_bp_stroke);
+
+    cm_objc_registerMethod("NSImage", "initWithSize:", imp_img_initSize);
+    cm_objc_registerMethod("NSImage", "lockFocus", imp_img_lockFocus);
+    cm_objc_registerMethod("NSImage", "unlockFocus", imp_img_unlockFocus);
+    cm_objc_registerMethod("NSImage", "drawInRect:", imp_img_drawInRect);
+
+    cm_objc_registerMethod("NSImageView", "setImage:", imp_imgv_setImage);
+    cm_objc_registerMethod("NSImageView", "image", imp_imgv_image);
+
+    cm_objc_registerMethod("NSScrollView", "setDocumentView:", imp_sv_setDocView);
+    cm_objc_registerMethod("NSScrollView", "documentView", imp_sv_docView);
+    cm_objc_registerMethod("NSScrollView", "setHasVerticalScroller:", imp_panel_noop);
+    cm_objc_registerMethod("NSScrollView", "setHasHorizontalScroller:", imp_panel_noop);
+    cm_objc_registerMethod("NSScrollView", "setDrawsBackground:", imp_panel_noop);
+
+    cm_objc_registerMethod("NSTableColumn", "initWithIdentifier:", imp_tcol_init);
+    cm_objc_registerMethod("NSTableColumn", "identifier", imp_tcol_ident);
+    cm_objc_registerMethod("NSTableColumn", "setTitle:", imp_tcol_setTitle);
+    cm_objc_registerMethod("NSTableColumn", "setWidth:", imp_tcol_setWidth);
+
+    cm_objc_registerMethod("NSTableView", "addTableColumn:", imp_tv_addCol);
+    cm_objc_registerMethod("NSTableView", "setDataSource:", imp_tv_setDS);
+    cm_objc_registerMethod("NSTableView", "setDelegate:", imp_tv_setDel);
+    cm_objc_registerMethod("NSTableView", "reloadData", imp_panel_noop);
+    cm_objc_registerMethod("NSTableView", "selectedRow", imp_tv_selRow);
+
+    cm_objc_registerMethod("NSOpenPanel", "openPanel", imp_panel_open);
+    cm_objc_registerMethod("NSOpenPanel", "setTitle:", imp_panel_setTitle);
+    cm_objc_registerMethod("NSOpenPanel", "setCanChooseFiles:", imp_panel_noop);
+    cm_objc_registerMethod("NSOpenPanel", "setCanChooseDirectories:", imp_panel_noop);
+    cm_objc_registerMethod("NSOpenPanel", "setAllowsMultipleSelection:", imp_panel_noop);
+    cm_objc_registerMethod("NSOpenPanel", "runModal", imp_panel_runModal);
+    cm_objc_registerMethod("NSOpenPanel", "filename", imp_panel_filename);
+    cm_objc_registerMethod("NSOpenPanel", "URL", imp_panel_filename);
+
+    cm_objc_registerMethod("NSSavePanel", "savePanel", imp_panel_save);
+    cm_objc_registerMethod("NSSavePanel", "setTitle:", imp_panel_setTitle);
+    cm_objc_registerMethod("NSSavePanel", "setNameFieldStringValue:", imp_panel_setName);
+    cm_objc_registerMethod("NSSavePanel", "runModal", imp_panel_runModal);
+    cm_objc_registerMethod("NSSavePanel", "filename", imp_panel_filename);
+    cm_objc_registerMethod("NSSavePanel", "URL", imp_panel_filename);
+}

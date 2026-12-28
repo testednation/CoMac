@@ -11,8 +11,10 @@ g_comac_exit_rbp: .quad 0
 .text
 .globl comac_enter_macho_main
 .def comac_enter_macho_main; .scl 2; .type 32; .endef
-.globl comac_call_sysv_imp
-.def comac_call_sysv_imp; .scl 2; .type 32; .endef
+.globl comac_call_sysv_imp3
+.def comac_call_sysv_imp3; .scl 2; .type 32; .endef
+.globl comac_call_sysv_imp_rect
+.def comac_call_sysv_imp_rect; .scl 2; .type 32; .endef
 .globl comac_unwind_exit
 .def comac_unwind_exit; .scl 2; .type 32; .endef
 
@@ -84,7 +86,7 @@ comac_enter_macho_main:
     pop  rbp
     ret
 
-comac_call_sysv_imp:
+comac_call_sysv_imp3:
     push rbp
     mov  rbp, rsp
     push rbx
@@ -113,6 +115,7 @@ comac_call_sysv_imp:
     mov  rsi, r8
     mov  rdx, r9
     mov  rcx, [rbp + 48]
+    mov  r8,  [rbp + 56]
 
     call rax
 
@@ -128,6 +131,68 @@ comac_call_sysv_imp:
     movdqa xmm15, [rsp + 144]
 
     add  rsp, 168
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rsi
+    pop  rdi
+    pop  rbx
+    pop  rbp
+    ret
+
+/* void *comac_call_sysv_imp_rect(void *imp, void *self, const char *sel, const double rect[4]) */
+comac_call_sysv_imp_rect:
+    push rbp
+    mov  rbp, rsp
+    push rbx
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+
+    sub  rsp, 200
+
+    movdqa [rsp + 32],  xmm6
+    movdqa [rsp + 48],  xmm7
+    movdqa [rsp + 64],  xmm8
+    movdqa [rsp + 80],  xmm9
+    movdqa [rsp + 96],  xmm10
+    movdqa [rsp + 112], xmm11
+    movdqa [rsp + 128], xmm12
+    movdqa [rsp + 144], xmm13
+    movdqa [rsp + 160], xmm14
+    movdqa [rsp + 176], xmm15
+
+    mov  rax, [r9 + 0]
+    mov  [rsp + 0], rax
+    mov  rax, [r9 + 8]
+    mov  [rsp + 8], rax
+    mov  rax, [r9 + 16]
+    mov  [rsp + 16], rax
+    mov  rax, [r9 + 24]
+    mov  [rsp + 24], rax
+
+    mov  rax, rcx
+    mov  rdi, rdx
+    mov  rsi, r8
+
+    call rax
+
+    movdqa xmm6,  [rsp + 32]
+    movdqa xmm7,  [rsp + 48]
+    movdqa xmm8,  [rsp + 64]
+    movdqa xmm9,  [rsp + 80]
+    movdqa xmm10, [rsp + 96]
+    movdqa xmm11, [rsp + 112]
+    movdqa xmm12, [rsp + 128]
+    movdqa xmm13, [rsp + 144]
+    movdqa xmm14, [rsp + 160]
+    movdqa xmm15, [rsp + 176]
+
+    add  rsp, 200
     pop  r15
     pop  r14
     pop  r13
