@@ -140,15 +140,15 @@ comac_passage_switch_x64 PROC
     lea rax, [host_resume_point]
     mov [r11 + ST_RIP], rax
 
-    ; Save host CR3, CR0, CR4, GDTR, IDTR (native 10-byte descriptors)
+    ; Save host CR3, CR0, CR4, GDTR, IDTR (ml64 requires fword ptr syntax; CPU writes 10-byte 64-bit DTR)
     mov rax, cr3
     mov [r11 + ST_CR3], rax
     mov rax, cr0
     mov [r11 + ST_CR0], rax
     mov rax, cr4
     mov [r11 + ST_CR4], rax
-    sgdt [r11 + ST_GDTR]
-    sidt [r11 + ST_IDTR]
+    sgdt fword ptr [r11 + ST_GDTR]
+    sidt fword ptr [r11 + ST_IDTR]
 
     ; Save host SYSCALL and GS MSRs
     SAVE_MSR IA32_LSTAR,          r11, ST_MSR_LSTAR
@@ -174,11 +174,11 @@ skip_guest_msrs:
 
     cmp word ptr [r11 + ST_GDTR], 0
     je skip_guest_gdt
-    lgdt [r11 + ST_GDTR]
+    lgdt fword ptr [r11 + ST_GDTR]
 skip_guest_gdt:
     cmp word ptr [r11 + ST_IDTR], 0
     je skip_guest_idt
-    lidt [r11 + ST_IDTR]
+    lidt fword ptr [r11 + ST_IDTR]
 skip_guest_idt:
 
     mov rax, [r11 + ST_CR3]
@@ -261,8 +261,8 @@ comac_passage_return_to_host_x64 PROC
     ; Save guest architectural tables & MSRs
     mov rax, cr3
     mov [r11 + ST_CR3], rax
-    sgdt [r11 + ST_GDTR]
-    sidt [r11 + ST_IDTR]
+    sgdt fword ptr [r11 + ST_GDTR]
+    sidt fword ptr [r11 + ST_IDTR]
     SAVE_MSR IA32_LSTAR,          r11, ST_MSR_LSTAR
     SAVE_MSR IA32_STAR,           r11, ST_MSR_STAR
     SAVE_MSR IA32_FMASK,          r11, ST_MSR_FMASK
@@ -275,8 +275,8 @@ comac_passage_return_to_host_x64 PROC
     mov rax, [r11 + ST_CR3]
     mov cr3, rax
 
-    lgdt [r11 + ST_GDTR]
-    lidt [r11 + ST_IDTR]
+    lgdt fword ptr [r11 + ST_GDTR]
+    lidt fword ptr [r11 + ST_IDTR]
 
     LOAD_MSR IA32_LSTAR,          r11, ST_MSR_LSTAR
     LOAD_MSR IA32_STAR,           r11, ST_MSR_STAR
