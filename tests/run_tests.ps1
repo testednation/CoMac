@@ -15,7 +15,7 @@ foreach ($Arch in @("x64", "x86")) {
     Write-Host "`n=== 2. Testing CoMac ($Arch) ===" -ForegroundColor Cyan
 
     $verOut = & $Comac --version
-    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.2\.1") { throw "$Arch --version failed: $verOut" }
+    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.3\.0") { throw "$Arch --version failed: $verOut" }
 
     & $Comac --sim --headless info
     if ($LASTEXITCODE -ne 0) { throw "$Arch info failed" }
@@ -54,5 +54,5 @@ foreach ($Arch in @("x64", "x86")) {
 }
 
 Remove-Item -Force $BadMacho -ErrorAction SilentlyContinue
-Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 0.2.1 builds passed full CLI, Chained Fixups, Cocoa AppKit, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
+Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 0.3.0 builds passed full CLI, Chained Fixups, CoreFoundation, Foundation/GCD, QuartzCore, Cocoa AppKit, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
 exit 0

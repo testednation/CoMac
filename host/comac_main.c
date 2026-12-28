@@ -409,7 +409,79 @@ static int run_selftest(comac_host_t *host) {
     }
     printf("  [PASS] Cocoa AppKit (NSApplication, NSWindow, NSButton, NSTextField, click='%s')\n", final_txt);
 
-    printf("[CoMac] All self-tests passed!\n");
+    /* 7. CoreFoundation (CFString, CFNumber, CFArray, CFDictionary, CFPreferences) */
+    cm_CFTypeRef cf_k = cm_CFStringCreateWithCString(NULL, "theme", 0x08000100u);
+    cm_CFTypeRef cf_v = cm_CFStringCreateWithCString(NULL, "dark-pro", 0x08000100u);
+    cm_i32 n42 = 42, n_out = 0;
+    cm_CFTypeRef cf_n = cm_CFNumberCreate(NULL, 3, &n42);
+    cm_CFTypeRef cf_d = cm_CFDictionaryCreateMutable(NULL, 4, NULL, NULL);
+    cm_CFDictionarySetValue((void *)cf_d, cf_k, cf_v);
+    cm_CFPreferencesSetAppValue(cf_k, cf_n, NULL);
+    cm_CFTypeRef cf_pref = cm_CFPreferencesCopyAppValue(cf_k, NULL);
+    cm_u8 num_ok = cf_pref ? cm_CFNumberGetValue(cf_pref, 3, &n_out) : 0;
+    cm_CFTypeRef cf_got = cm_CFDictionaryGetValue(cf_d, cf_k);
+    if (!num_ok || n_out != 42 || !cf_got || !cm_CFEqual(cf_got, cf_v)) {
+        fprintf(stderr, "[FAIL] CoreFoundation test failed (n_out=%d)\n", n_out);
+        return 1;
+    }
+    cm_CFRelease(cf_pref); cm_CFRelease(cf_d); cm_CFRelease(cf_n); cm_CFRelease(cf_v); cm_CFRelease(cf_k);
+    printf("  [PASS] CoreFoundation (CFString, CFNumber=%d, CFDictionary, CFPreferences)\n", n_out);
+
+    /* 8. Foundation + libdispatch (GCD) + QuartzCore */
+    cm_id marr = cm_objc_msgSend(cm_objc_getClass("NSMutableArray"), cm_sel_registerName("array"), 0, 0, 0, 0);
+    cm_objc_msgSend(marr, cm_sel_registerName("addObject:"), (cm_usize)init_str, 0, 0, 0);
+    cm_objc_msgSend(marr, cm_sel_registerName("addObject:"), (cm_usize)final_ns, 0, 0, 0);
+    cm_usize acnt = (cm_usize)cm_objc_msgSend(marr, cm_sel_registerName("count"), 0, 0, 0, 0);
+
+    cm_id ud = cm_objc_msgSend(cm_objc_getClass("NSUserDefaults"), cm_sel_registerName("standardUserDefaults"), 0, 0, 0, 0);
+    cm_id udk = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"launchCount", 0, 0, 0);
+    cm_objc_msgSend(ud, cm_sel_registerName("setInteger:forKey:"), 7, (cm_usize)udk, 0, 0);
+    cm_isize udv = (cm_isize)cm_objc_msgSend(ud, cm_sel_registerName("integerForKey:"), (cm_usize)udk, 0, 0, 0);
+
+    void *sema = cm_dispatch_semaphore_create(0);
+    cm_dispatch_semaphore_signal(sema);
+    cm_isize sw = cm_dispatch_semaphore_wait(sema, ~0ull);
+    cm_dispatch_release(sema);
+
+    ca_transform3d_t tx = cm_CATransform3DMakeTranslation(10.0, 20.0, 30.0);
+    double ca_now = cm_CACurrentMediaTime();
+    if (acnt != 2 || udv != 7 || sw != 0 || tx.m41 != 10.0 || ca_now < 0.0) {
+        fprintf(stderr, "[FAIL] Foundation/GCD/QuartzCore failed (acnt=%zu, udv=%lld, sw=%lld)\n",
+                (size_t)acnt, (long long)udv, (long long)sw);
+        return 1;
+    }
+    printf("  [PASS] Foundation + GCD + QuartzCore (NSArray=%zu, NSUserDefaults=%lld, semaphore, CATransform3D)\n",
+           (size_t)acnt, (long long)udv);
+
+    /* 9. pthreads + libm + CoreGraphics Bitmap/Image/Geometry + NSPasteboard */
+    cm_u64 mtx[8] = {0};
+    if (darwin_pthread_mutex_init(mtx, NULL) != 0 ||
+        darwin_pthread_mutex_lock(mtx) != 0 ||
+        darwin_pthread_mutex_unlock(mtx) != 0 ||
+        darwin_pthread_mutex_destroy(mtx) != 0) {
+        fprintf(stderr, "[FAIL] pthread_mutex lifecycle failed\n");
+        return 1;
+    }
+    double hyp = darwin_sqrt(3.0 * 3.0 + 4.0 * 4.0);
+    void *cs = cm_CGColorSpaceCreateDeviceRGB();
+    cg_context_t *bctx = cm_CGBitmapContextCreate(NULL, 32, 32, 8, 128, cs, 0);
+    void *cgimg = cm_CGBitmapContextCreateImage(bctx);
+    cm_usize iw = cm_CGImageGetWidth(cgimg);
+    cm_CGImageRelease(cgimg);
+    cm_CGContextRelease(bctx);
+    cm_CGColorSpaceRelease(cs);
+
+    cm_id pb = cm_objc_msgSend(cm_objc_getClass("NSPasteboard"), cm_sel_registerName("generalPasteboard"), 0, 0, 0, 0);
+    cm_id pbs = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"CoMac-0.3.0", 0, 0, 0);
+    cm_objc_msgSend(pb, cm_sel_registerName("setString:forType:"), (cm_usize)pbs, 0, 0, 0);
+    cm_id pbg = cm_objc_msgSend(pb, cm_sel_registerName("stringForType:"), 0, 0, 0, 0);
+    if (hyp < 4.99 || hyp > 5.01 || iw != 32 || strcmp(cm_objc_stringUTF8(pbg), "CoMac-0.3.0") != 0) {
+        fprintf(stderr, "[FAIL] pthreads/libm/CoreGraphics/NSPasteboard failed (hyp=%g, iw=%zu)\n", hyp, (size_t)iw);
+        return 1;
+    }
+    printf("  [PASS] pthreads + libm (sqrt=%.1f) + CGBitmapContext (%zux32) + NSPasteboard\n", hyp, (size_t)iw);
+
+    printf("[CoMac] All 9 subsystem self-tests passed!\n");
     return 0;
 }
 
@@ -419,7 +491,7 @@ static void print_usage(void) {
            "  comac [--sim|--driver] [--headless] info\n"
            "  comac [--sim|--driver] [--headless] selftest\n"
            "  comac inspect <mach-o-binary | MyApp.app>\n"
-           "  comac [--sim|--driver] [--headless] [--click X,Y ...] [--screenshot out.png] [--env K=V] run <binary|.app> [args...]\n"
+           "  comac [--sim|--driver] [--headless] [--click X,Y ...] [--type TEXT] [--screenshot out.png] [--env K=V] run <binary|.app> [args...]\n"
            "  comac --version | --help\n",
            COMAC_VERSION_STR, COMAC_ABI_VERSION);
 }
@@ -443,6 +515,8 @@ int main(int argc, char **argv) {
             if (sscanf(argv[++argi], "%d,%d", &cx, &cy) == 2) {
                 appkit_queue_simulated_click(cx, cy);
             }
+        } else if (strcmp(argv[argi], "--type") == 0 && argi + 1 < argc) {
+            appkit_queue_simulated_text(argv[++argi]);
         } else if (strcmp(argv[argi], "--env") == 0 && argi + 1 < argc) {
             if (extra_env_count < 32) extra_envs[extra_env_count++] = argv[++argi];
         } else if (strcmp(argv[argi], "--version") == 0 || strcmp(argv[argi], "-v") == 0) {

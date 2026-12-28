@@ -4,15 +4,28 @@
 #include "../kernel/coxnu.h"
 
 /*
- * Clean-Room C11 Darwin Userland Runtime (v0.2.1):
- *   - dyld symbol resolver (cached x64 SysV->Win64 trampolines + objc_msgSend/snprintf ABI bridges)
- *   - libSystem.B.dylib (POSIX/BSD/Mach/stdio/string/alloc/math/random APIs)
- *   - libobjc.A.dylib   (interned selectors, dynamic class pairs, guest IMP callouts, NSString, ARC)
- *   - CoreGraphics      (ARGB32 2D software renderer with real 8x8 ASCII bitmap font & alpha blending)
- *   - AppKit            (Full Cocoa NSApplication/NSWindow/NSView/NSButton/NSTextField/NSMenu/NSProcessInfo)
+ * Clean-Room C11 Darwin Userland Runtime (v0.3.0):
+ *   - dyld              (cached x64 SysV->Win64 trampolines, FP/NSRect ObjC ABI bridge,
+ *                        dynamic _OBJC_CLASS_$_* / _OBJC_METACLASS_$_* resolution)
+ *   - libSystem.B.dylib (POSIX, BSD, Mach, stdio, pthreads, math, time, string, alloc, random)
+ *   - libobjc.A.dylib   (interned selectors, dynamic ClassPair, guest IMP callouts,
+ *                        Clang @"literal" CFConstantString support, full ARC helpers)
+ *   - CoreFoundation    (CFType/CFString/CFNumber/CFData/CFArray/CFDictionary/CFBoolean/
+ *                        CFURL/CFBundle/CFPreferences/CFRunLoop)
+ *   - Foundation + GCD  (NSString/NSMutableString/NSNumber/NSArray/NSMutableArray/
+ *                        NSDictionary/NSMutableDictionary/NSData/NSDate/NSUserDefaults/
+ *                        NSNotificationCenter/NSTimer/NSBundle/NSFileManager/NSLog +
+ *                        libdispatch queues, sync/async/once/semaphores)
+ *   - CoreGraphics      (ARGB32 2D software renderer, 8x8 bitmap font, CGBitmapContext,
+ *                        CGColorSpace, CGImage, CGPath, CGRect geometry, CGDisplay)
+ *   - QuartzCore        (CACurrentMediaTime, CATransform3D, CALayer)
+ *   - AppKit            (NSApplication, NSWindow, NSView, NSButton/Checkbox, NSTextField,
+ *                        NSProgressIndicator, NSSlider, NSBox, NSColor, NSFont, NSScreen,
+ *                        NSAlert, NSPasteboard/Win32 Clipboard, NSMenu, NSMenuItem,
+ *                        NSProcessInfo, NSApplicationMain)
  */
 
-#define DYLD_MAX_TRAMPOLINES 256
+#define DYLD_MAX_TRAMPOLINES 512
 
 typedef struct dyld_cache_entry {
     const char *name;
@@ -35,10 +48,19 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
 void   dyld_shutdown(dyld_state_t *ds);
 void  *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_name);
 
-/* Architecture-specific Win64 -> SysV guest ObjC IMP callout */
+/* Architecture-specific Win64 -> SysV guest callout (ObjC IMP / pthread / dispatch / qsort) */
 extern void *comac_call_sysv_imp(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1);
 
-/* --- libSystem.B.dylib clean-room exports --- */
+/* ==================== libSystem.B.dylib ==================== */
+typedef struct darwin_dirent {
+    cm_u64 d_ino;
+    cm_u64 d_seekoff;
+    cm_u16 d_reclen;
+    cm_u16 d_namlen;
+    cm_u8  d_type;
+    char   d_name[256];
+} darwin_dirent_t;
+
 cm_i64 darwin_write(cm_i32 fd, const void *buf, cm_usize count);
 cm_i64 darwin_read(cm_i32 fd, void *buf, cm_usize count);
 cm_i32 darwin_open(const char *path, cm_u32 flags, cm_u32 mode);
@@ -56,15 +78,46 @@ cm_i32 darwin_chdir(const char *path);
 cm_i32 darwin_access(const char *path, cm_i32 mode);
 cm_i32 darwin_dup(cm_i32 oldfd);
 cm_i32 darwin_dup2(cm_i32 oldfd, cm_i32 newfd);
+cm_i32 darwin_isatty(cm_i32 fd);
+cm_i32 darwin_fcntl(cm_i32 fd, cm_i32 cmd, cm_usize arg);
+cm_i64 darwin_sysconf(cm_i32 name);
+void  *darwin_opendir(const char *path);
+darwin_dirent_t *darwin_readdir(void *dirp);
+cm_i32 darwin_closedir(void *dirp);
+char  *darwin_realpath(const char *path, char *resolved);
+
 void  *darwin_mmap(void *addr, cm_usize len, cm_i32 prot, cm_i32 flags, cm_i32 fd, cm_i64 off);
 cm_i32 darwin_munmap(void *addr, cm_usize len);
 cm_i32 darwin_mprotect(void *addr, cm_usize len, cm_i32 prot);
+
 cm_i32 darwin_gettimeofday(darwin_timeval_t *tv, void *tz);
+cm_i32 darwin_clock_gettime(cm_i32 clk_id, darwin_timespec_t *ts);
+cm_i32 darwin_nanosleep(const darwin_timespec_t *req, darwin_timespec_t *rem);
+cm_i64 darwin_time(cm_i64 *tloc);
+void  *darwin_localtime_r(const cm_i64 *timer, void *result);
+void  *darwin_gmtime_r(const cm_i64 *timer, void *result);
+cm_usize darwin_strftime(char *buf, cm_usize maxsize, const char *fmt, const void *tm_ptr);
+
 cm_i32 darwin_puts(const char *s);
 cm_i32 darwin_putchar(cm_i32 ch);
 cm_i32 darwin_printf(const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4, cm_usize a5);
+cm_i32 darwin_fprintf(void *stream, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
+cm_i32 darwin_sprintf(char *buf, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3);
 cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, double fp0);
+cm_i32 darwin_sscanf(const char *str, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
+void  *darwin_fopen(const char *path, const char *mode);
+cm_i32 darwin_fclose(void *fp);
+cm_usize darwin_fread(void *ptr, cm_usize size, cm_usize nmemb, void *fp);
+cm_usize darwin_fwrite(const void *ptr, cm_usize size, cm_usize nmemb, void *fp);
+cm_i32 darwin_fseek(void *fp, cm_i64 off, cm_i32 whence);
+cm_i64 darwin_ftell(void *fp);
+char  *darwin_fgets(char *s, cm_i32 size, void *fp);
+cm_i32 darwin_fputs(const char *s, void *fp);
+cm_i32 darwin_fflush(void *fp);
+cm_i32 darwin_feof(void *fp);
+cm_i32 darwin_ferror(void *fp);
+
 cm_i32 darwin_getpid(void);
 cm_i32 darwin_getppid(void);
 cm_u32 darwin_getuid(void);
@@ -79,6 +132,7 @@ cm_i32 darwin_sysctl_kern_ostype(char *buf, cm_usize buflen);
 cm_i32 darwin_getentropy(void *buf, cm_usize len);
 cm_u32 darwin_arc4random(void);
 void   darwin_arc4random_buf(void *buf, cm_usize len);
+cm_u32 darwin_arc4random_uniform(cm_u32 upper_bound);
 cm_i32 darwin_usleep(cm_u32 usec);
 cm_u32 darwin_sleep(cm_u32 sec);
 void   darwin_exit(cm_i32 code);
@@ -86,6 +140,9 @@ void   darwin_abort(void);
 cm_i32 darwin_atexit(void (*fn)(void));
 cm_i32 *darwin_error(void);
 const char *darwin_getenv(const char *name);
+cm_i32 darwin_setenv(const char *name, const char *value, cm_i32 overwrite);
+cm_i32 darwin_unsetenv(const char *name);
+
 void  *darwin_malloc(cm_usize sz);
 void  *darwin_calloc(cm_usize n, cm_usize sz);
 void  *darwin_realloc(void *ptr, cm_usize sz);
@@ -94,35 +151,124 @@ void  *darwin_memcpy(void *dst, const void *src, cm_usize n);
 void  *darwin_memmove(void *dst, const void *src, cm_usize n);
 void  *darwin_memset(void *dst, cm_i32 c, cm_usize n);
 cm_i32 darwin_memcmp(const void *a, const void *b, cm_usize n);
+void  *darwin_memchr(const void *s, cm_i32 c, cm_usize n);
 cm_usize darwin_strlen(const char *s);
 cm_usize darwin_strnlen(const char *s, cm_usize maxlen);
 cm_i32 darwin_strcmp(const char *a, const char *b);
 cm_i32 darwin_strncmp(const char *a, const char *b, cm_usize n);
+cm_i32 darwin_strcasecmp(const char *a, const char *b);
+cm_i32 darwin_strncasecmp(const char *a, const char *b, cm_usize n);
 char  *darwin_strcpy(char *dst, const char *src);
 char  *darwin_strncpy(char *dst, const char *src, cm_usize n);
+char  *darwin_strcat(char *dst, const char *src);
+char  *darwin_strncat(char *dst, const char *src, cm_usize n);
 char  *darwin_strchr(const char *s, cm_i32 c);
+char  *darwin_strrchr(const char *s, cm_i32 c);
 char  *darwin_strstr(const char *haystack, const char *needle);
 char  *darwin_strdup(const char *s);
 cm_i32 darwin_atoi(const char *s);
+cm_i64 darwin_strtol(const char *s, char **endptr, cm_i32 base);
+cm_u64 darwin_strtoul(const char *s, char **endptr, cm_i32 base);
 double darwin_atof(const char *s);
 double darwin_strtod(const char *s, char **endptr);
+void   darwin_qsort(void *base, cm_usize nmemb, cm_usize size, void *guest_compar);
+void  *darwin_bsearch(const void *key, const void *base, cm_usize nmemb, cm_usize size, void *guest_compar);
+
+/* Math (libm in libSystem.B.dylib) */
+double darwin_sin(double x);
+double darwin_cos(double x);
+double darwin_tan(double x);
+double darwin_asin(double x);
+double darwin_acos(double x);
+double darwin_atan(double x);
+double darwin_atan2(double y, double x);
+double darwin_sqrt(double x);
+double darwin_pow(double x, double y);
+double darwin_exp(double x);
+double darwin_log(double x);
+double darwin_log10(double x);
+double darwin_floor(double x);
+double darwin_ceil(double x);
+double darwin_round(double x);
+double darwin_fabs(double x);
+double darwin_fmod(double x, double y);
+
+/* Pthreads (libSystem.B.dylib backed by native Win32 threads/SRWLocks/TLS) */
+cm_i32 darwin_pthread_create(void **thread_out, const void *attr, void *guest_start_fn, void *arg);
+cm_i32 darwin_pthread_join(void *thread, void **retval);
+cm_i32 darwin_pthread_detach(void *thread);
+void  *darwin_pthread_self(void);
+cm_i32 darwin_pthread_equal(void *t1, void *t2);
+cm_i32 darwin_pthread_mutex_init(void *mutex, const void *attr);
+cm_i32 darwin_pthread_mutex_destroy(void *mutex);
+cm_i32 darwin_pthread_mutex_lock(void *mutex);
+cm_i32 darwin_pthread_mutex_trylock(void *mutex);
+cm_i32 darwin_pthread_mutex_unlock(void *mutex);
+cm_i32 darwin_pthread_mutexattr_init(void *attr);
+cm_i32 darwin_pthread_mutexattr_destroy(void *attr);
+cm_i32 darwin_pthread_mutexattr_settype(void *attr, cm_i32 type);
+cm_i32 darwin_pthread_rwlock_init(void *rwl, const void *attr);
+cm_i32 darwin_pthread_rwlock_destroy(void *rwl);
+cm_i32 darwin_pthread_rwlock_rdlock(void *rwl);
+cm_i32 darwin_pthread_rwlock_wrlock(void *rwl);
+cm_i32 darwin_pthread_rwlock_unlock(void *rwl);
+cm_i32 darwin_pthread_cond_init(void *cond, const void *attr);
+cm_i32 darwin_pthread_cond_destroy(void *cond);
+cm_i32 darwin_pthread_cond_wait(void *cond, void *mutex);
+cm_i32 darwin_pthread_cond_signal(void *cond);
+cm_i32 darwin_pthread_cond_broadcast(void *cond);
+cm_i32 darwin_pthread_once(void *once_control, void *guest_init_fn);
+cm_i32 darwin_pthread_key_create(cm_u32 *key, void *destructor);
+cm_i32 darwin_pthread_key_delete(cm_u32 key);
+void  *darwin_pthread_getspecific(cm_u32 key);
+cm_i32 darwin_pthread_setspecific(cm_u32 key, const void *val);
+
 void  *darwin_dlopen(const char *path, cm_i32 mode);
 void  *darwin_dlsym(void *handle, const char *symbol);
 cm_i32 darwin_dlclose(void *handle);
 void   darwin_stack_chk_fail(void);
 void   darwin_dyld_stub_binder(void);
+void   libsystem_init_streams(void);
 extern cm_usize darwin_stack_chk_guard;
 extern cm_u32   darwin_mach_task_self_var;
+extern void    *darwin_stdinp;
+extern void    *darwin_stdoutp;
+extern void    *darwin_stderrp;
 
-/* --- Objective-C runtime (libobjc.A.dylib) --- */
+/* ==================== libobjc.A.dylib ==================== */
 typedef void *cm_id;
 typedef const char *cm_SEL;
 typedef cm_id (*cm_IMP)(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3);
+
+typedef struct objc_call_extra {
+    double      fp[4];
+    const void *stack_args;
+    double      ret_fp;
+} objc_call_extra_t;
+
+typedef struct objc_super {
+    cm_id receiver;
+    cm_id super_class;
+} objc_super_t;
+
+/* Clang @"literal" constant NSString/CFString layout */
+typedef struct cf_constant_string {
+    void       *isa;
+    cm_usize    flags;
+    const char *data;
+    cm_usize    length;
+} cf_constant_string_t;
+
+extern cm_usize cm_cf_constant_string_class[4];
 
 void   objc_runtime_init(void);
 cm_SEL cm_sel_registerName(const char *name);
 const char *cm_sel_getName(cm_SEL sel);
 cm_id  cm_objc_getClass(const char *name);
+cm_id  cm_objc_lookUpClass(const char *name);
+cm_id  cm_object_getClass(cm_id obj);
+cm_id  cm_class_getSuperclass(cm_id cls);
+const char *cm_class_getName(cm_id cls);
 cm_i32 cm_objc_registerClass(const char *name);
 cm_i32 cm_objc_registerSubclass(const char *name, const char *super_name);
 cm_id  cm_objc_allocateClassPair(cm_id superclass, const char *name, cm_usize extra_bytes);
@@ -132,16 +278,141 @@ cm_i32 cm_objc_registerMethod(const char *class_name, const char *sel_name, cm_I
 cm_id  cm_objc_allocInstance(const char *class_name, cm_usize extra_bytes);
 void  *cm_objc_instancePayload(cm_id obj);
 const char *cm_objc_className(cm_id obj);
+int    cm_objc_isConstantString(cm_id obj);
+const char *cm_objc_stringUTF8(cm_id nsstr);
 const void *cm_objc_get_stack_args(void);
+double cm_objc_get_fp_arg(cm_u32 index);
+void   cm_objc_set_return_double(double val);
 cm_id  cm_objc_retain(cm_id obj);
 void   cm_objc_release(cm_id obj);
 cm_id  cm_objc_autorelease(cm_id obj);
+void   cm_objc_storeStrong(cm_id *location, cm_id obj);
+cm_id  cm_objc_retainAutoreleasedReturnValue(cm_id obj);
+cm_id  cm_objc_autoreleaseReturnValue(cm_id obj);
+cm_id  cm_objc_initWeak(cm_id *location, cm_id val);
+void   cm_objc_destroyWeak(cm_id *location);
+cm_id  cm_objc_loadWeakRetained(cm_id *location);
+cm_id  cm_objc_opt_new(cm_id cls);
+cm_id  cm_objc_opt_class(cm_id obj);
+cm_id  cm_objc_opt_self(cm_id obj);
+cm_i32 cm_objc_opt_respondsToSelector(cm_id obj, cm_SEL sel);
+cm_id  cm_objc_alloc(cm_id cls);
+cm_id  cm_objc_alloc_init(cm_id cls);
 void  *cm_objc_autoreleasePoolPush(void);
 void   cm_objc_autoreleasePoolPop(void *pool);
 cm_id  cm_objc_msgSend(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3);
 cm_id  cm_objc_msgSend_ex(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, const void *stack_args);
+cm_id  cm_objc_msgSend_sysv(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, objc_call_extra_t *extra);
+cm_id  cm_objc_msgSendSuper2(objc_super_t *super_info, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3);
 
-/* --- CoreGraphics (2D ARGB32 Canvas backed by cowin) --- */
+/* ==================== CoreFoundation.framework ==================== */
+typedef const void *cm_CFTypeRef;
+typedef cm_usize    cm_CFTypeID;
+typedef cm_isize    cm_CFIndex;
+
+extern const void *cm_kCFAllocatorDefault;
+extern const void *cm_kCFAllocatorNull;
+extern const void *cm_kCFBooleanTrue;
+extern const void *cm_kCFBooleanFalse;
+extern const void *cm_kCFNull;
+extern cm_u64      cm_kCFTypeDictionaryKeyCallBacks[8];
+extern cm_u64      cm_kCFTypeDictionaryValueCallBacks[8];
+extern const void *cm_kCFRunLoopDefaultMode;
+extern const void *cm_kCFRunLoopCommonModes;
+
+void        cf_runtime_init(void);
+cm_CFTypeRef cm_CFRetain(cm_CFTypeRef cf);
+void        cm_CFRelease(cm_CFTypeRef cf);
+cm_CFIndex  cm_CFGetRetainCount(cm_CFTypeRef cf);
+cm_CFTypeID cm_CFGetTypeID(cm_CFTypeRef cf);
+cm_u8       cm_CFEqual(cm_CFTypeRef cf1, cm_CFTypeRef cf2);
+cm_usize    cm_CFHash(cm_CFTypeRef cf);
+
+cm_CFTypeID cm_CFBooleanGetTypeID(void);
+cm_u8       cm_CFBooleanGetValue(cm_CFTypeRef b);
+
+cm_CFTypeID cm_CFStringGetTypeID(void);
+cm_CFTypeRef cm_CFStringCreateWithCString(const void *alloc, const char *cstr, cm_u32 encoding);
+cm_CFTypeRef cm_CFStringCreateCopy(const void *alloc, cm_CFTypeRef str);
+cm_CFIndex  cm_CFStringGetLength(cm_CFTypeRef str);
+cm_u8       cm_CFStringGetCString(cm_CFTypeRef str, char *buf, cm_CFIndex buf_size, cm_u32 encoding);
+const char *cm_CFStringGetCStringPtr(cm_CFTypeRef str, cm_u32 encoding);
+cm_CFIndex  cm_CFStringCompare(cm_CFTypeRef s1, cm_CFTypeRef s2, cm_usize options);
+
+cm_CFTypeID cm_CFNumberGetTypeID(void);
+cm_CFTypeRef cm_CFNumberCreate(const void *alloc, cm_CFIndex type, const void *value_ptr);
+cm_u8       cm_CFNumberGetValue(cm_CFTypeRef num, cm_CFIndex type, void *value_ptr);
+
+cm_CFTypeID cm_CFDataGetTypeID(void);
+cm_CFTypeRef cm_CFDataCreate(const void *alloc, const cm_u8 *bytes, cm_CFIndex length);
+const cm_u8 *cm_CFDataGetBytePtr(cm_CFTypeRef data);
+cm_CFIndex  cm_CFDataGetLength(cm_CFTypeRef data);
+
+cm_CFTypeID cm_CFArrayGetTypeID(void);
+cm_CFTypeRef cm_CFArrayCreate(const void *alloc, const void **values, cm_CFIndex count, const void *cbs);
+cm_CFTypeRef cm_CFArrayCreateMutable(const void *alloc, cm_CFIndex capacity, const void *cbs);
+cm_CFIndex  cm_CFArrayGetCount(cm_CFTypeRef arr);
+const void *cm_CFArrayGetValueAtIndex(cm_CFTypeRef arr, cm_CFIndex idx);
+void        cm_CFArrayAppendValue(void *arr, const void *val);
+void        cm_CFArrayRemoveValueAtIndex(void *arr, cm_CFIndex idx);
+
+cm_CFTypeID cm_CFDictionaryGetTypeID(void);
+cm_CFTypeRef cm_CFDictionaryCreate(const void *alloc, const void **keys, const void **values, cm_CFIndex count, const void *kcbs, const void *vcbs);
+cm_CFTypeRef cm_CFDictionaryCreateMutable(const void *alloc, cm_CFIndex capacity, const void *kcbs, const void *vcbs);
+cm_CFIndex  cm_CFDictionaryGetCount(cm_CFTypeRef dict);
+const void *cm_CFDictionaryGetValue(cm_CFTypeRef dict, const void *key);
+cm_u8       cm_CFDictionaryContainsKey(cm_CFTypeRef dict, const void *key);
+void        cm_CFDictionarySetValue(void *dict, const void *key, const void *val);
+void        cm_CFDictionaryRemoveValue(void *dict, const void *key);
+
+cm_CFTypeRef cm_CFURLCreateWithFileSystemPath(const void *alloc, cm_CFTypeRef path, cm_CFIndex style, cm_u8 is_dir);
+cm_u8       cm_CFURLGetFileSystemRepresentation(cm_CFTypeRef url, cm_u8 resolve, cm_u8 *buf, cm_CFIndex max_buf);
+cm_CFTypeRef cm_CFBundleGetMainBundle(void);
+cm_CFTypeRef cm_CFBundleCopyBundleURL(cm_CFTypeRef bundle);
+cm_CFTypeRef cm_CFBundleGetInfoDictionary(cm_CFTypeRef bundle);
+
+cm_CFTypeRef cm_CFPreferencesCopyAppValue(cm_CFTypeRef key, cm_CFTypeRef app_id);
+void        cm_CFPreferencesSetAppValue(cm_CFTypeRef key, cm_CFTypeRef val, cm_CFTypeRef app_id);
+cm_u8       cm_CFPreferencesAppSynchronize(cm_CFTypeRef app_id);
+
+double      cm_CFAbsoluteTimeGetCurrent(void);
+void       *cm_CFRunLoopGetMain(void);
+void       *cm_CFRunLoopGetCurrent(void);
+void        cm_CFRunLoopRun(void);
+cm_i32      cm_CFRunLoopRunInMode(cm_CFTypeRef mode, double seconds, cm_u8 return_after_source);
+void        cm_CFRunLoopStop(void *rl);
+void        cm_CFRunLoopAddSource(void *rl, void *src, cm_CFTypeRef mode);
+void        cm_CFRunLoopRemoveSource(void *rl, void *src, cm_CFTypeRef mode);
+void        cm_CFRunLoopAddTimer(void *rl, void *timer, cm_CFTypeRef mode);
+void        cm_CFRunLoopRemoveTimer(void *rl, void *timer, cm_CFTypeRef mode);
+void       *cm_CFRunLoopTimerCreate(const void *alloc, double fire_date, double interval, cm_usize flags, cm_CFIndex order, void *guest_cb, void *ctx);
+void        cm_CFRunLoopTimerInvalidate(void *timer);
+
+/* ==================== Foundation.framework & libdispatch ==================== */
+void   foundation_register_objc_classes(void);
+void   cm_NSLog(cm_id fmt_nsstr, cm_usize a0, cm_usize a1, cm_usize a2);
+void   foundation_tick_timers(void);
+
+extern cm_u64 cm_dispatch_main_q[8];
+void  *cm_dispatch_get_main_queue(void);
+void  *cm_dispatch_get_global_queue(cm_isize identifier, cm_usize flags);
+void  *cm_dispatch_queue_create(const char *label, void *attr);
+void   cm_dispatch_sync_f(void *queue, void *ctx, void *guest_work);
+void   cm_dispatch_async_f(void *queue, void *ctx, void *guest_work);
+void   cm_dispatch_once_f(cm_isize *predicate, void *ctx, void *guest_fn);
+cm_u64 cm_dispatch_time(cm_u64 when, cm_i64 delta_ns);
+void   cm_dispatch_after_f(cm_u64 when, void *queue, void *ctx, void *guest_work);
+void  *cm_dispatch_semaphore_create(cm_isize value);
+cm_isize cm_dispatch_semaphore_wait(void *dsema, cm_u64 timeout);
+cm_isize cm_dispatch_semaphore_signal(void *dsema);
+void   cm_dispatch_release(void *obj);
+void   cm_dispatch_retain(void *obj);
+
+/* ==================== CoreGraphics ==================== */
+typedef struct cg_point { double x, y; } cg_point_t;
+typedef struct cg_size  { double width, height; } cg_size_t;
+typedef struct cg_rect  { cg_point_t origin; cg_size_t size; } cg_rect_t;
+
 typedef struct cg_context {
     cm_u32  window_id;
     cm_u32 *pixels;
@@ -150,18 +421,77 @@ typedef struct cg_context {
     cm_u32  stride_pixels;
     cm_u32  fill_argb;
     cm_u32  stroke_argb;
+    double  alpha;
+    double  line_width;
+    int     owns_pixels;
 } cg_context_t;
+
+extern const cg_rect_t  cm_CGRectZero;
+extern const cg_point_t cm_CGPointZero;
+extern const cg_size_t  cm_CGSizeZero;
 
 void cm_CGContextSetRGBFillColor(cg_context_t *ctx, cm_u32 r8, cm_u32 g8, cm_u32 b8, cm_u32 a8);
 void cm_CGContextSetRGBStrokeColor(cg_context_t *ctx, cm_u32 r8, cm_u32 g8, cm_u32 b8, cm_u32 a8);
 void cm_CGContextFillRect(cg_context_t *ctx, cm_i32 x, cm_i32 y, cm_u32 w, cm_u32 h);
 void cm_CGContextStrokeRect(cg_context_t *ctx, cm_i32 x, cm_i32 y, cm_u32 w, cm_u32 h);
 void cm_CGContextFillRoundedRect(cg_context_t *ctx, cm_i32 x, cm_i32 y, cm_u32 w, cm_u32 h, cm_u32 radius);
+void cm_CGContextStrokeRoundedRect(cg_context_t *ctx, cm_i32 x, cm_i32 y, cm_u32 w, cm_u32 h, cm_u32 radius);
 void cm_CGContextFillCircle(cg_context_t *ctx, cm_i32 cx, cm_i32 cy, cm_i32 radius);
+void cm_CGContextDrawLine(cg_context_t *ctx, cm_i32 x0, cm_i32 y0, cm_i32 x1, cm_i32 y1);
 void cm_CGContextDrawText(cg_context_t *ctx, cm_i32 x, cm_i32 y, const char *text, cm_u32 argb);
 void cm_CGContextDrawTextScaled(cg_context_t *ctx, cm_i32 x, cm_i32 y, const char *text, cm_u32 argb, cm_u32 scale);
 
-/* --- AppKit (NSApplication / NSWindow / NSView / NSButton / NSTextField / NSMenu) --- */
+/* Standard Apple CoreGraphics C APIs */
+void *cm_CGColorSpaceCreateDeviceRGB(void);
+void *cm_CGColorSpaceCreateSRGB(void);
+void  cm_CGColorSpaceRelease(void *cs);
+cg_context_t *cm_CGBitmapContextCreate(void *data, cm_usize width, cm_usize height,
+                                       cm_usize bits_per_comp, cm_usize bytes_per_row,
+                                       void *colorspace, cm_u32 bitmap_info);
+void *cm_CGBitmapContextGetData(cg_context_t *ctx);
+cm_usize cm_CGBitmapContextGetWidth(cg_context_t *ctx);
+cm_usize cm_CGBitmapContextGetHeight(cg_context_t *ctx);
+cm_usize cm_CGBitmapContextGetBytesPerRow(cg_context_t *ctx);
+void *cm_CGBitmapContextCreateImage(cg_context_t *ctx);
+void  cm_CGContextRelease(cg_context_t *ctx);
+void  cm_CGContextSaveGState(cg_context_t *ctx);
+void  cm_CGContextRestoreGState(cg_context_t *ctx);
+void  cm_CGContextSetAlpha(cg_context_t *ctx, double alpha);
+void  cm_CGContextSetLineWidth(cg_context_t *ctx, double width);
+cm_usize cm_CGImageGetWidth(void *img);
+cm_usize cm_CGImageGetHeight(void *img);
+cm_usize cm_CGImageGetBytesPerRow(void *img);
+void  cm_CGImageRelease(void *img);
+void *cm_CGPathCreateMutable(void);
+void *cm_CGPathCreateWithRect(const cg_rect_t *rect, const void *transform);
+void *cm_CGPathCreateWithRoundedRect(const cg_rect_t *rect, double cw, double ch, const void *transform);
+void  cm_CGPathMoveToPoint(void *path, const void *m, double x, double y);
+void  cm_CGPathAddLineToPoint(void *path, const void *m, double x, double y);
+void  cm_CGPathCloseSubpath(void *path);
+void  cm_CGPathRelease(void *path);
+cm_u8 cm_CGRectContainsPoint(cg_rect_t rect, cg_point_t pt);
+cm_u8 cm_CGRectIntersectsRect(cg_rect_t r1, cg_rect_t r2);
+cm_u8 cm_CGRectEqualToRect(cg_rect_t r1, cg_rect_t r2);
+cm_u32 cm_CGMainDisplayID(void);
+cm_usize cm_CGDisplayPixelsWide(cm_u32 display);
+cm_usize cm_CGDisplayPixelsHigh(cm_u32 display);
+
+/* ==================== QuartzCore.framework ==================== */
+typedef struct ca_transform3d {
+    double m11, m12, m13, m14;
+    double m21, m22, m23, m24;
+    double m31, m32, m33, m34;
+    double m41, m42, m43, m44;
+} ca_transform3d_t;
+
+extern const ca_transform3d_t cm_CATransform3DIdentity;
+
+void   quartzcore_register_objc_classes(void);
+double cm_CACurrentMediaTime(void);
+ca_transform3d_t cm_CATransform3DMakeTranslation(double tx, double ty, double tz);
+ca_transform3d_t cm_CATransform3DMakeScale(double sx, double sy, double sz);
+
+/* ==================== AppKit.framework ==================== */
 typedef struct ns_window {
     cm_u32       window_id;
     cm_u32       width;
@@ -173,6 +503,8 @@ typedef struct ns_window {
 
 void         appkit_register_objc_classes(void);
 void         appkit_queue_simulated_click(cm_i32 x, cm_i32 y);
+void         appkit_queue_simulated_text(const char *text);
+cm_i32       cm_NSApplicationMain(cm_i32 argc, const char **argv);
 ns_window_t *cm_NSWindow_Create(const char *title, cm_u32 width, cm_u32 height);
 void         cm_NSWindow_SetTitle(ns_window_t *win, const char *title);
 cm_i32       cm_NSWindow_Resize(ns_window_t *win, cm_u32 width, cm_u32 height);

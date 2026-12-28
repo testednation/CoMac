@@ -1,12 +1,14 @@
 /*
- * Clean-Room Darwin dyld Symbol Resolver & ABI Trampoline Emitter (v0.2.1)
+ * Clean-Room Darwin dyld Symbol Resolver & ABI Trampoline Emitter (v0.3.0)
  *
- * Supports:
- *   - Standard x64 SysV AMD64 -> Win64 trampolines (cached + FlushInstructionCache)
- *   - Dedicated objc_msgSend trampoline capturing SysV stack args (for 32B NSRect-by-value!)
- *   - Dedicated snprintf trampoline capturing XMM0 (for %.10g / %f formatting!)
- *   - Data symbols (___stack_chk_guard, _mach_task_self_) returned directly
- *   - dyld_stub_binder (required by real Clang/ld64.lld Mach-O binaries)
+ * Exports 240+ symbols across:
+ *   - libSystem.B.dylib (POSIX, VFS, stdio, time, math, pthreads, Mach, random, qsort)
+ *   - libobjc.A.dylib   (full ARC + CFConstantString + dynamic _OBJC_CLASS_$_* resolution)
+ *   - CoreFoundation    (CFType/CFString/CFNumber/CFData/CFArray/CFDictionary/CFRunLoop/CFPreferences)
+ *   - Foundation + GCD  (NSLog, libdispatch queues/semaphores/once/sync/async/after)
+ *   - CoreGraphics      (CGBitmapContext, CGColorSpace, CGImage, CGPath, CGRect, CGDisplay)
+ *   - QuartzCore        (CACurrentMediaTime, CATransform3D, CALayer)
+ *   - AppKit            (NSApplicationMain, Cocoa ObjC widgets, low-level cowin helpers)
  */
 
 #define WIN32_LEAN_AND_MEAN
@@ -27,133 +29,384 @@ typedef struct dyld_export {
 
 static const dyld_export_t g_exports[] = {
     /* dyld internal binder */
-    { "dyld_stub_binder",         (void *)darwin_dyld_stub_binder,   DYLD_KIND_FUNC },
-    { "_dyld_stub_binder",        (void *)darwin_dyld_stub_binder,   DYLD_KIND_FUNC },
+    { "dyld_stub_binder",             (void *)darwin_dyld_stub_binder,     DYLD_KIND_FUNC },
+    { "_dyld_stub_binder",            (void *)darwin_dyld_stub_binder,     DYLD_KIND_FUNC },
 
-    /* libSystem.B.dylib — BSD / POSIX / I/O */
-    { "_write",                   (void *)darwin_write,              DYLD_KIND_FUNC },
-    { "_read",                    (void *)darwin_read,               DYLD_KIND_FUNC },
-    { "_open",                    (void *)darwin_open,               DYLD_KIND_FUNC },
-    { "_close",                   (void *)darwin_close,              DYLD_KIND_FUNC },
-    { "_lseek",                   (void *)darwin_lseek,              DYLD_KIND_FUNC },
-    { "_stat",                    (void *)darwin_stat,               DYLD_KIND_FUNC },
-    { "_stat$INODE64",            (void *)darwin_stat,               DYLD_KIND_FUNC },
-    { "_lstat",                   (void *)darwin_stat,               DYLD_KIND_FUNC },
-    { "_lstat$INODE64",           (void *)darwin_stat,               DYLD_KIND_FUNC },
-    { "_fstat",                   (void *)darwin_fstat,              DYLD_KIND_FUNC },
-    { "_fstat$INODE64",           (void *)darwin_fstat,              DYLD_KIND_FUNC },
-    { "_mkdir",                   (void *)darwin_mkdir,              DYLD_KIND_FUNC },
-    { "_rmdir",                   (void *)darwin_rmdir,              DYLD_KIND_FUNC },
-    { "_unlink",                  (void *)darwin_unlink,             DYLD_KIND_FUNC },
-    { "_rename",                  (void *)darwin_rename,             DYLD_KIND_FUNC },
-    { "_ftruncate",               (void *)darwin_ftruncate,          DYLD_KIND_FUNC },
-    { "_getcwd",                  (void *)darwin_getcwd,             DYLD_KIND_FUNC },
-    { "_chdir",                   (void *)darwin_chdir,              DYLD_KIND_FUNC },
-    { "_access",                  (void *)darwin_access,             DYLD_KIND_FUNC },
-    { "_dup",                     (void *)darwin_dup,                DYLD_KIND_FUNC },
-    { "_dup2",                    (void *)darwin_dup2,               DYLD_KIND_FUNC },
-    { "_mmap",                    (void *)darwin_mmap,               DYLD_KIND_FUNC },
-    { "_munmap",                  (void *)darwin_munmap,             DYLD_KIND_FUNC },
-    { "_mprotect",                (void *)darwin_mprotect,           DYLD_KIND_FUNC },
-    { "_gettimeofday",            (void *)darwin_gettimeofday,       DYLD_KIND_FUNC },
-    { "_puts",                    (void *)darwin_puts,               DYLD_KIND_FUNC },
-    { "_putchar",                 (void *)darwin_putchar,            DYLD_KIND_FUNC },
-    { "_printf",                  (void *)darwin_printf,             DYLD_KIND_FUNC },
-    { "_snprintf",                (void *)darwin_snprintf_sysv,      DYLD_KIND_SNPRINTF },
-    { "___snprintf_chk",          (void *)darwin_snprintf_sysv,      DYLD_KIND_SNPRINTF },
-    { "_getpid",                  (void *)darwin_getpid,             DYLD_KIND_FUNC },
-    { "_getppid",                 (void *)darwin_getppid,            DYLD_KIND_FUNC },
-    { "_getuid",                  (void *)darwin_getuid,             DYLD_KIND_FUNC },
-    { "_geteuid",                 (void *)darwin_getuid,             DYLD_KIND_FUNC },
-    { "_getgid",                  (void *)darwin_getgid,             DYLD_KIND_FUNC },
-    { "_getegid",                 (void *)darwin_getgid,             DYLD_KIND_FUNC },
-    { "_sysctl",                  (void *)darwin_sysctl,             DYLD_KIND_FUNC },
-    { "_sysctlbyname",            (void *)darwin_sysctlbyname,       DYLD_KIND_FUNC },
-    { "_sysctl_kern_ostype",      (void *)darwin_sysctl_kern_ostype, DYLD_KIND_FUNC },
-    { "_getentropy",              (void *)darwin_getentropy,         DYLD_KIND_FUNC },
-    { "_arc4random",              (void *)darwin_arc4random,         DYLD_KIND_FUNC },
-    { "_arc4random_buf",          (void *)darwin_arc4random_buf,     DYLD_KIND_FUNC },
-    { "_usleep",                  (void *)darwin_usleep,             DYLD_KIND_FUNC },
-    { "_sleep",                   (void *)darwin_sleep,              DYLD_KIND_FUNC },
-    { "_exit",                    (void *)darwin_exit,               DYLD_KIND_FUNC },
-    { "__exit",                   (void *)darwin_exit,               DYLD_KIND_FUNC },
-    { "_abort",                   (void *)darwin_abort,              DYLD_KIND_FUNC },
-    { "_atexit",                  (void *)darwin_atexit,             DYLD_KIND_FUNC },
-    { "___error",                 (void *)darwin_error,              DYLD_KIND_FUNC },
-    { "_getenv",                  (void *)darwin_getenv,             DYLD_KIND_FUNC },
+    /* libSystem.B.dylib — BSD / POSIX / VFS / I/O */
+    { "_write",                       (void *)darwin_write,                DYLD_KIND_FUNC },
+    { "_read",                        (void *)darwin_read,                 DYLD_KIND_FUNC },
+    { "_open",                        (void *)darwin_open,                 DYLD_KIND_FUNC },
+    { "_close",                       (void *)darwin_close,                DYLD_KIND_FUNC },
+    { "_lseek",                       (void *)darwin_lseek,                DYLD_KIND_FUNC },
+    { "_stat",                        (void *)darwin_stat,                 DYLD_KIND_FUNC },
+    { "_stat$INODE64",                (void *)darwin_stat,                 DYLD_KIND_FUNC },
+    { "_lstat",                       (void *)darwin_stat,                 DYLD_KIND_FUNC },
+    { "_lstat$INODE64",               (void *)darwin_stat,                 DYLD_KIND_FUNC },
+    { "_fstat",                       (void *)darwin_fstat,                DYLD_KIND_FUNC },
+    { "_fstat$INODE64",               (void *)darwin_fstat,                DYLD_KIND_FUNC },
+    { "_mkdir",                       (void *)darwin_mkdir,                DYLD_KIND_FUNC },
+    { "_rmdir",                       (void *)darwin_rmdir,                DYLD_KIND_FUNC },
+    { "_unlink",                      (void *)darwin_unlink,               DYLD_KIND_FUNC },
+    { "_rename",                      (void *)darwin_rename,               DYLD_KIND_FUNC },
+    { "_ftruncate",                   (void *)darwin_ftruncate,            DYLD_KIND_FUNC },
+    { "_getcwd",                      (void *)darwin_getcwd,               DYLD_KIND_FUNC },
+    { "_chdir",                       (void *)darwin_chdir,                DYLD_KIND_FUNC },
+    { "_access",                      (void *)darwin_access,               DYLD_KIND_FUNC },
+    { "_dup",                         (void *)darwin_dup,                  DYLD_KIND_FUNC },
+    { "_dup2",                        (void *)darwin_dup2,                 DYLD_KIND_FUNC },
+    { "_isatty",                      (void *)darwin_isatty,               DYLD_KIND_FUNC },
+    { "_fcntl",                       (void *)darwin_fcntl,                DYLD_KIND_FUNC },
+    { "_sysconf",                     (void *)darwin_sysconf,              DYLD_KIND_FUNC },
+    { "_opendir",                     (void *)darwin_opendir,              DYLD_KIND_FUNC },
+    { "_opendir$INODE64",             (void *)darwin_opendir,              DYLD_KIND_FUNC },
+    { "_readdir",                     (void *)darwin_readdir,              DYLD_KIND_FUNC },
+    { "_readdir$INODE64",             (void *)darwin_readdir,              DYLD_KIND_FUNC },
+    { "_closedir",                    (void *)darwin_closedir,             DYLD_KIND_FUNC },
+    { "_realpath",                    (void *)darwin_realpath,             DYLD_KIND_FUNC },
+    { "_realpath$DARWIN_EXTSN",       (void *)darwin_realpath,             DYLD_KIND_FUNC },
+    { "_mmap",                        (void *)darwin_mmap,                 DYLD_KIND_FUNC },
+    { "_munmap",                      (void *)darwin_munmap,               DYLD_KIND_FUNC },
+    { "_mprotect",                    (void *)darwin_mprotect,             DYLD_KIND_FUNC },
 
-    /* libSystem.B.dylib — memory, strings & numeric conversion */
-    { "_malloc",                  (void *)darwin_malloc,             DYLD_KIND_FUNC },
-    { "_calloc",                  (void *)darwin_calloc,             DYLD_KIND_FUNC },
-    { "_realloc",                 (void *)darwin_realloc,            DYLD_KIND_FUNC },
-    { "_free",                    (void *)darwin_free,               DYLD_KIND_FUNC },
-    { "_memcpy",                  (void *)darwin_memcpy,             DYLD_KIND_FUNC },
-    { "_memmove",                 (void *)darwin_memmove,            DYLD_KIND_FUNC },
-    { "_memset",                  (void *)darwin_memset,             DYLD_KIND_FUNC },
-    { "_memcmp",                  (void *)darwin_memcmp,             DYLD_KIND_FUNC },
-    { "_strlen",                  (void *)darwin_strlen,             DYLD_KIND_FUNC },
-    { "_strnlen",                 (void *)darwin_strnlen,            DYLD_KIND_FUNC },
-    { "_strcmp",                  (void *)darwin_strcmp,             DYLD_KIND_FUNC },
-    { "_strncmp",                 (void *)darwin_strncmp,            DYLD_KIND_FUNC },
-    { "_strcpy",                  (void *)darwin_strcpy,             DYLD_KIND_FUNC },
-    { "_strncpy",                 (void *)darwin_strncpy,            DYLD_KIND_FUNC },
-    { "_strchr",                  (void *)darwin_strchr,             DYLD_KIND_FUNC },
-    { "_strstr",                  (void *)darwin_strstr,             DYLD_KIND_FUNC },
-    { "_strdup",                  (void *)darwin_strdup,             DYLD_KIND_FUNC },
-    { "_atoi",                    (void *)darwin_atoi,               DYLD_KIND_FUNC },
-    { "_atof",                    (void *)darwin_atof,               DYLD_KIND_FUNC },
-    { "_strtod",                  (void *)darwin_strtod,             DYLD_KIND_FUNC },
-    { "___stack_chk_fail",        (void *)darwin_stack_chk_fail,     DYLD_KIND_FUNC },
-    { "___stack_chk_guard",       (void *)&darwin_stack_chk_guard,   DYLD_KIND_DATA },
+    /* Time */
+    { "_gettimeofday",                (void *)darwin_gettimeofday,         DYLD_KIND_FUNC },
+    { "_clock_gettime",               (void *)darwin_clock_gettime,        DYLD_KIND_FUNC },
+    { "_nanosleep",                   (void *)darwin_nanosleep,            DYLD_KIND_FUNC },
+    { "_time",                        (void *)darwin_time,                 DYLD_KIND_FUNC },
+    { "_localtime_r",                 (void *)darwin_localtime_r,          DYLD_KIND_FUNC },
+    { "_gmtime_r",                    (void *)darwin_gmtime_r,             DYLD_KIND_FUNC },
+    { "_strftime",                    (void *)darwin_strftime,             DYLD_KIND_FUNC },
+
+    /* stdio */
+    { "_puts",                        (void *)darwin_puts,                 DYLD_KIND_FUNC },
+    { "_putchar",                     (void *)darwin_putchar,              DYLD_KIND_FUNC },
+    { "_printf",                      (void *)darwin_printf,               DYLD_KIND_FUNC },
+    { "_fprintf",                     (void *)darwin_fprintf,              DYLD_KIND_FUNC },
+    { "_sprintf",                     (void *)darwin_sprintf,              DYLD_KIND_FUNC },
+    { "_snprintf",                    (void *)darwin_snprintf_sysv,        DYLD_KIND_SNPRINTF },
+    { "___snprintf_chk",              (void *)darwin_snprintf_sysv,        DYLD_KIND_SNPRINTF },
+    { "_sscanf",                      (void *)darwin_sscanf,               DYLD_KIND_FUNC },
+    { "_fopen",                       (void *)darwin_fopen,                DYLD_KIND_FUNC },
+    { "_fclose",                      (void *)darwin_fclose,               DYLD_KIND_FUNC },
+    { "_fread",                       (void *)darwin_fread,                DYLD_KIND_FUNC },
+    { "_fwrite",                      (void *)darwin_fwrite,               DYLD_KIND_FUNC },
+    { "_fseek",                       (void *)darwin_fseek,                DYLD_KIND_FUNC },
+    { "_ftell",                       (void *)darwin_ftell,                DYLD_KIND_FUNC },
+    { "_fgets",                       (void *)darwin_fgets,                DYLD_KIND_FUNC },
+    { "_fputs",                       (void *)darwin_fputs,                DYLD_KIND_FUNC },
+    { "_fflush",                      (void *)darwin_fflush,               DYLD_KIND_FUNC },
+    { "_feof",                        (void *)darwin_feof,                 DYLD_KIND_FUNC },
+    { "_ferror",                      (void *)darwin_ferror,               DYLD_KIND_FUNC },
+    { "___stdinp",                    (void *)&darwin_stdinp,              DYLD_KIND_DATA },
+    { "___stdoutp",                   (void *)&darwin_stdoutp,             DYLD_KIND_DATA },
+    { "___stderrp",                   (void *)&darwin_stderrp,             DYLD_KIND_DATA },
+
+    /* Process / Sysctl / Random / Env */
+    { "_getpid",                      (void *)darwin_getpid,               DYLD_KIND_FUNC },
+    { "_getppid",                     (void *)darwin_getppid,              DYLD_KIND_FUNC },
+    { "_getuid",                      (void *)darwin_getuid,               DYLD_KIND_FUNC },
+    { "_geteuid",                     (void *)darwin_getuid,               DYLD_KIND_FUNC },
+    { "_getgid",                      (void *)darwin_getgid,               DYLD_KIND_FUNC },
+    { "_getegid",                     (void *)darwin_getgid,               DYLD_KIND_FUNC },
+    { "_sysctl",                      (void *)darwin_sysctl,               DYLD_KIND_FUNC },
+    { "_sysctlbyname",                (void *)darwin_sysctlbyname,         DYLD_KIND_FUNC },
+    { "_sysctl_kern_ostype",          (void *)darwin_sysctl_kern_ostype,   DYLD_KIND_FUNC },
+    { "_getentropy",                  (void *)darwin_getentropy,           DYLD_KIND_FUNC },
+    { "_arc4random",                  (void *)darwin_arc4random,           DYLD_KIND_FUNC },
+    { "_arc4random_buf",              (void *)darwin_arc4random_buf,       DYLD_KIND_FUNC },
+    { "_arc4random_uniform",          (void *)darwin_arc4random_uniform,   DYLD_KIND_FUNC },
+    { "_usleep",                      (void *)darwin_usleep,               DYLD_KIND_FUNC },
+    { "_sleep",                       (void *)darwin_sleep,                DYLD_KIND_FUNC },
+    { "_exit",                        (void *)darwin_exit,                 DYLD_KIND_FUNC },
+    { "__exit",                       (void *)darwin_exit,                 DYLD_KIND_FUNC },
+    { "_abort",                       (void *)darwin_abort,                DYLD_KIND_FUNC },
+    { "_atexit",                      (void *)darwin_atexit,               DYLD_KIND_FUNC },
+    { "___error",                     (void *)darwin_error,                DYLD_KIND_FUNC },
+    { "_getenv",                      (void *)darwin_getenv,               DYLD_KIND_FUNC },
+    { "_setenv",                      (void *)darwin_setenv,               DYLD_KIND_FUNC },
+    { "_unsetenv",                    (void *)darwin_unsetenv,             DYLD_KIND_FUNC },
+
+    /* Memory, strings, sort & numeric conversion */
+    { "_malloc",                      (void *)darwin_malloc,               DYLD_KIND_FUNC },
+    { "_calloc",                      (void *)darwin_calloc,               DYLD_KIND_FUNC },
+    { "_realloc",                     (void *)darwin_realloc,              DYLD_KIND_FUNC },
+    { "_free",                        (void *)darwin_free,                 DYLD_KIND_FUNC },
+    { "_memcpy",                      (void *)darwin_memcpy,               DYLD_KIND_FUNC },
+    { "_memmove",                     (void *)darwin_memmove,              DYLD_KIND_FUNC },
+    { "_memset",                      (void *)darwin_memset,               DYLD_KIND_FUNC },
+    { "_memcmp",                      (void *)darwin_memcmp,               DYLD_KIND_FUNC },
+    { "_memchr",                      (void *)darwin_memchr,               DYLD_KIND_FUNC },
+    { "_strlen",                      (void *)darwin_strlen,               DYLD_KIND_FUNC },
+    { "_strnlen",                     (void *)darwin_strnlen,              DYLD_KIND_FUNC },
+    { "_strcmp",                      (void *)darwin_strcmp,               DYLD_KIND_FUNC },
+    { "_strncmp",                     (void *)darwin_strncmp,              DYLD_KIND_FUNC },
+    { "_strcasecmp",                  (void *)darwin_strcasecmp,           DYLD_KIND_FUNC },
+    { "_strncasecmp",                 (void *)darwin_strncasecmp,          DYLD_KIND_FUNC },
+    { "_strcpy",                      (void *)darwin_strcpy,               DYLD_KIND_FUNC },
+    { "_strncpy",                     (void *)darwin_strncpy,              DYLD_KIND_FUNC },
+    { "_strcat",                      (void *)darwin_strcat,               DYLD_KIND_FUNC },
+    { "_strncat",                     (void *)darwin_strncat,              DYLD_KIND_FUNC },
+    { "_strchr",                      (void *)darwin_strchr,               DYLD_KIND_FUNC },
+    { "_strrchr",                     (void *)darwin_strrchr,              DYLD_KIND_FUNC },
+    { "_strstr",                      (void *)darwin_strstr,               DYLD_KIND_FUNC },
+    { "_strdup",                      (void *)darwin_strdup,               DYLD_KIND_FUNC },
+    { "_atoi",                        (void *)darwin_atoi,                 DYLD_KIND_FUNC },
+    { "_strtol",                      (void *)darwin_strtol,               DYLD_KIND_FUNC },
+    { "_strtoll",                     (void *)darwin_strtol,               DYLD_KIND_FUNC },
+    { "_strtoul",                     (void *)darwin_strtoul,              DYLD_KIND_FUNC },
+    { "_strtoull",                    (void *)darwin_strtoul,              DYLD_KIND_FUNC },
+    { "_atof",                        (void *)darwin_atof,                 DYLD_KIND_FUNC },
+    { "_strtod",                      (void *)darwin_strtod,               DYLD_KIND_FUNC },
+    { "_qsort",                       (void *)darwin_qsort,                DYLD_KIND_FUNC },
+    { "_bsearch",                     (void *)darwin_bsearch,              DYLD_KIND_FUNC },
+    { "___stack_chk_fail",            (void *)darwin_stack_chk_fail,       DYLD_KIND_FUNC },
+    { "___stack_chk_guard",           (void *)&darwin_stack_chk_guard,     DYLD_KIND_DATA },
+
+    /* Math (libm) */
+    { "_sin",                         (void *)darwin_sin,                  DYLD_KIND_FUNC },
+    { "_cos",                         (void *)darwin_cos,                  DYLD_KIND_FUNC },
+    { "_tan",                         (void *)darwin_tan,                  DYLD_KIND_FUNC },
+    { "_asin",                        (void *)darwin_asin,                 DYLD_KIND_FUNC },
+    { "_acos",                        (void *)darwin_acos,                 DYLD_KIND_FUNC },
+    { "_atan",                        (void *)darwin_atan,                 DYLD_KIND_FUNC },
+    { "_atan2",                       (void *)darwin_atan2,                DYLD_KIND_FUNC },
+    { "_sqrt",                        (void *)darwin_sqrt,                 DYLD_KIND_FUNC },
+    { "_pow",                         (void *)darwin_pow,                  DYLD_KIND_FUNC },
+    { "_exp",                         (void *)darwin_exp,                  DYLD_KIND_FUNC },
+    { "_log",                         (void *)darwin_log,                  DYLD_KIND_FUNC },
+    { "_log10",                       (void *)darwin_log10,                DYLD_KIND_FUNC },
+    { "_floor",                       (void *)darwin_floor,                DYLD_KIND_FUNC },
+    { "_ceil",                        (void *)darwin_ceil,                 DYLD_KIND_FUNC },
+    { "_round",                       (void *)darwin_round,                DYLD_KIND_FUNC },
+    { "_fabs",                        (void *)darwin_fabs,                 DYLD_KIND_FUNC },
+    { "_fmod",                        (void *)darwin_fmod,                 DYLD_KIND_FUNC },
+
+    /* Pthreads */
+    { "_pthread_create",              (void *)darwin_pthread_create,       DYLD_KIND_FUNC },
+    { "_pthread_join",                (void *)darwin_pthread_join,         DYLD_KIND_FUNC },
+    { "_pthread_detach",              (void *)darwin_pthread_detach,       DYLD_KIND_FUNC },
+    { "_pthread_self",                (void *)darwin_pthread_self,         DYLD_KIND_FUNC },
+    { "_pthread_equal",               (void *)darwin_pthread_equal,        DYLD_KIND_FUNC },
+    { "_pthread_mutex_init",          (void *)darwin_pthread_mutex_init,   DYLD_KIND_FUNC },
+    { "_pthread_mutex_destroy",       (void *)darwin_pthread_mutex_destroy,DYLD_KIND_FUNC },
+    { "_pthread_mutex_lock",          (void *)darwin_pthread_mutex_lock,   DYLD_KIND_FUNC },
+    { "_pthread_mutex_trylock",       (void *)darwin_pthread_mutex_trylock,DYLD_KIND_FUNC },
+    { "_pthread_mutex_unlock",        (void *)darwin_pthread_mutex_unlock, DYLD_KIND_FUNC },
+    { "_pthread_mutexattr_init",      (void *)darwin_pthread_mutexattr_init, DYLD_KIND_FUNC },
+    { "_pthread_mutexattr_destroy",   (void *)darwin_pthread_mutexattr_destroy, DYLD_KIND_FUNC },
+    { "_pthread_mutexattr_settype",   (void *)darwin_pthread_mutexattr_settype, DYLD_KIND_FUNC },
+    { "_pthread_rwlock_init",         (void *)darwin_pthread_rwlock_init,  DYLD_KIND_FUNC },
+    { "_pthread_rwlock_destroy",      (void *)darwin_pthread_rwlock_destroy, DYLD_KIND_FUNC },
+    { "_pthread_rwlock_rdlock",       (void *)darwin_pthread_rwlock_rdlock,DYLD_KIND_FUNC },
+    { "_pthread_rwlock_wrlock",       (void *)darwin_pthread_rwlock_wrlock,DYLD_KIND_FUNC },
+    { "_pthread_rwlock_unlock",       (void *)darwin_pthread_rwlock_unlock,DYLD_KIND_FUNC },
+    { "_pthread_cond_init",           (void *)darwin_pthread_cond_init,    DYLD_KIND_FUNC },
+    { "_pthread_cond_destroy",        (void *)darwin_pthread_cond_destroy, DYLD_KIND_FUNC },
+    { "_pthread_cond_wait",           (void *)darwin_pthread_cond_wait,    DYLD_KIND_FUNC },
+    { "_pthread_cond_signal",         (void *)darwin_pthread_cond_signal,  DYLD_KIND_FUNC },
+    { "_pthread_cond_broadcast",      (void *)darwin_pthread_cond_broadcast, DYLD_KIND_FUNC },
+    { "_pthread_once",                (void *)darwin_pthread_once,         DYLD_KIND_FUNC },
+    { "_pthread_key_create",          (void *)darwin_pthread_key_create,   DYLD_KIND_FUNC },
+    { "_pthread_key_delete",          (void *)darwin_pthread_key_delete,   DYLD_KIND_FUNC },
+    { "_pthread_getspecific",         (void *)darwin_pthread_getspecific,  DYLD_KIND_FUNC },
+    { "_pthread_setspecific",         (void *)darwin_pthread_setspecific,  DYLD_KIND_FUNC },
 
     /* Mach & dyld */
-    { "_mach_task_self",          (void *)darwin_mach_task_self,     DYLD_KIND_FUNC },
-    { "_mach_task_self_",         (void *)&darwin_mach_task_self_var,DYLD_KIND_DATA },
-    { "_mach_reply_port",         (void *)darwin_mach_reply_port,    DYLD_KIND_FUNC },
-    { "_mach_absolute_time",      (void *)darwin_mach_absolute_time, DYLD_KIND_FUNC },
-    { "_mach_timebase_info",      (void *)darwin_mach_timebase_info, DYLD_KIND_FUNC },
-    { "_dlopen",                  (void *)darwin_dlopen,             DYLD_KIND_FUNC },
-    { "_dlsym",                   (void *)darwin_dlsym,              DYLD_KIND_FUNC },
-    { "_dlclose",                 (void *)darwin_dlclose,            DYLD_KIND_FUNC },
+    { "_mach_task_self",              (void *)darwin_mach_task_self,       DYLD_KIND_FUNC },
+    { "_mach_task_self_",             (void *)&darwin_mach_task_self_var,  DYLD_KIND_DATA },
+    { "_mach_reply_port",             (void *)darwin_mach_reply_port,      DYLD_KIND_FUNC },
+    { "_mach_absolute_time",          (void *)darwin_mach_absolute_time,   DYLD_KIND_FUNC },
+    { "_mach_timebase_info",          (void *)darwin_mach_timebase_info,   DYLD_KIND_FUNC },
+    { "_dlopen",                      (void *)darwin_dlopen,               DYLD_KIND_FUNC },
+    { "_dlsym",                       (void *)darwin_dlsym,                DYLD_KIND_FUNC },
+    { "_dlclose",                     (void *)darwin_dlclose,              DYLD_KIND_FUNC },
 
-    /* libobjc.A.dylib */
-    { "_sel_registerName",        (void *)cm_sel_registerName,       DYLD_KIND_FUNC },
-    { "_sel_getName",             (void *)cm_sel_getName,            DYLD_KIND_FUNC },
-    { "_objc_getClass",           (void *)cm_objc_getClass,          DYLD_KIND_FUNC },
-    { "_objc_allocateClassPair",  (void *)cm_objc_allocateClassPair, DYLD_KIND_FUNC },
-    { "_objc_registerClassPair",  (void *)cm_objc_registerClassPair, DYLD_KIND_FUNC },
-    { "_class_addMethod",         (void *)cm_class_addMethod,        DYLD_KIND_FUNC },
-    { "_objc_msgSend",            (void *)cm_objc_msgSend_ex,        DYLD_KIND_OBJC_SEND },
-    { "_objc_msgSend_stret",      (void *)cm_objc_msgSend_ex,        DYLD_KIND_OBJC_SEND },
-    { "_objc_msgSend_fpret",      (void *)cm_objc_msgSend_ex,        DYLD_KIND_OBJC_SEND },
-    { "_objc_retain",             (void *)cm_objc_retain,            DYLD_KIND_FUNC },
-    { "_objc_release",            (void *)cm_objc_release,           DYLD_KIND_FUNC },
-    { "_objc_autorelease",        (void *)cm_objc_autorelease,       DYLD_KIND_FUNC },
-    { "_objc_autoreleasePoolPush",(void *)cm_objc_autoreleasePoolPush, DYLD_KIND_FUNC },
-    { "_objc_autoreleasePoolPop", (void *)cm_objc_autoreleasePoolPop,  DYLD_KIND_FUNC },
+    /* libobjc.A.dylib + ARC */
+    { "_sel_registerName",            (void *)cm_sel_registerName,         DYLD_KIND_FUNC },
+    { "_sel_getName",                 (void *)cm_sel_getName,              DYLD_KIND_FUNC },
+    { "_objc_getClass",               (void *)cm_objc_getClass,            DYLD_KIND_FUNC },
+    { "_objc_lookUpClass",            (void *)cm_objc_lookUpClass,         DYLD_KIND_FUNC },
+    { "_object_getClass",             (void *)cm_object_getClass,          DYLD_KIND_FUNC },
+    { "_class_getSuperclass",         (void *)cm_class_getSuperclass,      DYLD_KIND_FUNC },
+    { "_class_getName",               (void *)cm_class_getName,            DYLD_KIND_FUNC },
+    { "_objc_allocateClassPair",      (void *)cm_objc_allocateClassPair,   DYLD_KIND_FUNC },
+    { "_objc_registerClassPair",      (void *)cm_objc_registerClassPair,   DYLD_KIND_FUNC },
+    { "_class_addMethod",             (void *)cm_class_addMethod,          DYLD_KIND_FUNC },
+    { "_objc_msgSend",                (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
+    { "_objc_msgSend_stret",          (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
+    { "_objc_msgSend_fpret",          (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
+    { "_objc_msgSendSuper2",          (void *)cm_objc_msgSendSuper2,       DYLD_KIND_FUNC },
+    { "_objc_retain",                 (void *)cm_objc_retain,              DYLD_KIND_FUNC },
+    { "_objc_release",                (void *)cm_objc_release,             DYLD_KIND_FUNC },
+    { "_objc_autorelease",            (void *)cm_objc_autorelease,         DYLD_KIND_FUNC },
+    { "_objc_storeStrong",            (void *)cm_objc_storeStrong,         DYLD_KIND_FUNC },
+    { "_objc_retainAutoreleasedReturnValue", (void *)cm_objc_retainAutoreleasedReturnValue, DYLD_KIND_FUNC },
+    { "_objc_autoreleaseReturnValue", (void *)cm_objc_autoreleaseReturnValue, DYLD_KIND_FUNC },
+    { "_objc_claimAutoreleasedReturnValue",  (void *)cm_objc_retainAutoreleasedReturnValue, DYLD_KIND_FUNC },
+    { "_objc_initWeak",               (void *)cm_objc_initWeak,            DYLD_KIND_FUNC },
+    { "_objc_destroyWeak",            (void *)cm_objc_destroyWeak,         DYLD_KIND_FUNC },
+    { "_objc_loadWeakRetained",       (void *)cm_objc_loadWeakRetained,    DYLD_KIND_FUNC },
+    { "_objc_opt_new",                (void *)cm_objc_opt_new,             DYLD_KIND_FUNC },
+    { "_objc_opt_class",              (void *)cm_objc_opt_class,           DYLD_KIND_FUNC },
+    { "_objc_opt_self",               (void *)cm_objc_opt_self,            DYLD_KIND_FUNC },
+    { "_objc_opt_respondsToSelector", (void *)cm_objc_opt_respondsToSelector, DYLD_KIND_FUNC },
+    { "_objc_alloc",                  (void *)cm_objc_alloc,               DYLD_KIND_FUNC },
+    { "_objc_alloc_init",             (void *)cm_objc_alloc_init,          DYLD_KIND_FUNC },
+    { "_objc_allocWithZone",          (void *)cm_objc_alloc,               DYLD_KIND_FUNC },
+    { "_objc_autoreleasePoolPush",    (void *)cm_objc_autoreleasePoolPush, DYLD_KIND_FUNC },
+    { "_objc_autoreleasePoolPop",     (void *)cm_objc_autoreleasePoolPop,  DYLD_KIND_FUNC },
+    { "___CFConstantStringClassReference", (void *)&cm_cf_constant_string_class[0], DYLD_KIND_DATA },
+
+    /* CoreFoundation.framework */
+    { "_kCFAllocatorDefault",         (void *)&cm_kCFAllocatorDefault,     DYLD_KIND_DATA },
+    { "_kCFAllocatorNull",            (void *)&cm_kCFAllocatorNull,        DYLD_KIND_DATA },
+    { "_kCFBooleanTrue",              (void *)&cm_kCFBooleanTrue,          DYLD_KIND_DATA },
+    { "_kCFBooleanFalse",             (void *)&cm_kCFBooleanFalse,         DYLD_KIND_DATA },
+    { "_kCFNull",                     (void *)&cm_kCFNull,                 DYLD_KIND_DATA },
+    { "_kCFTypeDictionaryKeyCallBacks",   (void *)&cm_kCFTypeDictionaryKeyCallBacks[0], DYLD_KIND_DATA },
+    { "_kCFTypeDictionaryValueCallBacks", (void *)&cm_kCFTypeDictionaryValueCallBacks[0], DYLD_KIND_DATA },
+    { "_kCFRunLoopDefaultMode",       (void *)&cm_kCFRunLoopDefaultMode,   DYLD_KIND_DATA },
+    { "_kCFRunLoopCommonModes",       (void *)&cm_kCFRunLoopCommonModes,   DYLD_KIND_DATA },
+    { "_CFRetain",                    (void *)cm_CFRetain,                 DYLD_KIND_FUNC },
+    { "_CFRelease",                   (void *)cm_CFRelease,                DYLD_KIND_FUNC },
+    { "_CFGetRetainCount",            (void *)cm_CFGetRetainCount,         DYLD_KIND_FUNC },
+    { "_CFGetTypeID",                 (void *)cm_CFGetTypeID,              DYLD_KIND_FUNC },
+    { "_CFEqual",                     (void *)cm_CFEqual,                  DYLD_KIND_FUNC },
+    { "_CFHash",                      (void *)cm_CFHash,                   DYLD_KIND_FUNC },
+    { "_CFBooleanGetTypeID",          (void *)cm_CFBooleanGetTypeID,       DYLD_KIND_FUNC },
+    { "_CFBooleanGetValue",           (void *)cm_CFBooleanGetValue,        DYLD_KIND_FUNC },
+    { "_CFStringGetTypeID",           (void *)cm_CFStringGetTypeID,        DYLD_KIND_FUNC },
+    { "_CFStringCreateWithCString",   (void *)cm_CFStringCreateWithCString,DYLD_KIND_FUNC },
+    { "_CFStringCreateCopy",          (void *)cm_CFStringCreateCopy,       DYLD_KIND_FUNC },
+    { "_CFStringGetLength",           (void *)cm_CFStringGetLength,        DYLD_KIND_FUNC },
+    { "_CFStringGetCString",          (void *)cm_CFStringGetCString,       DYLD_KIND_FUNC },
+    { "_CFStringGetCStringPtr",       (void *)cm_CFStringGetCStringPtr,    DYLD_KIND_FUNC },
+    { "_CFStringCompare",             (void *)cm_CFStringCompare,          DYLD_KIND_FUNC },
+    { "_CFNumberGetTypeID",           (void *)cm_CFNumberGetTypeID,        DYLD_KIND_FUNC },
+    { "_CFNumberCreate",              (void *)cm_CFNumberCreate,           DYLD_KIND_FUNC },
+    { "_CFNumberGetValue",            (void *)cm_CFNumberGetValue,         DYLD_KIND_FUNC },
+    { "_CFDataGetTypeID",             (void *)cm_CFDataGetTypeID,          DYLD_KIND_FUNC },
+    { "_CFDataCreate",                (void *)cm_CFDataCreate,             DYLD_KIND_FUNC },
+    { "_CFDataGetBytePtr",            (void *)cm_CFDataGetBytePtr,         DYLD_KIND_FUNC },
+    { "_CFDataGetLength",             (void *)cm_CFDataGetLength,          DYLD_KIND_FUNC },
+    { "_CFArrayGetTypeID",            (void *)cm_CFArrayGetTypeID,         DYLD_KIND_FUNC },
+    { "_CFArrayCreate",               (void *)cm_CFArrayCreate,            DYLD_KIND_FUNC },
+    { "_CFArrayCreateMutable",        (void *)cm_CFArrayCreateMutable,     DYLD_KIND_FUNC },
+    { "_CFArrayGetCount",             (void *)cm_CFArrayGetCount,          DYLD_KIND_FUNC },
+    { "_CFArrayGetValueAtIndex",      (void *)cm_CFArrayGetValueAtIndex,   DYLD_KIND_FUNC },
+    { "_CFArrayAppendValue",          (void *)cm_CFArrayAppendValue,       DYLD_KIND_FUNC },
+    { "_CFArrayRemoveValueAtIndex",   (void *)cm_CFArrayRemoveValueAtIndex,DYLD_KIND_FUNC },
+    { "_CFDictionaryGetTypeID",       (void *)cm_CFDictionaryGetTypeID,    DYLD_KIND_FUNC },
+    { "_CFDictionaryCreate",          (void *)cm_CFDictionaryCreate,       DYLD_KIND_FUNC },
+    { "_CFDictionaryCreateMutable",   (void *)cm_CFDictionaryCreateMutable,DYLD_KIND_FUNC },
+    { "_CFDictionaryGetCount",        (void *)cm_CFDictionaryGetCount,     DYLD_KIND_FUNC },
+    { "_CFDictionaryGetValue",        (void *)cm_CFDictionaryGetValue,     DYLD_KIND_FUNC },
+    { "_CFDictionaryContainsKey",     (void *)cm_CFDictionaryContainsKey,  DYLD_KIND_FUNC },
+    { "_CFDictionarySetValue",        (void *)cm_CFDictionarySetValue,     DYLD_KIND_FUNC },
+    { "_CFDictionaryRemoveValue",     (void *)cm_CFDictionaryRemoveValue,  DYLD_KIND_FUNC },
+    { "_CFURLCreateWithFileSystemPath", (void *)cm_CFURLCreateWithFileSystemPath, DYLD_KIND_FUNC },
+    { "_CFURLGetFileSystemRepresentation", (void *)cm_CFURLGetFileSystemRepresentation, DYLD_KIND_FUNC },
+    { "_CFBundleGetMainBundle",       (void *)cm_CFBundleGetMainBundle,    DYLD_KIND_FUNC },
+    { "_CFBundleCopyBundleURL",       (void *)cm_CFBundleCopyBundleURL,    DYLD_KIND_FUNC },
+    { "_CFBundleGetInfoDictionary",   (void *)cm_CFBundleGetInfoDictionary,DYLD_KIND_FUNC },
+    { "_CFPreferencesCopyAppValue",   (void *)cm_CFPreferencesCopyAppValue,DYLD_KIND_FUNC },
+    { "_CFPreferencesSetAppValue",    (void *)cm_CFPreferencesSetAppValue, DYLD_KIND_FUNC },
+    { "_CFPreferencesAppSynchronize", (void *)cm_CFPreferencesAppSynchronize, DYLD_KIND_FUNC },
+    { "_CFAbsoluteTimeGetCurrent",    (void *)cm_CFAbsoluteTimeGetCurrent, DYLD_KIND_FUNC },
+    { "_CFRunLoopGetMain",            (void *)cm_CFRunLoopGetMain,         DYLD_KIND_FUNC },
+    { "_CFRunLoopGetCurrent",         (void *)cm_CFRunLoopGetCurrent,      DYLD_KIND_FUNC },
+    { "_CFRunLoopRun",                (void *)cm_CFRunLoopRun,             DYLD_KIND_FUNC },
+    { "_CFRunLoopRunInMode",          (void *)cm_CFRunLoopRunInMode,       DYLD_KIND_FUNC },
+    { "_CFRunLoopStop",               (void *)cm_CFRunLoopStop,            DYLD_KIND_FUNC },
+    { "_CFRunLoopAddSource",          (void *)cm_CFRunLoopAddSource,       DYLD_KIND_FUNC },
+    { "_CFRunLoopRemoveSource",       (void *)cm_CFRunLoopRemoveSource,    DYLD_KIND_FUNC },
+    { "_CFRunLoopAddTimer",           (void *)cm_CFRunLoopAddTimer,        DYLD_KIND_FUNC },
+    { "_CFRunLoopRemoveTimer",        (void *)cm_CFRunLoopRemoveTimer,     DYLD_KIND_FUNC },
+    { "_CFRunLoopTimerCreate",        (void *)cm_CFRunLoopTimerCreate,     DYLD_KIND_FUNC },
+    { "_CFRunLoopTimerInvalidate",    (void *)cm_CFRunLoopTimerInvalidate, DYLD_KIND_FUNC },
+
+    /* Foundation & libdispatch (GCD) */
+    { "_NSLog",                       (void *)cm_NSLog,                    DYLD_KIND_FUNC },
+    { "__dispatch_main_q",            (void *)&cm_dispatch_main_q[0],      DYLD_KIND_DATA },
+    { "_dispatch_get_main_queue",     (void *)cm_dispatch_get_main_queue,  DYLD_KIND_FUNC },
+    { "_dispatch_get_global_queue",   (void *)cm_dispatch_get_global_queue,DYLD_KIND_FUNC },
+    { "_dispatch_queue_create",       (void *)cm_dispatch_queue_create,    DYLD_KIND_FUNC },
+    { "_dispatch_sync_f",             (void *)cm_dispatch_sync_f,          DYLD_KIND_FUNC },
+    { "_dispatch_async_f",            (void *)cm_dispatch_async_f,         DYLD_KIND_FUNC },
+    { "_dispatch_once_f",             (void *)cm_dispatch_once_f,          DYLD_KIND_FUNC },
+    { "_dispatch_time",               (void *)cm_dispatch_time,            DYLD_KIND_FUNC },
+    { "_dispatch_after_f",            (void *)cm_dispatch_after_f,         DYLD_KIND_FUNC },
+    { "_dispatch_semaphore_create",   (void *)cm_dispatch_semaphore_create,DYLD_KIND_FUNC },
+    { "_dispatch_semaphore_wait",     (void *)cm_dispatch_semaphore_wait,  DYLD_KIND_FUNC },
+    { "_dispatch_semaphore_signal",   (void *)cm_dispatch_semaphore_signal,DYLD_KIND_FUNC },
+    { "_dispatch_retain",             (void *)cm_dispatch_retain,          DYLD_KIND_FUNC },
+    { "_dispatch_release",            (void *)cm_dispatch_release,         DYLD_KIND_FUNC },
 
     /* CoreGraphics */
-    { "_CGContextSetRGBFillColor",   (void *)cm_CGContextSetRGBFillColor,   DYLD_KIND_FUNC },
-    { "_CGContextSetRGBStrokeColor", (void *)cm_CGContextSetRGBStrokeColor, DYLD_KIND_FUNC },
-    { "_CGContextFillRect",          (void *)cm_CGContextFillRect,          DYLD_KIND_FUNC },
-    { "_CGContextStrokeRect",        (void *)cm_CGContextStrokeRect,        DYLD_KIND_FUNC },
-    { "_CGContextFillRoundedRect",   (void *)cm_CGContextFillRoundedRect,   DYLD_KIND_FUNC },
-    { "_CGContextFillCircle",        (void *)cm_CGContextFillCircle,        DYLD_KIND_FUNC },
-    { "_CGContextDrawText",          (void *)cm_CGContextDrawText,          DYLD_KIND_FUNC },
-    { "_CGContextDrawTextScaled",    (void *)cm_CGContextDrawTextScaled,    DYLD_KIND_FUNC },
+    { "_CGRectZero",                  (void *)&cm_CGRectZero,              DYLD_KIND_DATA },
+    { "_CGPointZero",                 (void *)&cm_CGPointZero,             DYLD_KIND_DATA },
+    { "_CGSizeZero",                  (void *)&cm_CGSizeZero,              DYLD_KIND_DATA },
+    { "_CGContextSetRGBFillColor",    (void *)cm_CGContextSetRGBFillColor, DYLD_KIND_FUNC },
+    { "_CGContextSetRGBStrokeColor",  (void *)cm_CGContextSetRGBStrokeColor, DYLD_KIND_FUNC },
+    { "_CGContextFillRect",           (void *)cm_CGContextFillRect,        DYLD_KIND_FUNC },
+    { "_CGContextStrokeRect",         (void *)cm_CGContextStrokeRect,      DYLD_KIND_FUNC },
+    { "_CGContextFillRoundedRect",    (void *)cm_CGContextFillRoundedRect, DYLD_KIND_FUNC },
+    { "_CGContextStrokeRoundedRect",  (void *)cm_CGContextStrokeRoundedRect, DYLD_KIND_FUNC },
+    { "_CGContextFillCircle",         (void *)cm_CGContextFillCircle,      DYLD_KIND_FUNC },
+    { "_CGContextDrawLine",           (void *)cm_CGContextDrawLine,        DYLD_KIND_FUNC },
+    { "_CGContextDrawText",           (void *)cm_CGContextDrawText,        DYLD_KIND_FUNC },
+    { "_CGContextDrawTextScaled",     (void *)cm_CGContextDrawTextScaled,  DYLD_KIND_FUNC },
+    { "_CGColorSpaceCreateDeviceRGB", (void *)cm_CGColorSpaceCreateDeviceRGB, DYLD_KIND_FUNC },
+    { "_CGColorSpaceCreateSRGB",      (void *)cm_CGColorSpaceCreateSRGB,   DYLD_KIND_FUNC },
+    { "_CGColorSpaceRelease",         (void *)cm_CGColorSpaceRelease,      DYLD_KIND_FUNC },
+    { "_CGBitmapContextCreate",       (void *)cm_CGBitmapContextCreate,    DYLD_KIND_FUNC },
+    { "_CGBitmapContextGetData",      (void *)cm_CGBitmapContextGetData,   DYLD_KIND_FUNC },
+    { "_CGBitmapContextGetWidth",     (void *)cm_CGBitmapContextGetWidth,  DYLD_KIND_FUNC },
+    { "_CGBitmapContextGetHeight",    (void *)cm_CGBitmapContextGetHeight, DYLD_KIND_FUNC },
+    { "_CGBitmapContextGetBytesPerRow",(void *)cm_CGBitmapContextGetBytesPerRow, DYLD_KIND_FUNC },
+    { "_CGBitmapContextCreateImage",  (void *)cm_CGBitmapContextCreateImage, DYLD_KIND_FUNC },
+    { "_CGContextRelease",            (void *)cm_CGContextRelease,         DYLD_KIND_FUNC },
+    { "_CGContextSaveGState",         (void *)cm_CGContextSaveGState,      DYLD_KIND_FUNC },
+    { "_CGContextRestoreGState",      (void *)cm_CGContextRestoreGState,   DYLD_KIND_FUNC },
+    { "_CGContextSetAlpha",           (void *)cm_CGContextSetAlpha,        DYLD_KIND_FUNC },
+    { "_CGContextSetLineWidth",       (void *)cm_CGContextSetLineWidth,    DYLD_KIND_FUNC },
+    { "_CGImageGetWidth",             (void *)cm_CGImageGetWidth,          DYLD_KIND_FUNC },
+    { "_CGImageGetHeight",            (void *)cm_CGImageGetHeight,         DYLD_KIND_FUNC },
+    { "_CGImageGetBytesPerRow",       (void *)cm_CGImageGetBytesPerRow,    DYLD_KIND_FUNC },
+    { "_CGImageRelease",              (void *)cm_CGImageRelease,           DYLD_KIND_FUNC },
+    { "_CGPathCreateMutable",         (void *)cm_CGPathCreateMutable,      DYLD_KIND_FUNC },
+    { "_CGPathCreateWithRect",        (void *)cm_CGPathCreateWithRect,     DYLD_KIND_FUNC },
+    { "_CGPathCreateWithRoundedRect", (void *)cm_CGPathCreateWithRoundedRect, DYLD_KIND_FUNC },
+    { "_CGPathMoveToPoint",           (void *)cm_CGPathMoveToPoint,        DYLD_KIND_FUNC },
+    { "_CGPathAddLineToPoint",        (void *)cm_CGPathAddLineToPoint,     DYLD_KIND_FUNC },
+    { "_CGPathCloseSubpath",          (void *)cm_CGPathCloseSubpath,       DYLD_KIND_FUNC },
+    { "_CGPathRelease",               (void *)cm_CGPathRelease,            DYLD_KIND_FUNC },
+    { "_CGRectContainsPoint",         (void *)cm_CGRectContainsPoint,      DYLD_KIND_FUNC },
+    { "_CGRectIntersectsRect",        (void *)cm_CGRectIntersectsRect,     DYLD_KIND_FUNC },
+    { "_CGRectEqualToRect",           (void *)cm_CGRectEqualToRect,        DYLD_KIND_FUNC },
+    { "_CGMainDisplayID",             (void *)cm_CGMainDisplayID,          DYLD_KIND_FUNC },
+    { "_CGDisplayPixelsWide",         (void *)cm_CGDisplayPixelsWide,      DYLD_KIND_FUNC },
+    { "_CGDisplayPixelsHigh",         (void *)cm_CGDisplayPixelsHigh,      DYLD_KIND_FUNC },
 
-    /* AppKit */
-    { "_NSWindow_Create",         (void *)cm_NSWindow_Create,        DYLD_KIND_FUNC },
-    { "_NSWindow_SetTitle",       (void *)cm_NSWindow_SetTitle,      DYLD_KIND_FUNC },
-    { "_NSWindow_Resize",         (void *)cm_NSWindow_Resize,        DYLD_KIND_FUNC },
-    { "_NSWindow_Show",           (void *)cm_NSWindow_Show,          DYLD_KIND_FUNC },
-    { "_NSWindow_GetCGContext",   (void *)cm_NSWindow_GetCGContext,  DYLD_KIND_FUNC },
-    { "_NSWindow_Flush",          (void *)cm_NSWindow_Flush,         DYLD_KIND_FUNC },
-    { "_NSWindow_FlushRect",      (void *)cm_NSWindow_FlushRect,     DYLD_KIND_FUNC },
-    { "_NSWindow_Close",          (void *)cm_NSWindow_Close,         DYLD_KIND_FUNC },
-    { "_NSApp_PollEvent",         (void *)cm_NSApp_PollEvent,        DYLD_KIND_FUNC },
-    { "_NSApp_RunLoopOnce",       (void *)cm_NSApp_RunLoopOnce,      DYLD_KIND_FUNC },
-    { "_NSApp_IsHeadless",        (void *)cm_NSApp_IsHeadless,       DYLD_KIND_FUNC },
+    /* QuartzCore.framework */
+    { "_CACurrentMediaTime",          (void *)cm_CACurrentMediaTime,       DYLD_KIND_FUNC },
+    { "_CATransform3DIdentity",       (void *)&cm_CATransform3DIdentity,   DYLD_KIND_DATA },
+    { "_CATransform3DMakeTranslation",(void *)cm_CATransform3DMakeTranslation, DYLD_KIND_FUNC },
+    { "_CATransform3DMakeScale",      (void *)cm_CATransform3DMakeScale,   DYLD_KIND_FUNC },
+
+    /* AppKit.framework */
+    { "_NSApplicationMain",           (void *)cm_NSApplicationMain,        DYLD_KIND_FUNC },
+    { "_NSWindow_Create",             (void *)cm_NSWindow_Create,          DYLD_KIND_FUNC },
+    { "_NSWindow_SetTitle",           (void *)cm_NSWindow_SetTitle,        DYLD_KIND_FUNC },
+    { "_NSWindow_Resize",             (void *)cm_NSWindow_Resize,          DYLD_KIND_FUNC },
+    { "_NSWindow_Show",               (void *)cm_NSWindow_Show,            DYLD_KIND_FUNC },
+    { "_NSWindow_GetCGContext",       (void *)cm_NSWindow_GetCGContext,    DYLD_KIND_FUNC },
+    { "_NSWindow_Flush",              (void *)cm_NSWindow_Flush,           DYLD_KIND_FUNC },
+    { "_NSWindow_FlushRect",          (void *)cm_NSWindow_FlushRect,       DYLD_KIND_FUNC },
+    { "_NSWindow_Close",              (void *)cm_NSWindow_Close,           DYLD_KIND_FUNC },
+    { "_NSApp_PollEvent",             (void *)cm_NSApp_PollEvent,          DYLD_KIND_FUNC },
+    { "_NSApp_RunLoopOnce",           (void *)cm_NSApp_RunLoopOnce,        DYLD_KIND_FUNC },
+    { "_NSApp_IsHeadless",            (void *)cm_NSApp_IsHeadless,         DYLD_KIND_FUNC },
 };
 
 cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
@@ -163,10 +416,15 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     ds->alloc_exec = alloc_exec;
     ds->free_exec = free_exec;
     ds->mem_ctx = mem_ctx;
-    ds->trampoline_pool_size = CM_PAGE_SIZE * 8u;
+    ds->trampoline_pool_size = CM_PAGE_SIZE * 16u; /* 64 KB = 512 trampolines @ 128B */
     ds->trampoline_pool = (cm_u8 *)alloc_exec(mem_ctx, ds->trampoline_pool_size);
     if (!ds->trampoline_pool) return CM_ERR_NOMEM;
+
+    libsystem_init_streams();
     objc_runtime_init();
+    cf_runtime_init();
+    foundation_register_objc_classes();
+    quartzcore_register_objc_classes();
     appkit_register_objc_classes();
     return CM_OK;
 }
@@ -186,7 +444,7 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
         }
     }
 
-    const cm_usize stub_size = 64;
+    const cm_usize stub_size = 128;
     if (ds->trampoline_used + stub_size > ds->trampoline_pool_size) return NULL;
     cm_u8 *p = ds->trampoline_pool + ds->trampoline_used;
     ds->trampoline_used += stub_size;
@@ -195,47 +453,61 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
     cm_usize o = 0;
 
     if (kind == DYLD_KIND_OBJC_SEND) {
-        /* lea r10, [rsp+8]  (SysV caller stack args, e.g. 32B NSRect!) */
+        /* lea r10, [rsp+8]          (SysV caller stack args, e.g. 32B NSRect) */
         p[o++] = 0x4C; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x08;
-        /* sub rsp, 56 */
-        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x38;
-        /* mov [rsp+0x20], r8   (Win64 arg5 = SysV r8 = a2) */
+        /* sub rsp, 0x68             (104B -> 16B aligned; extra at [rsp+0x30..0x5F]) */
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x68;
+        /* movsd [rsp+0x30..0x48], xmm0..xmm3 */
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30;
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x38;
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x40;
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x48;
+        /* mov [rsp+0x50], r10       (extra.stack_args) */
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x50;
+        /* lea r11, [rsp+0x30]       (&extra) */
+        p[o++] = 0x4C; p[o++] = 0x8D; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x30;
+        /* mov [rsp+0x20], r8        (Win64 arg5 = SysV r8 = a2) */
         p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
-        /* mov [rsp+0x28], r10  (Win64 arg6 = stack_args ptr) */
-        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x28;
-    } else if (kind == DYLD_KIND_SNPRINTF) {
-        /* sub rsp, 56 */
-        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x38;
-        /* mov [rsp+0x20], r8          (Win64 arg5 = int_a1) */
-        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
-        /* movsd [rsp+0x28], xmm0      (Win64 arg6 = double fp0) */
-        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x28;
+        /* mov [rsp+0x28], r11       (Win64 arg6 = &extra) */
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x28;
+        /* mov r9, rcx; mov r8, rdx; mov rdx, rsi; mov rcx, rdi */
+        p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xC9;
+        p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF2;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
+        /* movabs rax, addr; call rax */
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        /* movsd xmm0, [rsp+0x58]    (load extra.ret_fp into XMM0 without clobbering RAX!) */
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x10; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x58;
+        /* add rsp, 0x68; ret */
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x68;
+        p[o++] = 0xC3;
     } else {
         /* sub rsp, 56 */
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x38;
-        /* mov [rsp+0x20], r8  (arg5) */
-        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
-        /* mov [rsp+0x28], r9  (arg6) */
-        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x28;
+        if (kind == DYLD_KIND_SNPRINTF) {
+            /* mov [rsp+0x20], r8; movsd [rsp+0x28], xmm0 */
+            p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
+            p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x28;
+        } else {
+            /* mov [rsp+0x20], r8; mov [rsp+0x28], r9 */
+            p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x20;
+            p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x28;
+        }
+        /* mov r9, rcx; mov r8, rdx; mov rdx, rsi; mov rcx, rdi */
+        p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xC9;
+        p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF2;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
+        /* movabs rax, addr; call rax; add rsp, 56; ret */
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x38;
+        p[o++] = 0xC3;
     }
-
-    /* mov r9, rcx   (arg4) */
-    p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xC9;
-    /* mov r8, rdx   (arg3) */
-    p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xD0;
-    /* mov rdx, rsi  (arg2) */
-    p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF2;
-    /* mov rcx, rdi  (arg1) */
-    p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
-    /* movabs rax, addr */
-    p[o++] = 0x48; p[o++] = 0xB8;
-    memcpy(p + o, &addr, 8); o += 8;
-    /* call rax */
-    p[o++] = 0xFF; p[o++] = 0xD0;
-    /* add rsp, 56 */
-    p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x38;
-    /* ret */
-    p[o++] = 0xC3;
 
     FlushInstructionCache(GetCurrentProcess(), p, stub_size);
 
@@ -252,6 +524,14 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
     (void)dylib_hint;
     dyld_state_t *ds = (dyld_state_t *)ctx;
     if (!ds || !sym_name) return NULL;
+
+    /* Dynamic Objective-C class & metaclass references emitted by Clang (.m files) */
+    if (strncmp(sym_name, "_OBJC_CLASS_$_", 14) == 0) {
+        return cm_objc_getClass(sym_name + 14);
+    }
+    if (strncmp(sym_name, "_OBJC_METACLASS_$_", 18) == 0) {
+        return cm_objc_getClass(sym_name + 18);
+    }
 
     for (cm_usize i = 0; i < CM_ARRAY_LEN(g_exports); ++i) {
         if (strcmp(g_exports[i].name, sym_name) == 0) {

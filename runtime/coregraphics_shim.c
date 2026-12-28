@@ -267,3 +267,210 @@ void cm_CGContextDrawTextScaled(cg_context_t *ctx, cm_i32 x, cm_i32 y, const cha
 void cm_CGContextDrawText(cg_context_t *ctx, cm_i32 x, cm_i32 y, const char *text, cm_u32 argb) {
     cm_CGContextDrawTextScaled(ctx, x, y, text, argb, 2);
 }
+
+void cm_CGContextStrokeRoundedRect(cg_context_t *ctx, cm_i32 x, cm_i32 y, cm_u32 w, cm_u32 h, cm_u32 radius) {
+    if (!ctx || !ctx->pixels || w < 2 || h < 2) return;
+    cm_u32 col = ctx->stroke_argb ? ctx->stroke_argb : ctx->fill_argb;
+    if (radius * 2 > w) radius = w / 2;
+    if (radius * 2 > h) radius = h / 2;
+    cm_i32 r = (cm_i32)radius;
+    cm_i32 r2_out = r * r;
+    cm_i32 r_in = (r > 1) ? (r - 1) : 0;
+    cm_i32 r2_in = r_in * r_in;
+
+    for (cm_u32 dy = 0; dy < h; ++dy) {
+        for (cm_u32 dx = 0; dx < w; ++dx) {
+            cm_i32 ix = (cm_i32)dx, iy = (cm_i32)dy;
+            int on_edge = 0;
+            if (ix < r && iy < r) {
+                cm_i32 d2 = (r - ix) * (r - ix) + (r - iy) * (r - iy);
+                on_edge = (d2 <= r2_out && d2 >= r2_in);
+            } else if (ix >= (cm_i32)w - r && iy < r) {
+                cm_i32 rx = ix - ((cm_i32)w - r - 1), ry = r - iy;
+                cm_i32 d2 = rx * rx + ry * ry;
+                on_edge = (d2 <= r2_out && d2 >= r2_in);
+            } else if (ix < r && iy >= (cm_i32)h - r) {
+                cm_i32 rx = r - ix, ry = iy - ((cm_i32)h - r - 1);
+                cm_i32 d2 = rx * rx + ry * ry;
+                on_edge = (d2 <= r2_out && d2 >= r2_in);
+            } else if (ix >= (cm_i32)w - r && iy >= (cm_i32)h - r) {
+                cm_i32 rx = ix - ((cm_i32)w - r - 1), ry = iy - ((cm_i32)h - r - 1);
+                cm_i32 d2 = rx * rx + ry * ry;
+                on_edge = (d2 <= r2_out && d2 >= r2_in);
+            } else if (dx == 0 || dx == w - 1 || dy == 0 || dy == h - 1) {
+                on_edge = 1;
+            }
+            if (on_edge) put_pixel_blend(ctx, x + ix, y + iy, col);
+        }
+    }
+}
+
+void cm_CGContextDrawLine(cg_context_t *ctx, cm_i32 x0, cm_i32 y0, cm_i32 x1, cm_i32 y1) {
+    if (!ctx || !ctx->pixels) return;
+    cm_u32 col = ctx->stroke_argb ? ctx->stroke_argb : ctx->fill_argb;
+    cm_i32 dx = (x1 > x0) ? (x1 - x0) : (x0 - x1);
+    cm_i32 dy = (y1 > y0) ? (y1 - y0) : (y0 - y1);
+    cm_i32 sx = (x0 < x1) ? 1 : -1;
+    cm_i32 sy = (y0 < y1) ? 1 : -1;
+    cm_i32 err = dx - dy;
+    for (;;) {
+        put_pixel_blend(ctx, x0, y0, col);
+        if (x0 == x1 && y0 == y1) break;
+        cm_i32 e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x0 += sx; }
+        if (e2 <  dx) { err += dx; y0 += sy; }
+    }
+}
+
+/* ==================== Standard Apple CoreGraphics C APIs ==================== */
+
+#include <stdlib.h>
+#include <string.h>
+
+const cg_rect_t  cm_CGRectZero  = { {0.0, 0.0}, {0.0, 0.0} };
+const cg_point_t cm_CGPointZero = { 0.0, 0.0 };
+const cg_size_t  cm_CGSizeZero  = { 0.0, 0.0 };
+
+static cm_u32 g_cs_rgb  = 0x43535247u;
+static cm_u32 g_cs_srgb = 0x43535352u;
+
+void *cm_CGColorSpaceCreateDeviceRGB(void) { return &g_cs_rgb; }
+void *cm_CGColorSpaceCreateSRGB(void)      { return &g_cs_srgb; }
+void  cm_CGColorSpaceRelease(void *cs)     { (void)cs; }
+
+cg_context_t *cm_CGBitmapContextCreate(void *data, cm_usize width, cm_usize height,
+                                       cm_usize bits_per_comp, cm_usize bytes_per_row,
+                                       void *colorspace, cm_u32 bitmap_info) {
+    (void)bits_per_comp; (void)colorspace; (void)bitmap_info;
+    if (width == 0 || height == 0) return NULL;
+    cg_context_t *ctx = (cg_context_t *)calloc(1, sizeof(cg_context_t));
+    if (!ctx) return NULL;
+    cm_usize bpr = bytes_per_row ? bytes_per_row : (width * 4u);
+    if (data) {
+        ctx->pixels = (cm_u32 *)data;
+        ctx->owns_pixels = 0;
+    } else {
+        ctx->pixels = (cm_u32 *)calloc(height, bpr);
+        if (!ctx->pixels) { free(ctx); return NULL; }
+        ctx->owns_pixels = 1;
+    }
+    ctx->width = (cm_u32)width;
+    ctx->height = (cm_u32)height;
+    ctx->stride_pixels = (cm_u32)(bpr / 4u);
+    ctx->fill_argb = 0xFF000000u;
+    ctx->stroke_argb = 0xFF000000u;
+    ctx->alpha = 1.0;
+    ctx->line_width = 1.0;
+    return ctx;
+}
+
+void    *cm_CGBitmapContextGetData(cg_context_t *ctx)        { return ctx ? (void *)ctx->pixels : NULL; }
+cm_usize cm_CGBitmapContextGetWidth(cg_context_t *ctx)       { return ctx ? ctx->width : 0; }
+cm_usize cm_CGBitmapContextGetHeight(cg_context_t *ctx)      { return ctx ? ctx->height : 0; }
+cm_usize cm_CGBitmapContextGetBytesPerRow(cg_context_t *ctx) { return ctx ? (cm_usize)ctx->stride_pixels * 4u : 0; }
+
+typedef struct cg_image_obj {
+    cm_u32  width;
+    cm_u32  height;
+    cm_u32  bytes_per_row;
+    cm_u32 *pixels;
+} cg_image_obj_t;
+
+void *cm_CGBitmapContextCreateImage(cg_context_t *ctx) {
+    if (!ctx || !ctx->pixels) return NULL;
+    cg_image_obj_t *img = (cg_image_obj_t *)calloc(1, sizeof(cg_image_obj_t));
+    if (!img) return NULL;
+    img->width = ctx->width;
+    img->height = ctx->height;
+    img->bytes_per_row = ctx->stride_pixels * 4u;
+    cm_usize total = (cm_usize)img->bytes_per_row * img->height;
+    img->pixels = (cm_u32 *)malloc(total);
+    if (!img->pixels) { free(img); return NULL; }
+    memcpy(img->pixels, ctx->pixels, total);
+    return img;
+}
+
+void cm_CGContextRelease(cg_context_t *ctx) {
+    if (!ctx) return;
+    if (ctx->owns_pixels) {
+        free(ctx->pixels);
+        free(ctx);
+    }
+}
+
+void cm_CGContextSaveGState(cg_context_t *ctx) { (void)ctx; }
+void cm_CGContextRestoreGState(cg_context_t *ctx) { (void)ctx; }
+void cm_CGContextSetAlpha(cg_context_t *ctx, double alpha) { if (ctx) ctx->alpha = alpha; }
+void cm_CGContextSetLineWidth(cg_context_t *ctx, double width) { if (ctx) ctx->line_width = width; }
+
+cm_usize cm_CGImageGetWidth(void *img)       { return img ? ((cg_image_obj_t *)img)->width : 0; }
+cm_usize cm_CGImageGetHeight(void *img)      { return img ? ((cg_image_obj_t *)img)->height : 0; }
+cm_usize cm_CGImageGetBytesPerRow(void *img) { return img ? ((cg_image_obj_t *)img)->bytes_per_row : 0; }
+void cm_CGImageRelease(void *img) {
+    if (!img) return;
+    free(((cg_image_obj_t *)img)->pixels);
+    free(img);
+}
+
+typedef struct cg_path_obj {
+    cm_u32   point_count;
+    cg_point_t pts[64];
+} cg_path_obj_t;
+
+void *cm_CGPathCreateMutable(void) {
+    return calloc(1, sizeof(cg_path_obj_t));
+}
+
+void *cm_CGPathCreateWithRect(const cg_rect_t *rect, const void *transform) {
+    (void)transform;
+    cg_path_obj_t *p = (cg_path_obj_t *)calloc(1, sizeof(cg_path_obj_t));
+    if (p && rect) {
+        p->pts[0].x = rect->origin.x; p->pts[0].y = rect->origin.y;
+        p->pts[1].x = rect->origin.x + rect->size.width; p->pts[1].y = rect->origin.y;
+        p->pts[2].x = rect->origin.x + rect->size.width; p->pts[2].y = rect->origin.y + rect->size.height;
+        p->pts[3].x = rect->origin.x; p->pts[3].y = rect->origin.y + rect->size.height;
+        p->point_count = 4;
+    }
+    return p;
+}
+
+void *cm_CGPathCreateWithRoundedRect(const cg_rect_t *rect, double cw, double ch, const void *transform) {
+    (void)cw; (void)ch;
+    return cm_CGPathCreateWithRect(rect, transform);
+}
+
+void cm_CGPathMoveToPoint(void *path, const void *m, double x, double y) {
+    (void)m;
+    cg_path_obj_t *p = (cg_path_obj_t *)path;
+    if (p && p->point_count < 64) { p->pts[p->point_count].x = x; p->pts[p->point_count].y = y; p->point_count++; }
+}
+
+void cm_CGPathAddLineToPoint(void *path, const void *m, double x, double y) {
+    cm_CGPathMoveToPoint(path, m, x, y);
+}
+
+void cm_CGPathCloseSubpath(void *path) { (void)path; }
+void cm_CGPathRelease(void *path) { free(path); }
+
+cm_u8 cm_CGRectContainsPoint(cg_rect_t rect, cg_point_t pt) {
+    return (pt.x >= rect.origin.x && pt.x <= rect.origin.x + rect.size.width &&
+            pt.y >= rect.origin.y && pt.y <= rect.origin.y + rect.size.height) ? 1 : 0;
+}
+
+cm_u8 cm_CGRectIntersectsRect(cg_rect_t r1, cg_rect_t r2) {
+    if (r1.origin.x + r1.size.width  <= r2.origin.x) return 0;
+    if (r2.origin.x + r2.size.width  <= r1.origin.x) return 0;
+    if (r1.origin.y + r1.size.height <= r2.origin.y) return 0;
+    if (r2.origin.y + r2.size.height <= r1.origin.y) return 0;
+    return 1;
+}
+
+cm_u8 cm_CGRectEqualToRect(cg_rect_t r1, cg_rect_t r2) {
+    return (r1.origin.x == r2.origin.x && r1.origin.y == r2.origin.y &&
+            r1.size.width == r2.size.width && r1.size.height == r2.size.height) ? 1 : 0;
+}
+
+cm_u32   cm_CGMainDisplayID(void) { return 1; }
+cm_usize cm_CGDisplayPixelsWide(cm_u32 display) { (void)display; return 1920; }
+cm_usize cm_CGDisplayPixelsHigh(cm_u32 display) { (void)display; return 1080; }
+

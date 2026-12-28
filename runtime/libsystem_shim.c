@@ -1,15 +1,36 @@
 /*
- * Clean-room libSystem.B.dylib shims (v0.2.0)
- * Every POSIX/BSD/Mach call routes through coXNU's syscall dispatcher.
+ * Clean-Room libSystem.B.dylib Shims (v0.3.0)
+ *
+ * Covers:
+ *   - BSD/POSIX file, VFS, memory & process syscalls (routed via coXNU)
+ *   - stdio (FILE*, fopen/fread/fwrite/fgets/fputs/fseek/ftell/fprintf/sprintf/snprintf/sscanf)
+ *   - Time (gettimeofday, clock_gettime, nanosleep, time, localtime_r, gmtime_r, strftime)
+ *   - Strings, numeric parsing, environment (setenv/unsetenv), SysV-safe qsort/bsearch
+ *   - Math (libm: sin/cos/tan/asin/acos/atan/atan2/sqrt/pow/exp/log/log10/floor/ceil/round/fabs/fmod)
+ *   - Pthreads (Win32 CreateThread + CRITICAL_SECTION + CONDITION_VARIABLE + SRWLOCK + TLS)
  */
 
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include "darwin_runtime.h"
+#include <ctype.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 cm_usize darwin_stack_chk_guard = (cm_usize)0x595E9FBD94FDA766ull;
 cm_u32   darwin_mach_task_self_var = 0x103u;
+void    *darwin_stdinp  = NULL;
+void    *darwin_stdoutp = NULL;
+void    *darwin_stderrp = NULL;
+
+void libsystem_init_streams(void) {
+    darwin_stdinp  = (void *)stdin;
+    darwin_stdoutp = (void *)stdout;
+    darwin_stderrp = (void *)stderr;
+}
 
 #define MAX_ATEXIT_FNS 32
 static void (*g_atexit_fns[MAX_ATEXIT_FNS])(void);
@@ -22,6 +43,8 @@ static cm_i64 set_posix_ret(cm_i64 res) {
     }
     return res;
 }
+
+/* ==================== POSIX / BSD / VFS ==================== */
 
 cm_i64 darwin_write(cm_i32 fd, const void *buf, cm_usize count) {
     return set_posix_ret(coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_write),
@@ -110,6 +133,116 @@ cm_i32 darwin_dup2(cm_i32 oldfd, cm_i32 newfd) {
                                                (cm_u64)oldfd, (cm_u64)newfd, 0, 0, 0, 0));
 }
 
+cm_i32 darwin_isatty(cm_i32 fd) {
+    return (fd >= 0 && fd <= 2) ? 1 : 0;
+}
+
+cm_i32 darwin_fcntl(cm_i32 fd, cm_i32 cmd, cm_usize arg) {
+    (void)fd; (void)arg;
+    /* F_GETFL (3), F_SETFL (4), F_GETFD (1), F_SETFD (2) */
+    if (cmd == 1 || cmd == 2 || cmd == 3 || cmd == 4) return 0;
+    return 0;
+}
+
+cm_i64 darwin_sysconf(cm_i32 name) {
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    switch (name) {
+        case 29: return (cm_i64)si.dwPageSize;           /* _SC_PAGESIZE on Darwin */
+        case 57: /* _SC_NPROCESSORS_CONF */
+        case 58: return (cm_i64)si.dwNumberOfProcessors; /* _SC_NPROCESSORS_ONLN on Darwin */
+        case 5:  return 1024;                            /* _SC_OPEN_MAX */
+        case 1:  return 262144;                          /* _SC_ARG_MAX */
+        default: return 4096;
+    }
+}
+
+typedef struct darwin_dir_handle {
+    HANDLE          hfind;
+    WIN32_FIND_DATAA fd;
+    int             first;
+    darwin_dirent_t ent;
+} darwin_dir_handle_t;
+
+static void translate_darwin_to_win_path(const char *path, char *out, cm_usize out_sz) {
+    if (!path || !out || out_sz == 0) return;
+    if (strncmp(path, "/tmp", 4) == 0 && (path[4] == '\0' || path[4] == '/')) {
+        char tmp[MAX_PATH];
+        GetTempPathA(sizeof(tmp), tmp);
+        cm_usize tl = strlen(tmp);
+        while (tl > 0 && (tmp[tl - 1] == '\\' || tmp[tl - 1] == '/')) tmp[--tl] = '\0';
+        snprintf(out, out_sz, "%s%s", tmp, path + 4);
+    } else if (path[0] == '/' && isalpha((unsigned char)path[1]) && (path[2] == '/' || path[2] == '\0')) {
+        snprintf(out, out_sz, "%c:\\%s", (char)toupper((unsigned char)path[1]), path[2] ? path + 3 : "");
+    } else {
+        snprintf(out, out_sz, "%s", path);
+    }
+    for (char *p = out; *p; ++p) {
+        if (*p == '/') *p = '\\';
+    }
+}
+
+void *darwin_opendir(const char *path) {
+    if (!path) return NULL;
+    char wpath[MAX_PATH * 2];
+    translate_darwin_to_win_path(path, wpath, sizeof(wpath));
+    cm_usize len = strlen(wpath);
+    if (len + 3 >= sizeof(wpath)) return NULL;
+    if (len > 0 && wpath[len - 1] != '\\') strcat(wpath, "\\");
+    strcat(wpath, "*");
+
+    darwin_dir_handle_t *dh = (darwin_dir_handle_t *)calloc(1, sizeof(darwin_dir_handle_t));
+    if (!dh) return NULL;
+    dh->hfind = FindFirstFileA(wpath, &dh->fd);
+    if (dh->hfind == INVALID_HANDLE_VALUE) {
+        free(dh);
+        if (g_coxnu) g_coxnu->last_errno = DARWIN_ENOENT;
+        return NULL;
+    }
+    dh->first = 1;
+    return dh;
+}
+
+darwin_dirent_t *darwin_readdir(void *dirp) {
+    darwin_dir_handle_t *dh = (darwin_dir_handle_t *)dirp;
+    if (!dh) return NULL;
+    if (!dh->first) {
+        if (!FindNextFileA(dh->hfind, &dh->fd)) return NULL;
+    }
+    dh->first = 0;
+    memset(&dh->ent, 0, sizeof(dh->ent));
+    dh->ent.d_ino = 1;
+    dh->ent.d_type = (dh->fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ? 4 : 8;
+    snprintf(dh->ent.d_name, sizeof(dh->ent.d_name), "%s", dh->fd.cFileName);
+    dh->ent.d_namlen = (cm_u16)strlen(dh->ent.d_name);
+    dh->ent.d_reclen = (cm_u16)sizeof(darwin_dirent_t);
+    return &dh->ent;
+}
+
+cm_i32 darwin_closedir(void *dirp) {
+    darwin_dir_handle_t *dh = (darwin_dir_handle_t *)dirp;
+    if (!dh) return -1;
+    if (dh->hfind != INVALID_HANDLE_VALUE) FindClose(dh->hfind);
+    free(dh);
+    return 0;
+}
+
+char *darwin_realpath(const char *path, char *resolved) {
+    if (!path) return NULL;
+    char wpath[MAX_PATH * 2];
+    translate_darwin_to_win_path(path, wpath, sizeof(wpath));
+    char full[MAX_PATH * 2];
+    DWORD n = GetFullPathNameA(wpath, sizeof(full), full, NULL);
+    if (n == 0 || n >= sizeof(full)) return NULL;
+    char *dst = resolved ? resolved : (char *)malloc(MAX_PATH * 2);
+    if (!dst) return NULL;
+    snprintf(dst, MAX_PATH * 2, "%s", full);
+    for (char *p = dst; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+    return dst;
+}
+
 void *darwin_mmap(void *addr, cm_usize len, cm_i32 prot, cm_i32 flags, cm_i32 fd, cm_i64 off) {
     cm_i64 res = coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_mmap),
                                (cm_u64)(cm_usize)addr, (cm_u64)len, (cm_u64)prot,
@@ -128,10 +261,71 @@ cm_i32 darwin_mprotect(void *addr, cm_usize len, cm_i32 prot) {
                                                (cm_u64)(cm_usize)addr, (cm_u64)len, (cm_u64)prot, 0, 0, 0));
 }
 
+/* ==================== Time ==================== */
+
 cm_i32 darwin_gettimeofday(darwin_timeval_t *tv, void *tz) {
     return (cm_i32)set_posix_ret(coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_gettimeofday),
                                                (cm_u64)(cm_usize)tv, (cm_u64)(cm_usize)tz, 0, 0, 0, 0));
 }
+
+cm_i32 darwin_clock_gettime(cm_i32 clk_id, darwin_timespec_t *ts) {
+    if (!ts) return -1;
+    if (clk_id == 0) { /* CLOCK_REALTIME */
+        darwin_timeval_t tv;
+        if (darwin_gettimeofday(&tv, NULL) != 0) return -1;
+        ts->tv_sec = tv.tv_sec;
+        ts->tv_nsec = (cm_i64)tv.tv_usec * 1000ll;
+        return 0;
+    }
+    /* CLOCK_MONOTONIC / CLOCK_UPTIME_RAW */
+    cm_u64 ns = darwin_mach_absolute_time();
+    ts->tv_sec = (cm_i64)(ns / 1000000000ull);
+    ts->tv_nsec = (cm_i64)(ns % 1000000000ull);
+    return 0;
+}
+
+cm_i32 darwin_nanosleep(const darwin_timespec_t *req, darwin_timespec_t *rem) {
+    if (!req) return -1;
+    cm_u64 ms = (cm_u64)(req->tv_sec > 0 ? req->tv_sec : 0) * 1000ull +
+                (cm_u64)(req->tv_nsec > 0 ? (req->tv_nsec + 999999ll) / 1000000ll : 0);
+    if (ms > 0 && g_coxnu) {
+        g_coxnu->hal.hypercall(g_coxnu->hal.ctx, COMAC_HC_SLEEP_MS, ms, 0, 0, 0, 0, 0, NULL, NULL);
+    }
+    if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
+    return 0;
+}
+
+cm_i64 darwin_time(cm_i64 *tloc) {
+    darwin_timeval_t tv;
+    darwin_gettimeofday(&tv, NULL);
+    if (tloc) *tloc = tv.tv_sec;
+    return tv.tv_sec;
+}
+
+void *darwin_localtime_r(const cm_i64 *timer, void *result) {
+    if (!timer || !result) return NULL;
+    time_t t = (time_t)(*timer);
+    struct tm *lt = localtime(&t);
+    if (!lt) return NULL;
+    memcpy(result, lt, sizeof(struct tm));
+    return result;
+}
+
+void *darwin_gmtime_r(const cm_i64 *timer, void *result) {
+    if (!timer || !result) return NULL;
+    time_t t = (time_t)(*timer);
+    struct tm *gt = gmtime(&t);
+    if (!gt) return NULL;
+    memcpy(result, gt, sizeof(struct tm));
+    return result;
+}
+
+cm_usize darwin_strftime(char *buf, cm_usize maxsize, const char *fmt, const void *tm_ptr) {
+    if (!buf || !fmt || !tm_ptr) return 0;
+    return strftime(buf, maxsize, fmt, (const struct tm *)tm_ptr);
+}
+
+/* ==================== stdio ==================== */
 
 cm_i32 darwin_puts(const char *s) {
     if (!s) return -1;
@@ -157,6 +351,17 @@ cm_i32 darwin_printf(const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_
     return n;
 }
 
+cm_i32 darwin_fprintf(void *stream, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4) {
+    if (!fmt) return -1;
+    FILE *fp = stream ? (FILE *)stream : stdout;
+    return fprintf(fp, fmt, a1, a2, a3, a4);
+}
+
+cm_i32 darwin_sprintf(char *buf, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4) {
+    if (!buf || !fmt) return -1;
+    return sprintf(buf, fmt, a1, a2, a3, a4);
+}
+
 cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3) {
     if (!buf || !fmt) return -1;
     return snprintf(buf, size, fmt, a1, a2, a3);
@@ -164,7 +369,6 @@ cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, c
 
 cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, double fp0) {
     if (!buf || !fmt) return -1;
-    /* Detect floating-point format specifier (%f/%g/%e/%F/%G/%E) */
     for (const char *p = fmt; *p; ++p) {
         if (*p == '%') {
             p++;
@@ -181,36 +385,60 @@ cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize 
     return snprintf(buf, size, fmt, int_a0, int_a1);
 }
 
+cm_i32 darwin_sscanf(const char *str, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4) {
+    if (!str || !fmt) return -1;
+    return sscanf(str, fmt, (void *)a1, (void *)a2, (void *)a3, (void *)a4);
+}
+
+void *darwin_fopen(const char *path, const char *mode) {
+    if (!path || !mode) return NULL;
+    char wpath[MAX_PATH * 2];
+    translate_darwin_to_win_path(path, wpath, sizeof(wpath));
+    return (void *)fopen(wpath, mode);
+}
+
+cm_i32 darwin_fclose(void *fp) { return fp ? fclose((FILE *)fp) : -1; }
+cm_usize darwin_fread(void *ptr, cm_usize size, cm_usize nmemb, void *fp) {
+    return (ptr && fp) ? fread(ptr, size, nmemb, (FILE *)fp) : 0;
+}
+cm_usize darwin_fwrite(const void *ptr, cm_usize size, cm_usize nmemb, void *fp) {
+    return (ptr && fp) ? fwrite(ptr, size, nmemb, (FILE *)fp) : 0;
+}
+cm_i32 darwin_fseek(void *fp, cm_i64 off, cm_i32 whence) {
+    return fp ? fseek((FILE *)fp, (long)off, whence) : -1;
+}
+cm_i64 darwin_ftell(void *fp) { return fp ? (cm_i64)ftell((FILE *)fp) : -1; }
+char  *darwin_fgets(char *s, cm_i32 size, void *fp) { return (s && fp) ? fgets(s, size, (FILE *)fp) : NULL; }
+cm_i32 darwin_fputs(const char *s, void *fp) { return (s && fp) ? fputs(s, (FILE *)fp) : -1; }
+cm_i32 darwin_fflush(void *fp) { return fflush((FILE *)fp); }
+cm_i32 darwin_feof(void *fp) { return fp ? feof((FILE *)fp) : 1; }
+cm_i32 darwin_ferror(void *fp) { return fp ? ferror((FILE *)fp) : 1; }
+
+/* ==================== Process / Mach / Sysctl / Random ==================== */
+
 cm_i32 darwin_getpid(void) {
     return (cm_i32)coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_getpid), 0, 0, 0, 0, 0, 0);
 }
-
 cm_i32 darwin_getppid(void) {
     return (cm_i32)coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_getppid), 0, 0, 0, 0, 0, 0);
 }
-
 cm_u32 darwin_getuid(void) {
     return (cm_u32)coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_getuid), 0, 0, 0, 0, 0, 0);
 }
-
 cm_u32 darwin_getgid(void) {
     return (cm_u32)coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_getgid), 0, 0, 0, 0, 0, 0);
 }
-
 cm_u32 darwin_mach_task_self(void) {
     return (cm_u32)coxnu_syscall(g_coxnu, DARWIN_MACH_TRAP(DARWIN_MACH_task_self_trap), 0, 0, 0, 0, 0, 0);
 }
-
 cm_u32 darwin_mach_reply_port(void) {
     return (cm_u32)coxnu_syscall(g_coxnu, DARWIN_MACH_TRAP(DARWIN_MACH_reply_port), 0, 0, 0, 0, 0, 0);
 }
-
 cm_u64 darwin_mach_absolute_time(void) {
     if (!g_coxnu) return 0;
     return (cm_u64)g_coxnu->hal.hypercall(g_coxnu->hal.ctx, COMAC_HC_GET_TIME_NS,
                                           0, 0, 0, 0, 0, 0, NULL, NULL);
 }
-
 cm_i32 darwin_mach_timebase_info(cm_u32 *info) {
     return (cm_i32)coxnu_syscall(g_coxnu, DARWIN_MACH_TRAP(DARWIN_MACH_timebase_info_trap),
                                  (cm_u64)(cm_usize)info, 0, 0, 0, 0, 0);
@@ -231,7 +459,7 @@ cm_i32 darwin_sysctlbyname(const char *name, void *oldp, cm_usize *oldlenp, void
     else if (strcmp(name, "kern.version") == 0)   { mib[0] = 1; mib[1] = 4; }
     else if (strcmp(name, "kern.osversion") == 0) { mib[0] = 1; mib[1] = 65; }
     else if (strcmp(name, "hw.machine") == 0)     { mib[0] = 6; mib[1] = 1; }
-    else if (strcmp(name, "hw.ncpu") == 0)        { mib[0] = 6; mib[1] = 3; }
+    else if (strcmp(name, "hw.ncpu") == 0 || strcmp(name, "hw.logicalcpu") == 0 || strcmp(name, "hw.physicalcpu") == 0) { mib[0] = 6; mib[1] = 3; }
     else if (strcmp(name, "hw.pagesize") == 0)    { mib[0] = 6; mib[1] = 7; }
     else if (strcmp(name, "hw.memsize") == 0)     { mib[0] = 6; mib[1] = 24; }
     else return -1;
@@ -262,6 +490,15 @@ void darwin_arc4random_buf(void *buf, cm_usize len) {
         if (darwin_getentropy(p, chunk) != 0) break;
         p += chunk;
         len -= chunk;
+    }
+}
+
+cm_u32 darwin_arc4random_uniform(cm_u32 upper_bound) {
+    if (upper_bound < 2) return 0;
+    cm_u32 min = (cm_u32)(-(cm_i32)upper_bound) % upper_bound;
+    for (;;) {
+        cm_u32 r = darwin_arc4random();
+        if (r >= min) return r % upper_bound;
     }
 }
 
@@ -300,19 +537,27 @@ void darwin_exit(cm_i32 code) {
                   (cm_u64)(cm_i64)code, 0, 0, 0, 0, 0);
 }
 
-void darwin_abort(void) {
-    darwin_exit(134);
-}
+void darwin_abort(void) { darwin_exit(134); }
 
 cm_i32 *darwin_error(void) {
     static cm_i32 fallback_errno = 0;
     return g_coxnu ? &g_coxnu->last_errno : &fallback_errno;
 }
 
-const char *darwin_getenv(const char *name) {
-    if (!name) return NULL;
-    return getenv(name);
+const char *darwin_getenv(const char *name) { return name ? getenv(name) : NULL; }
+
+cm_i32 darwin_setenv(const char *name, const char *value, cm_i32 overwrite) {
+    if (!name || !value) return -1;
+    if (!overwrite && getenv(name) != NULL) return 0;
+    return SetEnvironmentVariableA(name, value) ? 0 : -1;
 }
+
+cm_i32 darwin_unsetenv(const char *name) {
+    if (!name) return -1;
+    return SetEnvironmentVariableA(name, NULL) ? 0 : -1;
+}
+
+/* ==================== Memory / Strings / Sort ==================== */
 
 void *darwin_malloc(cm_usize sz) { return malloc(sz); }
 void *darwin_calloc(cm_usize n, cm_usize sz) { return calloc(n, sz); }
@@ -323,6 +568,7 @@ void *darwin_memcpy(void *dst, const void *src, cm_usize n) { return memcpy(dst,
 void *darwin_memmove(void *dst, const void *src, cm_usize n) { return memmove(dst, src, n); }
 void *darwin_memset(void *dst, cm_i32 c, cm_usize n) { return memset(dst, c, n); }
 cm_i32 darwin_memcmp(const void *a, const void *b, cm_usize n) { return memcmp(a, b, n); }
+void *darwin_memchr(const void *s, cm_i32 c, cm_usize n) { return memchr(s, c, n); }
 
 cm_usize darwin_strlen(const char *s) { return s ? strlen(s) : 0; }
 cm_usize darwin_strnlen(const char *s, cm_usize maxlen) {
@@ -333,11 +579,30 @@ cm_usize darwin_strnlen(const char *s, cm_usize maxlen) {
 }
 cm_i32 darwin_strcmp(const char *a, const char *b) { return strcmp(a, b); }
 cm_i32 darwin_strncmp(const char *a, const char *b, cm_usize n) { return strncmp(a, b, n); }
-char  *darwin_strcpy(char *dst, const char *src) { return strcpy(dst, src); }
-char  *darwin_strncpy(char *dst, const char *src, cm_usize n) { return strncpy(dst, src, n); }
-char  *darwin_strchr(const char *s, cm_i32 c) { return strchr(s, c); }
-char  *darwin_strstr(const char *haystack, const char *needle) { return strstr(haystack, needle); }
-char  *darwin_strdup(const char *s) {
+cm_i32 darwin_strcasecmp(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = tolower((unsigned char)*a++);
+        int cb = tolower((unsigned char)*b++);
+        if (ca != cb) return ca - cb;
+    }
+    return tolower((unsigned char)*a) - tolower((unsigned char)*b);
+}
+cm_i32 darwin_strncasecmp(const char *a, const char *b, cm_usize n) {
+    for (cm_usize i = 0; i < n; ++i) {
+        int ca = tolower((unsigned char)a[i]);
+        int cb = tolower((unsigned char)b[i]);
+        if (ca != cb || ca == 0) return ca - cb;
+    }
+    return 0;
+}
+char *darwin_strcpy(char *dst, const char *src) { return strcpy(dst, src); }
+char *darwin_strncpy(char *dst, const char *src, cm_usize n) { return strncpy(dst, src, n); }
+char *darwin_strcat(char *dst, const char *src) { return strcat(dst, src); }
+char *darwin_strncat(char *dst, const char *src, cm_usize n) { return strncat(dst, src, n); }
+char *darwin_strchr(const char *s, cm_i32 c) { return strchr(s, c); }
+char *darwin_strrchr(const char *s, cm_i32 c) { return strrchr(s, c); }
+char *darwin_strstr(const char *haystack, const char *needle) { return strstr(haystack, needle); }
+char *darwin_strdup(const char *s) {
     if (!s) return NULL;
     cm_usize len = strlen(s) + 1;
     char *p = (char *)malloc(len);
@@ -345,12 +610,290 @@ char  *darwin_strdup(const char *s) {
     return p;
 }
 cm_i32 darwin_atoi(const char *s) { return s ? atoi(s) : 0; }
+cm_i64 darwin_strtol(const char *s, char **endptr, cm_i32 base) { return s ? (cm_i64)strtoll(s, endptr, base) : 0; }
+cm_u64 darwin_strtoul(const char *s, char **endptr, cm_i32 base) { return s ? (cm_u64)strtoull(s, endptr, base) : 0; }
 double darwin_atof(const char *s) { return s ? atof(s) : 0.0; }
 double darwin_strtod(const char *s, char **endptr) { return s ? strtod(s, endptr) : 0.0; }
 
+static void *g_guest_compar = NULL;
+static int host_qsort_trampoline(const void *a, const void *b) {
+    if (!g_guest_compar) return 0;
+    return (int)(cm_i32)(cm_isize)comac_call_sysv_imp(g_guest_compar, (void *)a, (const char *)b, 0, 0);
+}
+
+void darwin_qsort(void *base, cm_usize nmemb, cm_usize size, void *guest_compar) {
+    if (!base || !guest_compar || nmemb <= 1) return;
+    void *prev = g_guest_compar;
+    g_guest_compar = guest_compar;
+    qsort(base, nmemb, size, host_qsort_trampoline);
+    g_guest_compar = prev;
+}
+
+void *darwin_bsearch(const void *key, const void *base, cm_usize nmemb, cm_usize size, void *guest_compar) {
+    if (!key || !base || !guest_compar) return NULL;
+    void *prev = g_guest_compar;
+    g_guest_compar = guest_compar;
+    void *res = bsearch(key, base, nmemb, size, host_qsort_trampoline);
+    g_guest_compar = prev;
+    return res;
+}
+
+/* ==================== Math (libm) ==================== */
+
+double darwin_sin(double x) { return sin(x); }
+double darwin_cos(double x) { return cos(x); }
+double darwin_tan(double x) { return tan(x); }
+double darwin_asin(double x) { return asin(x); }
+double darwin_acos(double x) { return acos(x); }
+double darwin_atan(double x) { return atan(x); }
+double darwin_atan2(double y, double x) { return atan2(y, x); }
+double darwin_sqrt(double x) { return sqrt(x); }
+double darwin_pow(double x, double y) { return pow(x, y); }
+double darwin_exp(double x) { return exp(x); }
+double darwin_log(double x) { return log(x); }
+double darwin_log10(double x) { return log10(x); }
+double darwin_floor(double x) { return floor(x); }
+double darwin_ceil(double x) { return ceil(x); }
+double darwin_round(double x) { return round(x); }
+double darwin_fabs(double x) { return fabs(x); }
+double darwin_fmod(double x, double y) { return fmod(x, y); }
+
+/* ==================== Pthreads (Win32 Native) ==================== */
+
+typedef struct darwin_thread_wrap {
+    HANDLE handle;
+    void  *guest_start_fn;
+    void  *arg;
+    void  *retval;
+    int    detached;
+} darwin_thread_wrap_t;
+
+static DWORD WINAPI win32_pthread_entry(LPVOID param) {
+    darwin_thread_wrap_t *tw = (darwin_thread_wrap_t *)param;
+    if (tw && tw->guest_start_fn) {
+        tw->retval = comac_call_sysv_imp(tw->guest_start_fn, tw->arg, NULL, 0, 0);
+    }
+    if (tw && tw->detached) {
+        CloseHandle(tw->handle);
+        free(tw);
+    }
+    return 0;
+}
+
+cm_i32 darwin_pthread_create(void **thread_out, const void *attr, void *guest_start_fn, void *arg) {
+    (void)attr;
+    if (!thread_out || !guest_start_fn) return DARWIN_EINVAL;
+    darwin_thread_wrap_t *tw = (darwin_thread_wrap_t *)calloc(1, sizeof(darwin_thread_wrap_t));
+    if (!tw) return DARWIN_ENOMEM;
+    tw->guest_start_fn = guest_start_fn;
+    tw->arg = arg;
+    tw->handle = CreateThread(NULL, 0, win32_pthread_entry, tw, 0, NULL);
+    if (!tw->handle) {
+        free(tw);
+        return DARWIN_EAGAIN;
+    }
+    *thread_out = tw;
+    return 0;
+}
+
+cm_i32 darwin_pthread_join(void *thread, void **retval) {
+    darwin_thread_wrap_t *tw = (darwin_thread_wrap_t *)thread;
+    if (!tw) return DARWIN_EINVAL;
+    WaitForSingleObject(tw->handle, INFINITE);
+    if (retval) *retval = tw->retval;
+    CloseHandle(tw->handle);
+    free(tw);
+    return 0;
+}
+
+cm_i32 darwin_pthread_detach(void *thread) {
+    darwin_thread_wrap_t *tw = (darwin_thread_wrap_t *)thread;
+    if (!tw) return DARWIN_EINVAL;
+    tw->detached = 1;
+    return 0;
+}
+
+void *darwin_pthread_self(void) {
+    return (void *)(cm_usize)GetCurrentThreadId();
+}
+
+cm_i32 darwin_pthread_equal(void *t1, void *t2) {
+    return (t1 == t2) ? 1 : 0;
+}
+
+/* Darwin pthread_mutex_t is 64B (x64) / 44B (i386); store CRITICAL_SECTION* at offset 8 */
+typedef struct darwin_mutex_slot {
+    cm_u64            sig;
+    CRITICAL_SECTION *cs;
+} darwin_mutex_slot_t;
+
+static CRITICAL_SECTION *ensure_mutex_cs(void *mutex) {
+    darwin_mutex_slot_t *slot = (darwin_mutex_slot_t *)mutex;
+    if (!slot) return NULL;
+    CRITICAL_SECTION *cs = (CRITICAL_SECTION *)InterlockedCompareExchangePointer(
+        (volatile PVOID *)&slot->cs, NULL, NULL);
+    if (cs) return cs;
+    CRITICAL_SECTION *fresh = (CRITICAL_SECTION *)calloc(1, sizeof(CRITICAL_SECTION));
+    if (!fresh) return NULL;
+    InitializeCriticalSection(fresh);
+    CRITICAL_SECTION *prev = (CRITICAL_SECTION *)InterlockedCompareExchangePointer(
+        (volatile PVOID *)&slot->cs, fresh, NULL);
+    if (prev != NULL) {
+        DeleteCriticalSection(fresh);
+        free(fresh);
+        return prev;
+    }
+    return fresh;
+}
+
+cm_i32 darwin_pthread_mutex_init(void *mutex, const void *attr) {
+    (void)attr;
+    if (!mutex) return DARWIN_EINVAL;
+    darwin_mutex_slot_t *slot = (darwin_mutex_slot_t *)mutex;
+    slot->sig = 0x32AAABA7ull;
+    slot->cs = NULL;
+    return ensure_mutex_cs(mutex) ? 0 : DARWIN_ENOMEM;
+}
+
+cm_i32 darwin_pthread_mutex_destroy(void *mutex) {
+    darwin_mutex_slot_t *slot = (darwin_mutex_slot_t *)mutex;
+    if (!slot) return DARWIN_EINVAL;
+    if (slot->cs) {
+        DeleteCriticalSection(slot->cs);
+        free(slot->cs);
+        slot->cs = NULL;
+    }
+    return 0;
+}
+
+cm_i32 darwin_pthread_mutex_lock(void *mutex) {
+    CRITICAL_SECTION *cs = ensure_mutex_cs(mutex);
+    if (!cs) return DARWIN_EINVAL;
+    EnterCriticalSection(cs);
+    return 0;
+}
+
+cm_i32 darwin_pthread_mutex_trylock(void *mutex) {
+    CRITICAL_SECTION *cs = ensure_mutex_cs(mutex);
+    if (!cs) return DARWIN_EINVAL;
+    return TryEnterCriticalSection(cs) ? 0 : 16; /* EBUSY */
+}
+
+cm_i32 darwin_pthread_mutex_unlock(void *mutex) {
+    darwin_mutex_slot_t *slot = (darwin_mutex_slot_t *)mutex;
+    if (!slot || !slot->cs) return DARWIN_EINVAL;
+    LeaveCriticalSection(slot->cs);
+    return 0;
+}
+
+cm_i32 darwin_pthread_mutexattr_init(void *attr) { (void)attr; return 0; }
+cm_i32 darwin_pthread_mutexattr_destroy(void *attr) { (void)attr; return 0; }
+cm_i32 darwin_pthread_mutexattr_settype(void *attr, cm_i32 type) { (void)attr; (void)type; return 0; }
+
+typedef struct darwin_rwlock_slot {
+    cm_u64  sig;
+    SRWLOCK srw;
+    int     is_excl;
+} darwin_rwlock_slot_t;
+
+cm_i32 darwin_pthread_rwlock_init(void *rwl, const void *attr) {
+    (void)attr;
+    darwin_rwlock_slot_t *s = (darwin_rwlock_slot_t *)rwl;
+    if (!s) return DARWIN_EINVAL;
+    s->sig = 0x2DA8B3B4ull;
+    InitializeSRWLock(&s->srw);
+    s->is_excl = 0;
+    return 0;
+}
+cm_i32 darwin_pthread_rwlock_destroy(void *rwl) { (void)rwl; return 0; }
+cm_i32 darwin_pthread_rwlock_rdlock(void *rwl) {
+    darwin_rwlock_slot_t *s = (darwin_rwlock_slot_t *)rwl;
+    if (!s) return DARWIN_EINVAL;
+    AcquireSRWLockShared(&s->srw);
+    return 0;
+}
+cm_i32 darwin_pthread_rwlock_wrlock(void *rwl) {
+    darwin_rwlock_slot_t *s = (darwin_rwlock_slot_t *)rwl;
+    if (!s) return DARWIN_EINVAL;
+    AcquireSRWLockExclusive(&s->srw);
+    s->is_excl = 1;
+    return 0;
+}
+cm_i32 darwin_pthread_rwlock_unlock(void *rwl) {
+    darwin_rwlock_slot_t *s = (darwin_rwlock_slot_t *)rwl;
+    if (!s) return DARWIN_EINVAL;
+    if (s->is_excl) { s->is_excl = 0; ReleaseSRWLockExclusive(&s->srw); }
+    else            { ReleaseSRWLockShared(&s->srw); }
+    return 0;
+}
+
+typedef struct darwin_cond_slot {
+    cm_u64             sig;
+    CONDITION_VARIABLE cv;
+} darwin_cond_slot_t;
+
+cm_i32 darwin_pthread_cond_init(void *cond, const void *attr) {
+    (void)attr;
+    darwin_cond_slot_t *s = (darwin_cond_slot_t *)cond;
+    if (!s) return DARWIN_EINVAL;
+    s->sig = 0x3CB0B1BBull;
+    InitializeConditionVariable(&s->cv);
+    return 0;
+}
+cm_i32 darwin_pthread_cond_destroy(void *cond) { (void)cond; return 0; }
+cm_i32 darwin_pthread_cond_wait(void *cond, void *mutex) {
+    darwin_cond_slot_t *s = (darwin_cond_slot_t *)cond;
+    CRITICAL_SECTION *cs = ensure_mutex_cs(mutex);
+    if (!s || !cs) return DARWIN_EINVAL;
+    SleepConditionVariableCS(&s->cv, cs, INFINITE);
+    return 0;
+}
+cm_i32 darwin_pthread_cond_signal(void *cond) {
+    darwin_cond_slot_t *s = (darwin_cond_slot_t *)cond;
+    if (!s) return DARWIN_EINVAL;
+    WakeConditionVariable(&s->cv);
+    return 0;
+}
+cm_i32 darwin_pthread_cond_broadcast(void *cond) {
+    darwin_cond_slot_t *s = (darwin_cond_slot_t *)cond;
+    if (!s) return DARWIN_EINVAL;
+    WakeAllConditionVariable(&s->cv);
+    return 0;
+}
+
+typedef struct darwin_once_slot {
+    cm_isize sig;
+    LONG     done;
+} darwin_once_slot_t;
+
+cm_i32 darwin_pthread_once(void *once_control, void *guest_init_fn) {
+    darwin_once_slot_t *o = (darwin_once_slot_t *)once_control;
+    if (!o || !guest_init_fn) return DARWIN_EINVAL;
+    if (InterlockedCompareExchange(&o->done, 1, 0) == 0) {
+        comac_call_sysv_imp(guest_init_fn, NULL, NULL, 0, 0);
+    }
+    return 0;
+}
+
+cm_i32 darwin_pthread_key_create(cm_u32 *key, void *destructor) {
+    (void)destructor;
+    if (!key) return DARWIN_EINVAL;
+    DWORD k = TlsAlloc();
+    if (k == TLS_OUT_OF_INDEXES) return DARWIN_EAGAIN;
+    *key = (cm_u32)k;
+    return 0;
+}
+cm_i32 darwin_pthread_key_delete(cm_u32 key) { return TlsFree((DWORD)key) ? 0 : DARWIN_EINVAL; }
+void  *darwin_pthread_getspecific(cm_u32 key) { return TlsGetValue((DWORD)key); }
+cm_i32 darwin_pthread_setspecific(cm_u32 key, const void *val) {
+    return TlsSetValue((DWORD)key, (LPVOID)val) ? 0 : DARWIN_EINVAL;
+}
+
+/* ==================== dlopen / stack protector ==================== */
+
 void *darwin_dlopen(const char *path, cm_i32 mode) {
     (void)path; (void)mode;
-    return (void *)(cm_usize)1; /* Pseudo-handle to built-in dyld namespace */
+    return (void *)(cm_usize)1;
 }
 
 void *darwin_dlsym(void *handle, const char *symbol) {
@@ -365,10 +908,7 @@ void *darwin_dlsym(void *handle, const char *symbol) {
     return fn;
 }
 
-cm_i32 darwin_dlclose(void *handle) {
-    (void)handle;
-    return 0;
-}
+cm_i32 darwin_dlclose(void *handle) { (void)handle; return 0; }
 
 void darwin_stack_chk_fail(void) {
     fprintf(stderr, "[CoMac] Stack smashing detected (__stack_chk_fail)\n");
