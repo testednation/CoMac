@@ -1,0 +1,44 @@
+; CoMac Ring-0 Cooperative Monitor Driver INF (x64 & x86)
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+DriverVer   = 12/28/2026,0.2.0.0
+CatalogFile = comac.cat
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+comac.sys = 1,,
+
+[DefaultInstall.NTamd64]
+CopyFiles = CoMac_CopyFiles
+
+[DefaultInstall.NTx86]
+CopyFiles = CoMac_CopyFiles
+
+[DefaultInstall.NTamd64.Services]
+AddService = CoMacMonitor, 0x00000002, CoMac_Service_Inst
+
+[DefaultInstall.NTx86.Services]
+AddService = CoMacMonitor, 0x00000002, CoMac_Service_Inst
+
+[CoMac_CopyFiles]
+comac.sys
+
+[CoMac_Service_Inst]
+DisplayName    = %ServiceName%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 3 ; SERVICE_DEMAND_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\comac.sys
+
+[Strings]
+ManufacturerName = "CoMac Project"
+DiskName         = "CoMac Cooperative Driver Disk"
+ServiceName      = "CoMac Cooperative Darwin Monitor"

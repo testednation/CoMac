@@ -1,0 +1,504 @@
+/*
+ * CoMac Host Daemon & CLI (`comac.exe`) (v0.2.0)
+ *
+ * Commands:
+ *   comac info                           Show architecture, ABI, and Ring-0 driver status
+ *   comac selftest                       Run coXNU, Mach IPC, cofs, ObjC, mmap, and cowin tests
+ *   comac inspect <binary|.app>          Inspect Mach-O / Fat headers, segments, dylibs, & fixups
+ *   comac run <binary|.app> [args...]    Load and execute a macOS Mach-O binary or .app bundle
+ *
+ * Flags:
+ *   --sim                 Force user-mode cooperative harness
+ *   --driver              Require Ring-0 comac.sys driver
+ *   --headless            Run cowin in offscreen pixel-buffer mode
+ *   --screenshot <file>   Save rendered cowin window surface to a lossless PNG
+ *   --env KEY=VAL         Pass extra environment variable to guest Mach-O
+ *   --version, -v         Print CoMac version
+ *   --help, -h            Show usage
+ */
+
+#include "comac_host.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static cm_u8 *read_entire_file(const char *path, cm_usize *out_size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (_fseeki64(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    __int64 sz = _ftelli64(f);
+    if (sz <= 0 || sz > (256ll * 1024ll * 1024ll)) { fclose(f); return NULL; }
+    _fseeki64(f, 0, SEEK_SET);
+    cm_u8 *buf = (cm_u8 *)malloc((size_t)sz);
+    if (!buf) { fclose(f); return NULL; }
+    if (fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+        free(buf);
+        fclose(f);
+        return NULL;
+    }
+    fclose(f);
+    *out_size = (cm_usize)sz;
+    return buf;
+}
+
+/* Read big-endian unsigned integer of 1..8 bytes */
+static cm_u64 read_be_uint(const cm_u8 *p, cm_u32 nbytes) {
+    cm_u64 v = 0;
+    for (cm_u32 i = 0; i < nbytes; ++i) {
+        v = (v << 8) | p[i];
+    }
+    return v;
+}
+
+/*
+ * Clean-room binary plist (`bplist00`) reader for CFBundleExecutable lookup.
+ * Extracts the string value associated with key `CFBundleExecutable` in the root dict.
+ */
+static int parse_bplist_string_at(const cm_u8 *data, cm_usize len, cm_u64 obj_off,
+                                  char *out, size_t out_cap) {
+    if (obj_off >= len) return 0;
+    cm_u8 marker = data[obj_off];
+    cm_u8 type = marker & 0xF0u;
+    if (type != 0x50u && type != 0x60u) return 0; /* ASCII (0x5) or UTF-16BE (0x6) */
+
+    cm_u64 count = marker & 0x0Fu;
+    cm_u64 pos = obj_off + 1;
+    if (count == 0x0Fu) {
+        if (pos >= len) return 0;
+        cm_u8 int_hdr = data[pos++];
+        if ((int_hdr & 0xF0u) != 0x10u) return 0;
+        cm_u32 int_bytes = 1u << (int_hdr & 0x0Fu);
+        if (int_bytes > 8 || pos + int_bytes > len) return 0;
+        count = read_be_uint(data + pos, int_bytes);
+        pos += int_bytes;
+    }
+
+    if (type == 0x50u) {
+        if (pos + count > len || count >= out_cap) return 0;
+        memcpy(out, data + pos, (size_t)count);
+        out[count] = '\0';
+        return 1;
+    } else {
+        if (pos + count * 2 > len || count >= out_cap) return 0;
+        for (cm_u64 i = 0; i < count; ++i) {
+            cm_u16 ch = (cm_u16)read_be_uint(data + pos + i * 2, 2);
+            out[i] = (ch < 128) ? (char)ch : '?';
+        }
+        out[count] = '\0';
+        return 1;
+    }
+}
+
+static int parse_bplist_cfbundle_exec(const cm_u8 *data, cm_usize len, char *out, size_t out_cap) {
+    if (len < 40 || memcmp(data, "bplist00", 8) != 0) return 0;
+    const cm_u8 *trailer = data + len - 32;
+    cm_u8 off_sz = trailer[6];
+    cm_u8 ref_sz = trailer[7];
+    cm_u64 num_objs = read_be_uint(trailer + 8, 8);
+    cm_u64 top_obj  = read_be_uint(trailer + 16, 8);
+    cm_u64 off_tbl  = read_be_uint(trailer + 24, 8);
+
+    if (off_sz == 0 || off_sz > 8 || ref_sz == 0 || ref_sz > 8) return 0;
+    if (num_objs == 0 || top_obj >= num_objs) return 0;
+    if (off_tbl > len - 32 || num_objs * off_sz > (len - 32) - off_tbl) return 0;
+
+    cm_u64 root_off = read_be_uint(data + off_tbl + top_obj * off_sz, off_sz);
+    if (root_off >= len) return 0;
+    cm_u8 marker = data[root_off];
+    if ((marker & 0xF0u) != 0xD0u) return 0; /* Root must be dict */
+
+    cm_u64 count = marker & 0x0Fu;
+    cm_u64 pos = root_off + 1;
+    if (count == 0x0Fu) {
+        if (pos >= len) return 0;
+        cm_u8 int_hdr = data[pos++];
+        if ((int_hdr & 0xF0u) != 0x10u) return 0;
+        cm_u32 int_bytes = 1u << (int_hdr & 0x0Fu);
+        if (int_bytes > 8 || pos + int_bytes > len) return 0;
+        count = read_be_uint(data + pos, int_bytes);
+        pos += int_bytes;
+    }
+
+    if (pos + count * 2 * ref_sz > len) return 0;
+    for (cm_u64 i = 0; i < count; ++i) {
+        cm_u64 key_ref = read_be_uint(data + pos + i * ref_sz, ref_sz);
+        cm_u64 val_ref = read_be_uint(data + pos + (count + i) * ref_sz, ref_sz);
+        if (key_ref >= num_objs || val_ref >= num_objs) continue;
+        cm_u64 key_off = read_be_uint(data + off_tbl + key_ref * off_sz, off_sz);
+        char kbuf[128];
+        if (parse_bplist_string_at(data, len, key_off, kbuf, sizeof(kbuf)) &&
+            strcmp(kbuf, "CFBundleExecutable") == 0) {
+            cm_u64 val_off = read_be_uint(data + off_tbl + val_ref * off_sz, off_sz);
+            return parse_bplist_string_at(data, len, val_off, out, out_cap);
+        }
+    }
+    return 0;
+}
+
+/*
+ * Resolve a macOS `.app` bundle directory to its inner Mach-O executable
+ * by parsing `<Bundle>.app/Contents/Info.plist` (XML or binary `bplist00`).
+ */
+static int resolve_app_bundle(const char *input_path, char *out_exe, size_t out_cap) {
+    char clean_path[MAX_PATH * 2];
+    strncpy(clean_path, input_path, sizeof(clean_path) - 1);
+    clean_path[sizeof(clean_path) - 1] = '\0';
+    size_t clen = strlen(clean_path);
+    while (clen > 1 && (clean_path[clen - 1] == '\\' || clean_path[clen - 1] == '/')) {
+        clean_path[--clen] = '\0';
+    }
+
+    DWORD attr = GetFileAttributesA(clean_path);
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        strncpy(out_exe, clean_path, out_cap - 1);
+        out_exe[out_cap - 1] = '\0';
+        return 0;
+    }
+
+    char plist_path[MAX_PATH * 2];
+    snprintf(plist_path, sizeof(plist_path), "%s\\Contents\\Info.plist", clean_path);
+    cm_usize plen = 0;
+    cm_u8 *pdata = read_entire_file(plist_path, &plen);
+    if (!pdata) {
+        return -1;
+    }
+
+    char exe_name[128] = {0};
+    if (plen >= 8 && memcmp(pdata, "bplist00", 8) == 0) {
+        parse_bplist_cfbundle_exec(pdata, plen, exe_name, sizeof(exe_name));
+        free(pdata);
+    } else {
+        char *text = (char *)malloc(plen + 1);
+        if (!text) {
+            free(pdata);
+            return -1;
+        }
+        memcpy(text, pdata, plen);
+        text[plen] = '\0';
+        free(pdata);
+
+        const char *key = strstr(text, "CFBundleExecutable");
+        if (key) {
+            const char *s1 = strstr(key, "<string>");
+            if (s1) {
+                s1 += 8;
+                const char *s2 = strstr(s1, "</string>");
+                if (s2 && (size_t)(s2 - s1) < sizeof(exe_name)) {
+                    memcpy(exe_name, s1, (size_t)(s2 - s1));
+                    exe_name[s2 - s1] = '\0';
+                }
+            }
+        }
+        free(text);
+    }
+
+    if (exe_name[0] == '\0') return -1;
+    snprintf(out_exe, out_cap, "%s\\Contents\\MacOS\\%s", clean_path, exe_name);
+    return 1;
+}
+
+static cm_id test_objc_hello(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    return (cm_id)(a0 + 42);
+}
+
+static int run_selftest(comac_host_t *host) {
+    printf("[CoMac %s] Running cooperative coXNU self-test (%s)...\n",
+           COMAC_VERSION_STR,
+           host->using_driver ? "Ring-0 comac.sys" : "user-mode --sim harness");
+
+    /* 1. Darwin sysctl + sysctlbyname + Mach ports + timebase */
+    char ostype[64] = {0}, machine[64] = {0};
+    cm_usize mlen = sizeof(machine);
+    if (darwin_sysctl_kern_ostype(ostype, sizeof(ostype)) != 0 || strcmp(ostype, "Darwin") != 0 ||
+        darwin_sysctlbyname("hw.machine", machine, &mlen, NULL, 0) != 0) {
+        fprintf(stderr, "[FAIL] sysctl kern.ostype='%s' hw.machine='%s'\n", ostype, machine);
+        return 1;
+    }
+    cm_u32 port = darwin_mach_reply_port();
+    cm_u32 tb[2] = {0, 0};
+    if (port == 0 || darwin_mach_task_self() == 0 || darwin_mach_timebase_info(tb) != 0 || tb[0] != 1) {
+        fprintf(stderr, "[FAIL] Mach port/timebase trap failed\n");
+        return 1;
+    }
+    printf("  [PASS] Darwin sysctl (ostype=%s, machine=%s) + Mach ports (task=0x%X, reply=0x%X)\n",
+           ostype, machine, darwin_mach_task_self(), port);
+
+    /* 2. CSPRNG getentropy + gettimeofday + mmap/munmap */
+    cm_u8 rnd[32] = {0};
+    darwin_timeval_t tv = {0, 0, 0};
+    if (darwin_getentropy(rnd, sizeof(rnd)) != 0 || darwin_gettimeofday(&tv, NULL) != 0 || tv.tv_sec < 1700000000ll) {
+        fprintf(stderr, "[FAIL] getentropy or gettimeofday failed (tv_sec=%lld)\n", (long long)tv.tv_sec);
+        return 1;
+    }
+    void *mp = darwin_mmap(NULL, 8192, VM_PROT_READ | VM_PROT_WRITE, 0, -1, 0);
+    if (mp == (void *)(cm_isize)-1 || !mp) {
+        fprintf(stderr, "[FAIL] mmap failed\n");
+        return 1;
+    }
+    memset(mp, 0xA5, 8192);
+    if (darwin_munmap(mp, 8192) != 0) {
+        fprintf(stderr, "[FAIL] munmap failed\n");
+        return 1;
+    }
+    printf("  [PASS] CSPRNG getentropy + Unix gettimeofday (%lld) + mmap/munmap (8 KB)\n", (long long)tv.tv_sec);
+
+    /* 3. cofs UTF-8 round-trip + O_APPEND + stat64 (144-byte ABI) + rename + /dev/zero */
+    const char *p1 = "/tmp/comac_selftest_v2.txt";
+    const char *p2 = "/tmp/comac_selftest_renamed.txt";
+    const char *part1 = "CoMac 0.2.0 ";
+    const char *part2 = "cofs UTF-16 OK";
+    cm_i32 fd = darwin_open(p1, COFS_O_RDWR | COFS_O_CREAT | COFS_O_TRUNC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, "[FAIL] cofs open for write failed (errno=%d)\n", *darwin_error());
+        return 1;
+    }
+    darwin_write(fd, part1, strlen(part1));
+    darwin_close(fd);
+
+    fd = darwin_open(p1, COFS_O_WRONLY | COFS_O_APPEND, 0644);
+    if (fd < 0) { fprintf(stderr, "[FAIL] cofs append open failed\n"); return 1; }
+    darwin_write(fd, part2, strlen(part2));
+    darwin_close(fd);
+
+    if (darwin_rename(p1, p2) != 0) {
+        fprintf(stderr, "[FAIL] cofs rename failed\n");
+        return 1;
+    }
+
+    darwin_stat64_t st64;
+    if (darwin_stat(p2, &st64) != 0 || st64.st_size != (cm_i64)(strlen(part1) + strlen(part2)) ||
+        st64.st_mtimespec.tv_sec < 1700000000ll) {
+        fprintf(stderr, "[FAIL] stat64 mismatch (size=%lld, mtime=%lld)\n",
+                (long long)st64.st_size, (long long)st64.st_mtimespec.tv_sec);
+        darwin_unlink(p2);
+        return 1;
+    }
+
+    fd = darwin_open(p2, COFS_O_RDONLY, 0);
+    char rbuf[128] = {0};
+    cm_i64 got = (fd >= 0) ? darwin_read(fd, rbuf, sizeof(rbuf) - 1) : -1;
+    if (fd >= 0) darwin_close(fd);
+    darwin_unlink(p2);
+    if (got != (cm_i64)(strlen(part1) + strlen(part2)) || strcmp(rbuf, "CoMac 0.2.0 cofs UTF-16 OK") != 0) {
+        fprintf(stderr, "[FAIL] cofs readback mismatch ('%s')\n", rbuf);
+        return 1;
+    }
+    char cwdbuf[256] = {0};
+    if (!darwin_getcwd(cwdbuf, sizeof(cwdbuf))) {
+        fprintf(stderr, "[FAIL] getcwd failed\n");
+        return 1;
+    }
+    printf("  [PASS] cofs UTF-16 + O_APPEND + rename + 144-byte stat64 + getcwd (%lld bytes)\n", (long long)got);
+
+    /* 4. Objective-C runtime: interned selectors, instances, inheritance, NSString */
+    cm_SEL s1 = cm_sel_registerName("comacTest:");
+    char dyn_sel[32];
+    strcpy(dyn_sel, "comacTest:");
+    cm_SEL s2 = cm_sel_registerName(dyn_sel);
+    if (s1 != s2) {
+        fprintf(stderr, "[FAIL] sel_registerName did not intern selectors\n");
+        return 1;
+    }
+    cm_objc_registerMethod("NSObject", "comacTest:", test_objc_hello);
+    cm_id nsstr_cls = cm_objc_getClass("NSString");
+    cm_id nsstr = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"),
+                                  (cm_usize)"CoMac ObjC", 0, 0, 0);
+    cm_usize slen = (cm_usize)cm_objc_msgSend(nsstr, cm_sel_registerName("length"), 0, 0, 0, 0);
+    cm_usize inherited = (cm_usize)cm_objc_msgSend(nsstr, s1, 100, 0, 0, 0);
+    cm_objc_release(nsstr);
+    if (slen != 10 || inherited != 142) {
+        fprintf(stderr, "[FAIL] libobjc instance/superclass failed (len=%zu, res=%zu)\n",
+                (size_t)slen, (size_t)inherited);
+        return 1;
+    }
+    printf("  [PASS] libobjc.A.dylib (interned SEL, NSString len=%zu, inherited objc_msgSend=%zu)\n",
+           (size_t)slen, (size_t)inherited);
+
+    /* 5. cowin + CoreGraphics 8x8 font + resize + set_title */
+    ns_window_t *win = cm_NSWindow_Create("CoMac SelfTest Window", 320, 200);
+    if (!win) {
+        fprintf(stderr, "[FAIL] cowin NSWindow_Create failed\n");
+        return 1;
+    }
+    cm_NSWindow_SetTitle(win, "CoMac SelfTest UTF-8 ✓");
+    if (cm_NSWindow_Resize(win, 400, 240) != CM_OK || win->width != 400 || win->height != 240) {
+        fprintf(stderr, "[FAIL] cowin NSWindow_Resize failed\n");
+        cm_NSWindow_Close(win);
+        return 1;
+    }
+    cg_context_t *cg = cm_NSWindow_GetCGContext(win);
+    cm_CGContextSetRGBFillColor(cg, 0x20, 0x60, 0xC0, 0xFF);
+    cm_CGContextFillRect(cg, 10, 10, 100, 50);
+    cm_CGContextDrawText(cg, 20, 80, "CoMac 0.2.0", 0xFFFFFFFFu);
+    cm_NSWindow_Flush(win);
+    cm_u32 sample_pixel = cg->pixels[20 * cg->stride_pixels + 20];
+    cm_NSWindow_Close(win);
+    if (sample_pixel != 0xFF2060C0u) {
+        fprintf(stderr, "[FAIL] CoreGraphics pixel mismatch (0x%08X)\n", sample_pixel);
+        return 1;
+    }
+    printf("  [PASS] cowin + CoreGraphics 8x8 font + resize + title (pixel=0x%08X)\n", sample_pixel);
+
+    printf("[CoMac] All self-tests passed!\n");
+    return 0;
+}
+
+static void print_usage(void) {
+    printf("CoMac %s - Cooperative macOS/Darwin Runtime for Windows (ABI 0x%08X)\n"
+           "Usage:\n"
+           "  comac [--sim|--driver] [--headless] info\n"
+           "  comac [--sim|--driver] [--headless] selftest\n"
+           "  comac inspect <mach-o-binary | MyApp.app>\n"
+           "  comac [--sim|--driver] [--headless] [--screenshot out.png] [--env K=V] run <binary|.app> [args...]\n"
+           "  comac --version | --help\n",
+           COMAC_VERSION_STR, COMAC_ABI_VERSION);
+}
+
+int main(int argc, char **argv) {
+    comac_backend_mode_t mode = COMAC_BACKEND_AUTO;
+    int headless = (getenv("COMAC_HEADLESS") != NULL) ? 1 : 0;
+    const char *screenshot_path = NULL;
+    char *extra_envs[32];
+    int extra_env_count = 0;
+
+    int argi = 1;
+    while (argi < argc && argv[argi][0] == '-') {
+        if (strcmp(argv[argi], "--sim") == 0) mode = COMAC_BACKEND_SIM;
+        else if (strcmp(argv[argi], "--driver") == 0) mode = COMAC_BACKEND_DRIVER;
+        else if (strcmp(argv[argi], "--headless") == 0) headless = 1;
+        else if (strcmp(argv[argi], "--screenshot") == 0 && argi + 1 < argc) {
+            screenshot_path = argv[++argi];
+        } else if (strcmp(argv[argi], "--env") == 0 && argi + 1 < argc) {
+            if (extra_env_count < 32) extra_envs[extra_env_count++] = argv[++argi];
+        } else if (strcmp(argv[argi], "--version") == 0 || strcmp(argv[argi], "-v") == 0) {
+            printf("CoMac %s (ABI 0x%08X, %u-bit)\n",
+                   COMAC_VERSION_STR, COMAC_ABI_VERSION, (unsigned)(sizeof(void *) * 8));
+            return 0;
+        } else if (strcmp(argv[argi], "--help") == 0 || strcmp(argv[argi], "-h") == 0) {
+            print_usage();
+            return 0;
+        } else {
+            break;
+        }
+        argi++;
+    }
+
+    if (argi >= argc) {
+        print_usage();
+        return 0;
+    }
+
+    const char *cmd = argv[argi++];
+
+    /* `inspect` needs no kernel/driver initialization */
+    if (strcmp(cmd, "inspect") == 0) {
+        if (argi >= argc) {
+            fprintf(stderr, "[CoMac] Missing Mach-O binary or .app bundle path.\n");
+            return 1;
+        }
+        char exe_path[MAX_PATH * 2];
+        int is_bundle = resolve_app_bundle(argv[argi], exe_path, sizeof(exe_path));
+        if (is_bundle < 0) {
+            fprintf(stderr, "[CoMac] Failed to resolve .app bundle: %s\n", argv[argi]);
+            return 1;
+        }
+        cm_usize fsize = 0;
+        cm_u8 *fdata = read_entire_file(exe_path, &fsize);
+        if (!fdata) {
+            fprintf(stderr, "[CoMac] Cannot read Mach-O file: %s\n", exe_path);
+            return 1;
+        }
+        cm_i32 irc = coxnu_macho_inspect(fdata, fsize, exe_path);
+        free(fdata);
+        if (irc != CM_OK) {
+            fprintf(stderr, "[CoMac] Not a valid Mach-O binary: %s\n", exe_path);
+            return 1;
+        }
+        return 0;
+    }
+
+    comac_host_t host;
+    if (comac_host_init(&host, mode, headless) != CM_OK) {
+        return 1;
+    }
+    if (screenshot_path) {
+        comac_cowin_set_auto_screenshot(screenshot_path);
+    }
+
+    int exit_code = 0;
+    if (strcmp(cmd, "info") == 0) {
+        printf("CoMac Version           : %s\n", COMAC_VERSION_STR);
+        printf("CoMac Host Architecture : %u-bit (%s)\n",
+               (unsigned)(sizeof(void *) * 8),
+               (sizeof(void *) == 8) ? "x86_64" : "x86");
+        printf("CoMac Cooperative ABI   : 0x%08X\n", COMAC_ABI_VERSION);
+        printf("Execution Backend       : %s\n",
+               host.using_driver ? "Ring-0 comac.sys (Passage Page)" : "User-mode Cooperative Harness (--sim)");
+        printf("Headless cowin mode     : %s\n", headless ? "yes" : "no");
+    } else if (strcmp(cmd, "selftest") == 0) {
+        exit_code = run_selftest(&host);
+    } else if (strcmp(cmd, "run") == 0) {
+        if (argi >= argc) {
+            fprintf(stderr, "[CoMac] Missing Mach-O binary or .app bundle path.\n");
+            exit_code = 1;
+        } else {
+            char exe_path[MAX_PATH * 2];
+            int is_bundle = resolve_app_bundle(argv[argi], exe_path, sizeof(exe_path));
+            if (is_bundle < 0) {
+                fprintf(stderr, "[CoMac] Failed to resolve .app bundle: %s\n", argv[argi]);
+                exit_code = 1;
+            } else {
+                cm_usize fsize = 0;
+                cm_u8 *fdata = read_entire_file(exe_path, &fsize);
+                if (!fdata) {
+                    fprintf(stderr, "[CoMac] Cannot read Mach-O file: %s\n", exe_path);
+                    exit_code = 1;
+                } else {
+                    coxnu_image_t img;
+                    cm_i32 lrc = coxnu_macho_load(&host.kernel, fdata, fsize, &img);
+                    free(fdata);
+                    if (lrc != CM_OK) {
+                        fprintf(stderr, "[CoMac] Mach-O load failed (%d) for %s\n", lrc, exe_path);
+                        exit_code = 1;
+                    } else {
+                        snprintf(img.exec_path, sizeof(img.exec_path), "%s", exe_path);
+                        printf("[CoMac] Loaded %u-bit Mach-O%s: %s (dylibs=%u, bound_syms=%u, rebased=%u, inits=%u)\n",
+                               img.arch_bits, is_bundle ? " (.app bundle)" : "",
+                               exe_path, img.dylib_count, img.bound_symbols,
+                               img.rebased_ptrs, img.init_func_count);
+
+                        char env_home[MAX_PATH + 16];
+                        char env_user[128];
+                        const char *uprof = getenv("USERPROFILE");
+                        const char *uname = getenv("USERNAME");
+                        snprintf(env_home, sizeof(env_home), "HOME=%s", uprof ? uprof : "/Users/comac");
+                        snprintf(env_user, sizeof(env_user), "USER=%s", uname ? uname : "comac");
+
+                        char *guest_env[48];
+                        int ei = 0;
+                        guest_env[ei++] = "OSTYPE=darwin24";
+                        guest_env[ei++] = "COMAC=1";
+                        guest_env[ei++] = "TMPDIR=/tmp";
+                        guest_env[ei++] = env_home;
+                        guest_env[ei++] = env_user;
+                        for (int k = 0; k < extra_env_count && ei < 47; ++k) {
+                            guest_env[ei++] = extra_envs[k];
+                        }
+                        guest_env[ei] = NULL;
+
+                        exit_code = coxnu_exec_image(&host.kernel, &img,
+                                                     argc - argi, &argv[argi], guest_env);
+                        coxnu_macho_unload(&host.kernel, &img);
+                    }
+                }
+            }
+        }
+    } else {
+        fprintf(stderr, "[CoMac] Unknown command: %s\n", cmd);
+        exit_code = 1;
+    }
+
+    comac_host_shutdown(&host);
+    return exit_code;
+}

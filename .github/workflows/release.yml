@@ -1,0 +1,79 @@
+name: Build, Test & Release CoMac
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build x64 & x86 binaries + MASM Passage Switchers
+        shell: pwsh
+        run: .\build.ps1 -Arch both
+
+      - name: Run full x64 & x86 test suite
+        shell: pwsh
+        run: .\tests\run_tests.ps1
+
+      - name: Audit PE imports (zero extra runtime DLLs)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $inst = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $inst "VC\Auxiliary\Build\vcvars64.bat"
+          foreach ($exe in @("build\x64\comac.exe", "build\x86\comac.exe", "build\x64\mk_macho.exe", "build\x86\mk_macho.exe")) {
+            Write-Host "=== PE Imports: $exe ==="
+            $out = cmd /c "`"$vcvars`" >nul && dumpbin /nologo /dependents `"$exe`""
+            $out | Write-Host
+            if ($out -match "VCRUNTIME|MSVCP|ucrtbase|api-ms-win") {
+              throw "Unexpected dynamic CRT dependency in $exe!"
+            }
+          }
+
+      - name: Package Portable ZIPs, Unified Inno Setup Installer & SHA256SUMS
+        shell: pwsh
+        run: .\package-release.ps1
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: comac-release-artifacts
+          path: build/release/*
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $ver = $tag.TrimStart('v')
+          $rel = "build\release"
+          $notes = @"
+          ## CoMac $ver — Cooperative macOS/Darwin Runtime for Windows (x64 & x86)
+
+          ### Highlights in $ver
+          - **Standard Mach-O Dynamic Linking**: Added `LC_DYLD_INFO(_ONLY)` rebase/bind/weak/lazy bytecode, modern macOS 12+ `LC_DYLD_CHAINED_FIXUPS`, `LC_DYSYMTAB` indirect symbols, `LC_UNIXTHREAD`, `FAT_MAGIC_64`, `__mod_init_func` static initializers, and per-segment W^X `VirtualProtect`.
+          - **Ring-0 Driver & Passage Page Hardening**: Fixed 8-byte/switch stack leak, position-independent in-page Passage trampoline, Win64 `XMM6-XMM15` & guest register preservation, Admin-only `IoCreateDeviceSecure` ACL, refcounted VM lifetime (prevents UAF), `IRP_MJ_CLEANUP` auto-teardown, `IOCTL_COMAC_MAP_PASSAGE` & `IOCTL_COMAC_SUBMIT_EVENT`, and wired live driver VM lifecycle in `comac_backend.c`.
+          - **ABI, Syscall & Runtime Fixes**: Saved/restored `XMM6-XMM15` in x64 entry trampoline, non-returning `_exit` + `atexit`, VEH raw `syscall`/`int 0x80` trapping, overflow-safe QPC time + real Unix wall clock, CSPRNG `getentropy` (`RtlGenRandom`), 144-byte Darwin `stat64`, `mmap`/`munmap`, 75+ `libSystem` exports, interned ObjC selectors + instances + `NSString` + ARC.
+          - **Graphics, `cofs`, & CLI**: Genuine clean-room 8x8 ASCII bitmap font + alpha blending + rounded rects/circles in CoreGraphics, fixed GDI bitmap handle leak, UTF-16 `cofs` & `cowin`, DPI awareness, `COWIN_OP_SET_TITLE`/`RESIZE`, zero-dep PNG `--screenshot`, binary `Info.plist` (`bplist00`), `comac inspect`, and interactive `CoMacDemo.app`.
+          - **Installer & Packaging**: Fixed uninstall `PATH` cleanup in `CoMac.iss`, `vswhere.exe` auto-discovery, `mk_macho.exe` in both x64 & x86 ZIPs, and MinGW-w64 `Makefile`.
+          "@
+          gh release create $tag `
+            "$rel\CoMac-$ver-Setup.exe" `
+            "$rel\CoMac-$ver-win-x64-portable.zip" `
+            "$rel\CoMac-$ver-win-x86-portable.zip" `
+            "$rel\SHA256SUMS.txt" `
+            --title "CoMac $ver" `
+            --notes $notes

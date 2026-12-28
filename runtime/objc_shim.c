@@ -1,0 +1,287 @@
+/*
+ * Clean-Room Objective-C Runtime (libobjc.A.dylib) (v0.2.0)
+ *
+ * Enhancements in v0.2.0:
+ *   - True interned selectors (pointer equality sel1 == sel2 guaranteed!)
+ *   - Real object instances (isa pointer + refcount + magic tag)
+ *   - Superclass inheritance chain lookup
+ *   - Duplicate method replacement instead of appending duplicates
+ *   - Built-in NSObject (alloc/init/retain/release/class/respondsToSelector:)
+ *     and NSString (stringWithUTF8String:/UTF8String/length) + ARC helpers
+ */
+
+#include "darwin_runtime.h"
+#include <stdlib.h>
+#include <string.h>
+
+#define OBJC_MAX_CLASSES   64
+#define OBJC_MAX_METHODS   256
+#define OBJC_MAX_SELECTORS 256
+#define OBJC_INST_MAGIC    0x4F424A43u /* 'OBJC' */
+
+typedef struct objc_class_rec {
+    char   name[64];
+    cm_i32 super_idx; /* -1 for root class */
+} objc_class_rec_t;
+
+typedef struct objc_method_rec {
+    cm_u32 class_idx;
+    cm_SEL sel;
+    cm_IMP imp;
+} objc_method_rec_t;
+
+typedef struct objc_object_hdr {
+    cm_u32 magic;
+    cm_i32 refcount;
+    const objc_class_rec_t *isa;
+} objc_object_hdr_t;
+
+typedef struct ns_string_obj {
+    objc_object_hdr_t hdr;
+    cm_usize          len;
+    char              utf8[1];
+} ns_string_obj_t;
+
+static objc_class_rec_t  g_classes[OBJC_MAX_CLASSES];
+static cm_u32            g_class_count = 0;
+static objc_method_rec_t g_methods[OBJC_MAX_METHODS];
+static cm_u32            g_method_count = 0;
+static char              g_selectors[OBJC_MAX_SELECTORS][64];
+static cm_u32            g_selector_count = 0;
+
+static int is_class_ptr(cm_id obj) {
+    const objc_class_rec_t *c = (const objc_class_rec_t *)obj;
+    return (c >= &g_classes[0] && c < &g_classes[g_class_count]);
+}
+
+static int is_instance_ptr(cm_id obj) {
+    if (!obj || is_class_ptr(obj)) return 0;
+    const objc_object_hdr_t *h = (const objc_object_hdr_t *)obj;
+    return (h->magic == OBJC_INST_MAGIC && h->isa >= &g_classes[0] && h->isa < &g_classes[g_class_count]);
+}
+
+static cm_IMP lookup_method(cm_i32 cls_idx, cm_SEL sel) {
+    cm_SEL interned = cm_sel_registerName(sel);
+    while (cls_idx >= 0 && (cm_u32)cls_idx < g_class_count) {
+        for (cm_u32 i = 0; i < g_method_count; ++i) {
+            if (g_methods[i].class_idx == (cm_u32)cls_idx && g_methods[i].sel == interned) {
+                return g_methods[i].imp;
+            }
+        }
+        cls_idx = g_classes[cls_idx].super_idx;
+    }
+    return NULL;
+}
+
+/* Built-in NSObject IMPs */
+static cm_id imp_nsobject_alloc(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    if (!is_class_ptr(self)) return NULL;
+    const objc_class_rec_t *cls = (const objc_class_rec_t *)self;
+    return cm_objc_allocInstance(cls->name, 0);
+}
+
+static cm_id imp_nsobject_init(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return self;
+}
+
+static cm_id imp_nsobject_retain(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return cm_objc_retain(self);
+}
+
+static cm_id imp_nsobject_release(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_objc_release(self);
+    return NULL;
+}
+
+static cm_id imp_nsobject_class(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    if (is_class_ptr(self)) return self;
+    if (is_instance_ptr(self)) return (cm_id)((const objc_object_hdr_t *)self)->isa;
+    return NULL;
+}
+
+static cm_id imp_nsobject_respondsToSelector(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    const objc_class_rec_t *cls = NULL;
+    if (is_class_ptr(self)) cls = (const objc_class_rec_t *)self;
+    else if (is_instance_ptr(self)) cls = ((const objc_object_hdr_t *)self)->isa;
+    if (!cls || !a0) return (cm_id)0;
+    cm_i32 idx = (cm_i32)(cls - &g_classes[0]);
+    return (cm_id)(cm_usize)(lookup_method(idx, (cm_SEL)a0) != NULL ? 1 : 0);
+}
+
+/* Built-in NSString IMPs */
+static cm_id imp_nsstring_withUTF8(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    const char *s = (const char *)a0;
+    if (!s) s = "";
+    cm_usize len = strlen(s);
+    ns_string_obj_t *obj = (ns_string_obj_t *)cm_objc_allocInstance("NSString", sizeof(cm_usize) + len + 1);
+    if (!obj) return NULL;
+    obj->len = len;
+    memcpy(obj->utf8, s, len + 1);
+    return (cm_id)obj;
+}
+
+static cm_id imp_nsstring_utf8(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    if (!is_instance_ptr(self)) return NULL;
+    return (cm_id)((ns_string_obj_t *)self)->utf8;
+}
+
+static cm_id imp_nsstring_length(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    if (!is_instance_ptr(self)) return (cm_id)0;
+    return (cm_id)((ns_string_obj_t *)self)->len;
+}
+
+void objc_runtime_init(void) {
+    g_class_count = 0;
+    g_method_count = 0;
+    g_selector_count = 0;
+
+    cm_objc_registerClass("NSObject");
+    cm_objc_registerSubclass("NSString", "NSObject");
+    cm_objc_registerSubclass("NSApplication", "NSObject");
+    cm_objc_registerSubclass("NSWindow", "NSObject");
+    cm_objc_registerSubclass("NSView", "NSObject");
+    cm_objc_registerSubclass("NSButton", "NSView");
+
+    cm_objc_registerMethod("NSObject", "alloc", imp_nsobject_alloc);
+    cm_objc_registerMethod("NSObject", "init", imp_nsobject_init);
+    cm_objc_registerMethod("NSObject", "retain", imp_nsobject_retain);
+    cm_objc_registerMethod("NSObject", "release", imp_nsobject_release);
+    cm_objc_registerMethod("NSObject", "class", imp_nsobject_class);
+    cm_objc_registerMethod("NSObject", "respondsToSelector:", imp_nsobject_respondsToSelector);
+
+    cm_objc_registerMethod("NSString", "stringWithUTF8String:", imp_nsstring_withUTF8);
+    cm_objc_registerMethod("NSString", "UTF8String", imp_nsstring_utf8);
+    cm_objc_registerMethod("NSString", "length", imp_nsstring_length);
+}
+
+cm_SEL cm_sel_registerName(const char *name) {
+    if (!name) return NULL;
+    for (cm_u32 i = 0; i < g_selector_count; ++i) {
+        if (strcmp(g_selectors[i], name) == 0) {
+            return g_selectors[i];
+        }
+    }
+    if (g_selector_count >= OBJC_MAX_SELECTORS) return name;
+    strncpy(g_selectors[g_selector_count], name, 63);
+    g_selectors[g_selector_count][63] = '\0';
+    return g_selectors[g_selector_count++];
+}
+
+const char *cm_sel_getName(cm_SEL sel) {
+    return sel ? sel : "";
+}
+
+cm_i32 cm_objc_registerSubclass(const char *name, const char *super_name) {
+    if (!name) return CM_ERR_INVAL;
+    for (cm_u32 i = 0; i < g_class_count; ++i) {
+        if (strcmp(g_classes[i].name, name) == 0) return (cm_i32)i;
+    }
+    if (g_class_count >= OBJC_MAX_CLASSES) return CM_ERR_OVERFLOW;
+
+    cm_i32 super_idx = -1;
+    if (super_name) {
+        for (cm_u32 i = 0; i < g_class_count; ++i) {
+            if (strcmp(g_classes[i].name, super_name) == 0) {
+                super_idx = (cm_i32)i;
+                break;
+            }
+        }
+    }
+    strncpy(g_classes[g_class_count].name, name, 63);
+    g_classes[g_class_count].name[63] = '\0';
+    g_classes[g_class_count].super_idx = super_idx;
+    return (cm_i32)(g_class_count++);
+}
+
+cm_i32 cm_objc_registerClass(const char *name) {
+    return cm_objc_registerSubclass(name, NULL);
+}
+
+cm_id cm_objc_getClass(const char *name) {
+    if (!name) return NULL;
+    for (cm_u32 i = 0; i < g_class_count; ++i) {
+        if (strcmp(g_classes[i].name, name) == 0) {
+            return (cm_id)&g_classes[i];
+        }
+    }
+    return NULL;
+}
+
+cm_i32 cm_objc_registerMethod(const char *class_name, const char *sel_name, cm_IMP imp) {
+    if (!class_name || !sel_name || !imp) return CM_ERR_INVAL;
+    cm_i32 cls_idx = cm_objc_registerClass(class_name);
+    if (cls_idx < 0) return cls_idx;
+
+    cm_SEL sel = cm_sel_registerName(sel_name);
+    /* Replace existing registration if present */
+    for (cm_u32 i = 0; i < g_method_count; ++i) {
+        if (g_methods[i].class_idx == (cm_u32)cls_idx && g_methods[i].sel == sel) {
+            g_methods[i].imp = imp;
+            return CM_OK;
+        }
+    }
+    if (g_method_count >= OBJC_MAX_METHODS) return CM_ERR_OVERFLOW;
+    g_methods[g_method_count].class_idx = (cm_u32)cls_idx;
+    g_methods[g_method_count].sel = sel;
+    g_methods[g_method_count].imp = imp;
+    g_method_count++;
+    return CM_OK;
+}
+
+cm_id cm_objc_allocInstance(const char *class_name, cm_usize extra_bytes) {
+    cm_id cls = cm_objc_getClass(class_name);
+    if (!cls) return NULL;
+    objc_object_hdr_t *obj = (objc_object_hdr_t *)calloc(1, sizeof(objc_object_hdr_t) + extra_bytes);
+    if (!obj) return NULL;
+    obj->magic = OBJC_INST_MAGIC;
+    obj->refcount = 1;
+    obj->isa = (const objc_class_rec_t *)cls;
+    return (cm_id)obj;
+}
+
+cm_id cm_objc_retain(cm_id obj) {
+    if (is_instance_ptr(obj)) {
+        ((objc_object_hdr_t *)obj)->refcount++;
+    }
+    return obj;
+}
+
+void cm_objc_release(cm_id obj) {
+    if (is_instance_ptr(obj)) {
+        objc_object_hdr_t *h = (objc_object_hdr_t *)obj;
+        if (--h->refcount <= 0) {
+            h->magic = 0;
+            free(h);
+        }
+    }
+}
+
+cm_id cm_objc_autorelease(cm_id obj) { return obj; }
+void *cm_objc_autoreleasePoolPush(void) { return (void *)(cm_usize)1; }
+void  cm_objc_autoreleasePoolPop(void *pool) { (void)pool; }
+
+cm_id cm_objc_msgSend(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    if (!self || !sel) return NULL;
+    const objc_class_rec_t *cls = NULL;
+    if (is_class_ptr(self)) {
+        cls = (const objc_class_rec_t *)self;
+    } else if (is_instance_ptr(self)) {
+        cls = ((const objc_object_hdr_t *)self)->isa;
+    } else {
+        return NULL;
+    }
+
+    cm_i32 idx = (cm_i32)(cls - &g_classes[0]);
+    cm_IMP imp = lookup_method(idx, sel);
+    if (!imp) return NULL;
+    return imp(self, sel, a0, a1, a2, a3);
+}

@@ -1,0 +1,134 @@
+#ifndef COXNU_H
+#define COXNU_H
+
+#include "../include/comac_abi.h"
+#include "../include/comac_devices.h"
+#include "../include/comac_macho.h"
+#include "../include/comac_darwin_syscalls.h"
+#include <setjmp.h>
+
+#define COXNU_MAX_FDS          64
+#define COXNU_MAX_PORTS        64
+#define COXNU_MAX_DYLIBS       64
+#define COXNU_MAX_MMAPS        64
+#define COXNU_MAX_INIT_FUNCS   32
+#define COXNU_PORT_MSG_MAX     256
+
+/* Executable memory allocator & protection callbacks */
+typedef void *(*coxnu_alloc_exec_fn)(void *ctx, cm_usize size);
+typedef void  (*coxnu_free_exec_fn)(void *ctx, void *ptr, cm_usize size);
+typedef cm_i32 (*coxnu_protect_mem_fn)(void *ctx, void *ptr, cm_usize size, cm_u32 vm_prot);
+
+/* Dynamic symbol resolver callback (implemented by runtime/dyld_shim.c) */
+typedef void *(*coxnu_resolve_sym_fn)(void *ctx, const char *dylib_hint, const char *sym_name);
+
+typedef struct coxnu_mach_port {
+    cm_u32 in_use;
+    cm_u32 port_name;
+    cm_u32 msg_len;
+    cm_u8  msg_buf[COXNU_PORT_MSG_MAX];
+} coxnu_mach_port_t;
+
+typedef struct coxnu_fd_entry {
+    cm_u32 in_use;
+    cm_i32 host_fd;    /* -1 for virtual console / devnull / devzero / devurandom */
+    cm_u32 kind;       /* 0=console, 1=cofs, 2=devnull, 3=devzero, 4=devurandom */
+} coxnu_fd_entry_t;
+
+typedef struct coxnu_mmap_rec {
+    cm_u32   in_use;
+    void    *base;
+    cm_usize size;
+} coxnu_mmap_rec_t;
+
+typedef struct coxnu_image {
+    cm_u32    arch_bits;         /* 64 or 32 */
+    cm_u8    *mapped_base;
+    cm_usize  mapped_size;
+    cm_u64    vm_base;           /* Lowest mapped segment vmaddr */
+    cm_i64    aslr_slide;        /* (mapped_base - vm_base) */
+    void     *entry_point;       /* Resolved native entry pointer */
+    cm_u32    dylib_count;
+    char      dylibs[COXNU_MAX_DYLIBS][128];
+    cm_u32    bound_symbols;
+    cm_u32    rebased_ptrs;
+    cm_u32    init_func_count;
+    void     *init_funcs[COXNU_MAX_INIT_FUNCS];
+    char      exec_path[COMAC_MAX_PATH];
+} coxnu_image_t;
+
+typedef struct coxnu_kernel {
+    comac_hal_t          hal;
+    coxnu_alloc_exec_fn  alloc_exec;
+    coxnu_free_exec_fn   free_exec;
+    coxnu_protect_mem_fn protect_mem;
+    void                *mem_ctx;
+    coxnu_resolve_sym_fn resolve_sym;
+    void                *dyld_ctx;
+
+    cm_i32               pid;
+    cm_i32               ppid;
+    cm_u32               uid;
+    cm_u32               gid;
+    cm_u64               tsd_base;
+    cm_i32               exited;
+    cm_i32               exit_code;
+    cm_i32               exit_jmp_armed;
+    jmp_buf              exit_jmp;
+    cm_i32               last_errno;
+
+    coxnu_fd_entry_t     fds[COXNU_MAX_FDS];
+    coxnu_mach_port_t    ports[COXNU_MAX_PORTS];
+    coxnu_mmap_rec_t     mmaps[COXNU_MAX_MMAPS];
+    cm_u32               next_port_name;
+    const coxnu_image_t *active_image;
+} coxnu_kernel_t;
+
+/* Global active kernel pointer for guest syscalls & runtime shims */
+extern coxnu_kernel_t *g_coxnu;
+
+/* Core lifecycle */
+cm_i32 coxnu_init(coxnu_kernel_t *k, const comac_hal_t *hal,
+                  coxnu_alloc_exec_fn alloc_exec, coxnu_free_exec_fn free_exec,
+                  coxnu_protect_mem_fn protect_mem, void *mem_ctx,
+                  coxnu_resolve_sym_fn resolve_sym, void *dyld_ctx);
+void   coxnu_shutdown(coxnu_kernel_t *k);
+
+/* Darwin syscall dispatcher (BSD 0x2000000, Mach 0x1000000, machdep 0x3000000) */
+cm_i64 coxnu_syscall(coxnu_kernel_t *k, cm_u32 num,
+                     cm_u64 a0, cm_u64 a1, cm_u64 a2,
+                     cm_u64 a3, cm_u64 a4, cm_u64 a5);
+
+/* VFS helpers backed by cofs hypercalls */
+cm_i32 coxnu_vfs_open(coxnu_kernel_t *k, const char *path, cm_u32 flags, cm_u32 mode);
+cm_i32 coxnu_vfs_close(coxnu_kernel_t *k, cm_i32 fd);
+cm_i64 coxnu_vfs_read(coxnu_kernel_t *k, cm_i32 fd, void *buf, cm_u32 len);
+cm_i64 coxnu_vfs_write(coxnu_kernel_t *k, cm_i32 fd, const void *buf, cm_u32 len);
+cm_i64 coxnu_vfs_lseek(coxnu_kernel_t *k, cm_i32 fd, cm_i64 offset, cm_u32 whence);
+cm_i32 coxnu_vfs_stat(coxnu_kernel_t *k, const char *path, cofs_stat_t *st);
+cm_i32 coxnu_vfs_fstat(coxnu_kernel_t *k, cm_i32 fd, cofs_stat_t *st);
+cm_i32 coxnu_vfs_mkdir(coxnu_kernel_t *k, const char *path, cm_u32 mode);
+cm_i32 coxnu_vfs_rmdir(coxnu_kernel_t *k, const char *path);
+cm_i32 coxnu_vfs_unlink(coxnu_kernel_t *k, const char *path);
+cm_i32 coxnu_vfs_rename(coxnu_kernel_t *k, const char *oldpath, const char *newpath);
+cm_i32 coxnu_vfs_ftruncate(coxnu_kernel_t *k, cm_i32 fd, cm_i64 length);
+cm_i32 coxnu_vfs_getcwd(coxnu_kernel_t *k, char *buf, cm_u32 size);
+cm_i32 coxnu_vfs_chdir(coxnu_kernel_t *k, const char *path);
+cm_i32 coxnu_vfs_dup(coxnu_kernel_t *k, cm_i32 oldfd);
+cm_i32 coxnu_vfs_dup2(coxnu_kernel_t *k, cm_i32 oldfd, cm_i32 newfd);
+
+/* Mach-O & .app loader + inspector */
+cm_i32 coxnu_macho_load(coxnu_kernel_t *k, const cm_u8 *file_data, cm_usize file_size,
+                        coxnu_image_t *out_img);
+void   coxnu_macho_unload(coxnu_kernel_t *k, coxnu_image_t *img);
+cm_i32 coxnu_macho_inspect(const cm_u8 *file_data, cm_usize file_size, const char *label);
+
+/* Execute a loaded Mach-O image (runs __mod_init_func + LC_MAIN with Darwin ABI trampoline) */
+cm_i32 coxnu_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,
+                        int argc, char **argv, char **envp);
+
+/* Architecture-specific Darwin ABI entry trampoline (in runtime/sysv_thunk_*) */
+extern cm_i32 comac_enter_macho_main(void *entry, int argc, char **argv, char **envp, char **apple);
+extern void   comac_unwind_exit(cm_i32 code);
+
+#endif /* COXNU_H */
