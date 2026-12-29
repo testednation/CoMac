@@ -793,7 +793,85 @@ static int run_selftest(comac_host_t *host) {
     printf("  [PASS] SQLite3 (%s) + CoreData (%zu) + WKWebView ('%s') + NSUUID + CoreImage (Sepia) + Metal Compute CS5.0 (gpu=%zu, 0x%08X)\n",
            cm_sqlite3_libversion(), (size_t)cd_cnt, cm_objc_stringUTF8(wk_t), (size_t)cs_gpu, cs_res[0]);
 
-    printf("[CoMac] All 14 subsystem self-tests passed!\n");
+    /* 15. Extended Cocoa (NSTask, NSFileHandle, NSIndexSet, NSLock, NSTabView/NSOutlineView) + Live ARM64 Engine */
+    cm_id nt = cm_objc_msgSend(cm_objc_msgSend(cm_objc_getClass("NSTask"), cm_sel_registerName("alloc"), 0, 0, 0, 0),
+                               cm_sel_registerName("init"), 0, 0, 0, 0);
+    cm_objc_msgSend(nt, cm_sel_registerName("setLaunchPath:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"/bin/echo", 0, 0, 0), 0, 0, 0);
+    cm_id nt_args = cm_objc_msgSend(cm_objc_getClass("NSMutableArray"), cm_sel_registerName("array"), 0, 0, 0, 0);
+    cm_objc_msgSend(nt_args, cm_sel_registerName("addObject:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"CoMac09", 0, 0, 0), 0, 0, 0);
+    cm_objc_msgSend(nt, cm_sel_registerName("setArguments:"), (cm_usize)nt_args, 0, 0, 0);
+    cm_objc_msgSend(nt, cm_sel_registerName("launch"), 0, 0, 0, 0);
+    cm_objc_msgSend(nt, cm_sel_registerName("waitUntilExit"), 0, 0, 0, 0);
+    cm_isize nt_rc = (cm_isize)cm_objc_msgSend(nt, cm_sel_registerName("terminationStatus"), 0, 0, 0, 0);
+    cm_id nt_out = cm_objc_msgSend(nt, cm_sel_registerName("outputString"), 0, 0, 0, 0);
+    int nt_ok = (nt_rc == 0 && nt_out && strstr(cm_objc_stringUTF8(nt_out), "CoMac09") != NULL);
+
+    /* NSFileHandle write + read round-trip */
+    cm_id fh_path = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"/tmp/comac_fh_test.txt", 0, 0, 0);
+    cm_id fh_w = cm_objc_msgSend(cm_objc_getClass("NSFileHandle"), cm_sel_registerName("fileHandleForWritingAtPath:"), (cm_usize)fh_path, 0, 0, 0);
+    cm_id fh_d = cm_objc_msgSend(cm_objc_getClass("NSData"), cm_sel_registerName("dataWithBytes:length:"), (cm_usize)"CoMac09FH", 9, 0, 0);
+    cm_objc_msgSend(fh_w, cm_sel_registerName("writeData:"), (cm_usize)fh_d, 0, 0, 0);
+    cm_objc_msgSend(fh_w, cm_sel_registerName("closeFile"), 0, 0, 0, 0);
+    cm_id fh_r = cm_objc_msgSend(cm_objc_getClass("NSFileHandle"), cm_sel_registerName("fileHandleForReadingAtPath:"), (cm_usize)fh_path, 0, 0, 0);
+    cm_id fh_rd = cm_objc_msgSend(fh_r, cm_sel_registerName("readDataToEndOfFile"), 0, 0, 0, 0);
+    cm_objc_msgSend(fh_r, cm_sel_registerName("closeFile"), 0, 0, 0, 0);
+    const char *fh_bytes = fh_rd ? (const char *)cm_objc_msgSend(fh_rd, cm_sel_registerName("bytes"), 0, 0, 0, 0) : NULL;
+    cm_usize fh_len = fh_rd ? (cm_usize)cm_objc_msgSend(fh_rd, cm_sel_registerName("length"), 0, 0, 0, 0) : 0;
+    int fh_ok = (fh_bytes && fh_len == 9 && memcmp(fh_bytes, "CoMac09FH", 9) == 0);
+
+    /* NSIndexSet + NSLock + NSTabView/NSOutlineView */
+    cm_id iset = cm_objc_msgSend(cm_objc_getClass("NSMutableIndexSet"), cm_sel_registerName("indexSet"), 0, 0, 0, 0);
+    cm_objc_msgSend(iset, cm_sel_registerName("addIndex:"), 3, 0, 0, 0);
+    cm_objc_msgSend(iset, cm_sel_registerName("addIndex:"), 42, 0, 0, 0);
+    cm_usize iset_cnt = (cm_usize)cm_objc_msgSend(iset, cm_sel_registerName("count"), 0, 0, 0, 0);
+    cm_usize iset_has = (cm_usize)cm_objc_msgSend(iset, cm_sel_registerName("containsIndex:"), 42, 0, 0, 0);
+
+    cm_id lk = cm_objc_msgSend(cm_objc_msgSend(cm_objc_getClass("NSLock"), cm_sel_registerName("alloc"), 0, 0, 0, 0),
+                               cm_sel_registerName("init"), 0, 0, 0, 0);
+    cm_usize lk_ok = (cm_usize)cm_objc_msgSend(lk, cm_sel_registerName("tryLock"), 0, 0, 0, 0);
+    cm_objc_msgSend(lk, cm_sel_registerName("unlock"), 0, 0, 0, 0);
+
+    cm_id tabv = cm_objc_msgSend(cm_objc_msgSend(cm_objc_getClass("NSTabView"), cm_sel_registerName("alloc"), 0, 0, 0, 0),
+                                 cm_sel_registerName("init"), 0, 0, 0, 0);
+    cm_id ti1 = cm_objc_msgSend(cm_objc_msgSend(cm_objc_getClass("NSTabViewItem"), cm_sel_registerName("alloc"), 0, 0, 0, 0),
+                                cm_sel_registerName("initWithIdentifier:"), (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"tab1", 0, 0, 0), 0, 0, 0);
+    cm_id ti2 = cm_objc_msgSend(cm_objc_msgSend(cm_objc_getClass("NSTabViewItem"), cm_sel_registerName("alloc"), 0, 0, 0, 0),
+                                cm_sel_registerName("initWithIdentifier:"), (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"tab2", 0, 0, 0), 0, 0, 0);
+    cm_objc_msgSend(tabv, cm_sel_registerName("addTabViewItem:"), (cm_usize)ti1, 0, 0, 0);
+    cm_objc_msgSend(tabv, cm_sel_registerName("addTabViewItem:"), (cm_usize)ti2, 0, 0, 0);
+    cm_usize tv_cnt = (cm_usize)cm_objc_msgSend(tabv, cm_sel_registerName("numberOfTabViewItems"), 0, 0, 0, 0);
+
+    /* Live Apple Silicon (AArch64) CPU loop sum(1..10)=55 + Darwin SVC #0x80 getpid=1001 */
+    static const cm_u32 arm64_sum_code[7] = {
+        0xD2800001u, /* MOVZ x1, #0 */
+        0xB4000080u, /* CBZ  x0, +16 */
+        0x8B000021u, /* ADD  x1, x1, x0 */
+        0xF1000400u, /* SUBS x0, x0, #1 */
+        0x54FFFFC1u, /* B.NE -8 */
+        0xAA0103E0u, /* MOV  x0, x1 */
+        0xD65F03C0u  /* RET */
+    };
+    static const cm_u32 arm64_pid_code[3] = {
+        0xD2800290u, /* MOVZ x16, #20 (SYS_getpid) */
+        0xD4001001u, /* SVC  #0x80 */
+        0xD65F03C0u  /* RET */
+    };
+    cm_u64 arm_sum = coxnu_arm64_exec_code(&host->kernel, arm64_sum_code, 7, 10, 0, 0, 0);
+    cm_u64 arm_pid = coxnu_arm64_exec_code(&host->kernel, arm64_pid_code, 3, 0, 0, 0, 0);
+
+    if (!nt_ok || !fh_ok || iset_cnt != 2 || !iset_has || !lk_ok || tv_cnt != 2 ||
+        arm_sum != 55ull || arm_pid != (cm_u64)host->kernel.pid) {
+        fprintf(stderr, "[FAIL] v0.9.0 ExtendedCocoa/ARM64 failed (nt=%d fh=%d iset=%zu/%zu lk=%zu tv=%zu sum=%llu pid=%llu)\n",
+                nt_ok, fh_ok, (size_t)iset_cnt, (size_t)iset_has, (size_t)lk_ok, (size_t)tv_cnt,
+                (unsigned long long)arm_sum, (unsigned long long)arm_pid);
+        return 1;
+    }
+    printf("  [PASS] Extended Cocoa (NSTask, NSFileHandle, NSIndexSet=%zu, NSLock, NSTabView=%zu) + ARM64 Engine (sum=%llu, SVC pid=%llu)\n",
+           (size_t)iset_cnt, (size_t)tv_cnt, (unsigned long long)arm_sum, (unsigned long long)arm_pid);
+
+    printf("[CoMac] All 15 subsystem self-tests passed!\n");
     return 0;
 }
 

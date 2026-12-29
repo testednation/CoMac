@@ -366,40 +366,75 @@ typedef struct winmm_wavehdr {
     DWORD_PTR reserved;
 } winmm_wavehdr_t;
 
+typedef struct winmm_async_job {
+    cm_i16  *pcm;
+    DWORD    bytes;
+    cm_u32   rate;
+    cm_u16   ch;
+} winmm_async_job_t;
+
+static DWORD WINAPI winmm_play_thread(LPVOID param) {
+    winmm_async_job_t *job = (winmm_async_job_t *)param;
+    if (!job) return 0;
+    HMODULE hwinmm = LoadLibraryA("winmm.dll");
+    if (hwinmm) {
+        typedef UINT (WINAPI *pfn_waveOutOpen)(void **, UINT, const winmm_wavefmt_t *, DWORD_PTR, DWORD_PTR, DWORD);
+        typedef UINT (WINAPI *pfn_waveOutPrep)(void *, winmm_wavehdr_t *, UINT);
+        typedef UINT (WINAPI *pfn_waveOutWrite)(void *, winmm_wavehdr_t *, UINT);
+        typedef UINT (WINAPI *pfn_waveOutUnprep)(void *, winmm_wavehdr_t *, UINT);
+        typedef UINT (WINAPI *pfn_waveOutClose)(void *);
+        pfn_waveOutOpen   pOpen   = (pfn_waveOutOpen)(void *)GetProcAddress(hwinmm, "waveOutOpen");
+        pfn_waveOutPrep   pPrep   = (pfn_waveOutPrep)(void *)GetProcAddress(hwinmm, "waveOutPrepareHeader");
+        pfn_waveOutWrite  pWrite  = (pfn_waveOutWrite)(void *)GetProcAddress(hwinmm, "waveOutWrite");
+        pfn_waveOutUnprep pUnprep = (pfn_waveOutUnprep)(void *)GetProcAddress(hwinmm, "waveOutUnprepareHeader");
+        pfn_waveOutClose  pClose  = (pfn_waveOutClose)(void *)GetProcAddress(hwinmm, "waveOutClose");
+        if (pOpen && pPrep && pWrite && pUnprep && pClose) {
+            winmm_wavefmt_t wf;
+            memset(&wf, 0, sizeof(wf));
+            wf.wFormatTag = 1; /* WAVE_FORMAT_PCM */
+            wf.nChannels = job->ch;
+            wf.nSamplesPerSec = job->rate;
+            wf.wBitsPerSample = 16;
+            wf.nBlockAlign = (WORD)(job->ch * 2u);
+            wf.nAvgBytesPerSec = job->rate * wf.nBlockAlign;
+            void *hwo = NULL;
+            if (pOpen(&hwo, (UINT)-1, &wf, 0, 0, 0) == 0 && hwo) {
+                winmm_wavehdr_t hdr;
+                memset(&hdr, 0, sizeof(hdr));
+                hdr.lpData = (LPSTR)job->pcm;
+                hdr.dwBufferLength = job->bytes;
+                if (pPrep(hwo, &hdr, sizeof(hdr)) == 0) {
+                    if (pWrite(hwo, &hdr, sizeof(hdr)) == 0) {
+                        for (int ms = 0; ms < 4000 && !(hdr.dwFlags & 0x00000001u); ms += 10) {
+                            Sleep(10);
+                        }
+                    }
+                    pUnprep(hwo, &hdr, sizeof(hdr));
+                }
+                pClose(hwo);
+            }
+        }
+        FreeLibrary(hwinmm);
+    }
+    free(job->pcm);
+    free(job);
+    return 0;
+}
+
 static void winmm_play_pcm_nonblocking(const cm_i16 *pcm, cm_usize bytes, cm_u32 rate, cm_u16 ch) {
     if (cm_NSApp_IsHeadless() || !pcm || bytes == 0 || rate == 0 || ch == 0) return;
-    HMODULE hwinmm = LoadLibraryA("winmm.dll");
-    if (!hwinmm) return;
-    typedef UINT (WINAPI *pfn_waveOutOpen)(void **, UINT, const winmm_wavefmt_t *, DWORD_PTR, DWORD_PTR, DWORD);
-    typedef UINT (WINAPI *pfn_waveOutPrepareHeader)(void *, winmm_wavehdr_t *, UINT);
-    typedef UINT (WINAPI *pfn_waveOutWrite)(void *, winmm_wavehdr_t *, UINT);
-    typedef UINT (WINAPI *pfn_waveOutClose)(void *);
-    pfn_waveOutOpen pOpen = (pfn_waveOutOpen)(void *)GetProcAddress(hwinmm, "waveOutOpen");
-    pfn_waveOutPrepareHeader pPrep = (pfn_waveOutPrepareHeader)(void *)GetProcAddress(hwinmm, "waveOutPrepareHeader");
-    pfn_waveOutWrite pWrite = (pfn_waveOutWrite)(void *)GetProcAddress(hwinmm, "waveOutWrite");
-    pfn_waveOutClose pClose = (pfn_waveOutClose)(void *)GetProcAddress(hwinmm, "waveOutClose");
-    if (pOpen && pPrep && pWrite && pClose) {
-        winmm_wavefmt_t wf;
-        memset(&wf, 0, sizeof(wf));
-        wf.wFormatTag = 1;
-        wf.nChannels = ch;
-        wf.nSamplesPerSec = rate;
-        wf.wBitsPerSample = 16;
-        wf.nBlockAlign = (WORD)(ch * 2u);
-        wf.nAvgBytesPerSec = rate * wf.nBlockAlign;
-        void *hwo = NULL;
-        if (pOpen(&hwo, (UINT)-1, &wf, 0, 0, 0) == 0 && hwo) {
-            winmm_wavehdr_t hdr;
-            memset(&hdr, 0, sizeof(hdr));
-            hdr.lpData = (LPSTR)pcm;
-            hdr.dwBufferLength = (DWORD)(bytes > 65536u ? 65536u : bytes);
-            if (pPrep(hwo, &hdr, sizeof(hdr)) == 0) {
-                pWrite(hwo, &hdr, sizeof(hdr));
-            }
-            pClose(hwo);
-        }
-    }
-    FreeLibrary(hwinmm);
+    cm_usize copy_len = bytes > 512u * 1024u ? 512u * 1024u : bytes;
+    winmm_async_job_t *job = (winmm_async_job_t *)calloc(1, sizeof(winmm_async_job_t));
+    if (!job) return;
+    job->pcm = (cm_i16 *)malloc(copy_len);
+    if (!job->pcm) { free(job); return; }
+    memcpy(job->pcm, pcm, copy_len);
+    job->bytes = (DWORD)copy_len;
+    job->rate = rate;
+    job->ch = ch;
+    HANDLE th = CreateThread(NULL, 0, winmm_play_thread, job, 0, NULL);
+    if (th) CloseHandle(th);
+    else { free(job->pcm); free(job); }
 }
 
 /* ==================== 4. CoreAudio / AudioToolbox C API ==================== */
@@ -1025,15 +1060,159 @@ static cm_id imp_avaudio_alloc(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_u
     return cm_objc_allocInstance("AVAudioPlayer", sizeof(av_audio_player_data_t));
 }
 
-/* ==================== 7. AVAssetReader & Dynamic mfreadwrite.dll SourceReader ==================== */
+/* ==================== 7. AVAssetReader & Dynamic mfreadwrite.dll IMFSourceReader ==================== */
 
 typedef struct av_reader_data {
-    cm_id  asset;
-    cm_id  output;
-    cm_u32 frame_idx;
-    cm_u32 max_frames;
-    int    status; /* 0=unknown, 1=reading, 2=completed */
+    cm_id   asset;
+    cm_id   output;
+    cm_u32  frame_idx;
+    cm_u32  max_frames;
+    int     status; /* 0=unknown, 1=reading, 2=completed */
+    /* Live Windows Media Foundation IMFSourceReader handle (when decoding real video) */
+    HMODULE hmfplat;
+    HMODULE hmfread;
+    void  **mf_reader;
+    cm_u32  mf_w;
+    cm_u32  mf_h;
+    int     mf_active;
 } av_reader_data_t;
+
+static void mf_com_release(void **obj) {
+    if (obj && *obj) {
+        typedef ULONG (WINAPI *pfn_Rel)(void *);
+        void **vt = (void **)(*obj);
+        if (vt && vt[2]) ((pfn_Rel)vt[2])(obj);
+    }
+}
+
+static int mf_reader_try_open(av_reader_data_t *rd, const char *path) {
+    if (!rd || !path || !path[0]) return 0;
+    /* Only try Media Foundation on actual media file extensions, not WAV/PNG/BMP */
+    const char *dot = strrchr(path, '.');
+    if (!dot) return 0;
+    if (_stricmp(dot, ".mp4") != 0 && _stricmp(dot, ".mov") != 0 &&
+        _stricmp(dot, ".avi") != 0 && _stricmp(dot, ".wmv") != 0 &&
+        _stricmp(dot, ".mkv") != 0 && _stricmp(dot, ".m4v") != 0) {
+        return 0;
+    }
+
+    HMODULE hplat = LoadLibraryA("mfplat.dll");
+    HMODULE hread = LoadLibraryA("mfreadwrite.dll");
+    if (!hplat || !hread) {
+        if (hplat) FreeLibrary(hplat);
+        if (hread) FreeLibrary(hread);
+        return 0;
+    }
+
+    typedef HRESULT (WINAPI *pfn_MFStartup)(ULONG, DWORD);
+    typedef HRESULT (WINAPI *pfn_MFCreateMT)(void ***);
+    typedef HRESULT (WINAPI *pfn_MFCreateSR)(LPCWSTR, void *, void ***);
+    pfn_MFStartup  pStartup = (pfn_MFStartup)(void *)GetProcAddress(hplat, "MFStartup");
+    pfn_MFCreateMT pCreateMT = (pfn_MFCreateMT)(void *)GetProcAddress(hplat, "MFCreateMediaType");
+    pfn_MFCreateSR pCreateSR = (pfn_MFCreateSR)(void *)GetProcAddress(hread, "MFCreateSourceReaderFromURL");
+    if (!pStartup || !pCreateMT || !pCreateSR) {
+        FreeLibrary(hread); FreeLibrary(hplat);
+        return 0;
+    }
+
+    if (FAILED(pStartup(0x00020070u, 0))) {
+        FreeLibrary(hread); FreeLibrary(hplat);
+        return 0;
+    }
+
+    WCHAR wpath[MAX_PATH * 2];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2) <= 0) {
+        FreeLibrary(hread); FreeLibrary(hplat);
+        return 0;
+    }
+
+    void **sr = NULL;
+    if (FAILED(pCreateSR(wpath, NULL, &sr)) || !sr) {
+        FreeLibrary(hread); FreeLibrary(hplat);
+        return 0;
+    }
+
+    /* Request uncompressed RGB32 output on MF_SOURCE_READER_FIRST_VIDEO_STREAM (0xFFFFFFFC) */
+    static const GUID g_MT_MAJOR  = { 0x48eba18eu, 0xf8c9, 0x4687, { 0xbf,0x11,0x0a,0x74,0xc9,0xf9,0x6a,0x8f } };
+    static const GUID g_MT_SUB    = { 0xf7e34c9au, 0x42e8, 0x4714, { 0xb7,0x4b,0xcb,0x29,0xd7,0x2c,0x35,0xe5 } };
+    static const GUID g_MT_FSIZE  = { 0x1652c33du, 0xd6b2, 0x4012, { 0xb8,0x34,0x72,0x03,0x08,0x49,0xa3,0x7d } };
+    static const GUID g_VIDEO     = { 0x73646976u, 0x0000, 0x0010, { 0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71 } };
+    static const GUID g_RGB32     = { 0x00000016u, 0x0000, 0x0010, { 0x80,0x00,0x00,0xaa,0x00,0x38,0x9b,0x71 } };
+
+    void **mt = NULL;
+    if (SUCCEEDED(pCreateMT(&mt)) && mt) {
+        typedef HRESULT (WINAPI *pfn_SetGUID)(void *, const GUID *, const GUID *);
+        typedef HRESULT (WINAPI *pfn_SetCurMT)(void *, DWORD, DWORD *, void *);
+        typedef HRESULT (WINAPI *pfn_GetCurMT)(void *, DWORD, void ***);
+        typedef HRESULT (WINAPI *pfn_GetU64)(void *, const GUID *, UINT64 *);
+        void **mtvt = (void **)(*mt);
+        ((pfn_SetGUID)mtvt[24])(mt, &g_MT_MAJOR, &g_VIDEO);
+        ((pfn_SetGUID)mtvt[24])(mt, &g_MT_SUB,   &g_RGB32);
+        void **srvt = (void **)(*sr);
+        ((pfn_SetCurMT)srvt[7])(sr, 0xFFFFFFFCu, NULL, mt);
+        mf_com_release(mt);
+
+        void **cur_mt = NULL;
+        if (SUCCEEDED(((pfn_GetCurMT)srvt[6])(sr, 0xFFFFFFFCu, &cur_mt)) && cur_mt) {
+            UINT64 packed = 0;
+            void **cmvt = (void **)(*cur_mt);
+            if (SUCCEEDED(((pfn_GetU64)cmvt[8])(cur_mt, &g_MT_FSIZE, &packed)) && packed) {
+                rd->mf_w = (cm_u32)(packed >> 32);
+                rd->mf_h = (cm_u32)(packed & 0xFFFFFFFFu);
+            }
+            mf_com_release(cur_mt);
+        }
+    }
+
+    rd->hmfplat = hplat;
+    rd->hmfread = hread;
+    rd->mf_reader = sr;
+    if (rd->mf_w == 0 || rd->mf_w > 4096) rd->mf_w = 320;
+    if (rd->mf_h == 0 || rd->mf_h > 4096) rd->mf_h = 180;
+    rd->mf_active = 1;
+    return 1;
+}
+
+static void *mf_reader_read_frame(av_reader_data_t *rd, cm_i64 *out_pts_100ns) {
+    if (!rd || !rd->mf_active || !rd->mf_reader) return NULL;
+    typedef HRESULT (WINAPI *pfn_ReadSample)(void *, DWORD, DWORD, DWORD *, DWORD *, LONGLONG *, void ***);
+    typedef HRESULT (WINAPI *pfn_ToContig)(void *, void ***);
+    typedef HRESULT (WINAPI *pfn_Lock)(void *, BYTE **, DWORD *, DWORD *);
+    typedef HRESULT (WINAPI *pfn_Unlock)(void *);
+
+    void **srvt = (void **)(*rd->mf_reader);
+    DWORD stream_idx = 0, flags = 0;
+    LONGLONG ts = 0;
+    void **sample = NULL;
+    HRESULT hr = ((pfn_ReadSample)srvt[9])(rd->mf_reader, 0xFFFFFFFCu, 0, &stream_idx, &flags, &ts, &sample);
+    if (FAILED(hr) || (flags & 2u) || !sample) { /* MF_SOURCE_READERF_ENDOFSTREAM = 2 */
+        if (sample) mf_com_release(sample);
+        return NULL;
+    }
+
+    void *pb_out = NULL;
+    void **buf = NULL;
+    void **svt = (void **)(*sample);
+    if (SUCCEEDED(((pfn_ToContig)svt[41])(sample, &buf)) && buf) {
+        BYTE *raw = NULL;
+        DWORD max_len = 0, cur_len = 0;
+        void **bvt = (void **)(*buf);
+        if (SUCCEEDED(((pfn_Lock)bvt[3])(buf, &raw, &max_len, &cur_len)) && raw && cur_len >= rd->mf_w * rd->mf_h * 4u) {
+            if (cm_CVPixelBufferCreate(NULL, rd->mf_w, rd->mf_h, 0x42475241u, NULL, &pb_out) == 0 && pb_out) {
+                cv_pixel_buffer_t *pb = (cv_pixel_buffer_t *)pb_out;
+                memcpy(pb->pixels, raw, (cm_usize)rd->mf_w * rd->mf_h * 4u);
+                /* Ensure opaque alpha channel on X8R8G8B8 frames */
+                cm_usize np = (cm_usize)rd->mf_w * rd->mf_h;
+                for (cm_usize i = 0; i < np; ++i) pb->pixels[i] |= 0xFF000000u;
+            }
+            ((pfn_Unlock)bvt[4])(buf);
+        }
+        mf_com_release(buf);
+    }
+    mf_com_release(sample);
+    if (out_pts_100ns) *out_pts_100ns = (cm_i64)ts;
+    return pb_out;
+}
 
 int cm_av_source_reader_available(void) {
     HMODULE hmfr = LoadLibraryA("mfreadwrite.dll");
@@ -1063,7 +1242,13 @@ static cm_id imp_avreader_addOutput(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1,
 static cm_id imp_avreader_start(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
     av_reader_data_t *rd = (av_reader_data_t *)cm_objc_instancePayload(s);
-    if (rd) rd->status = 1;
+    if (rd) {
+        rd->status = 1;
+        if (rd->asset) {
+            av_asset_data_t *ad = (av_asset_data_t *)cm_objc_instancePayload(rd->asset);
+            if (ad && ad->path[0]) mf_reader_try_open(rd, ad->path);
+        }
+    }
     return (cm_id)1;
 }
 static cm_id imp_avreader_status(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -1083,6 +1268,20 @@ static cm_id imp_avtrackout_nextSample(cm_id s, cm_SEL c, cm_usize a0, cm_usize 
         if (rd) rd->status = 2;
         return NULL;
     }
+
+    /* Try live Windows Media Foundation IMFSourceReader video frame first */
+    if (rd->mf_active) {
+        cm_i64 pts100 = 0;
+        void *mf_pb = mf_reader_read_frame(rd, &pts100);
+        if (mf_pb) {
+            void *sbuf = NULL;
+            cm_CMSampleBufferCreate(NULL, mf_pb, 1, NULL, NULL, NULL, 1, 0, NULL, 0, NULL, &sbuf);
+            if (sbuf) ((cm_sample_buf_t *)sbuf)->pts = cm_CMTimeMake(pts100, 10000000);
+            rd->frame_idx++;
+            return (cm_id)sbuf;
+        }
+    }
+
     av_player_data_t tmp;
     memset(&tmp, 0, sizeof(tmp));
     tmp.asset = rd->asset;

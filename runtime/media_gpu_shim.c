@@ -1686,6 +1686,7 @@ int appkit_render_gpu_view(cg_context_t *cg, cm_id view_obj,
     if (appkit_render_swiftui_view(cg, view_obj, vx, vy, vw, vh)) return 1;
     if (appkit_render_av_view(cg, view_obj, vx, vy, vw, vh)) return 1;
     if (appkit_render_webkit_view(cg, view_obj, vx, vy, vw, vh)) return 1;
+    if (appkit_render_cocoa_extended_view(cg, view_obj, vx, vy, vw, vh)) return 1;
     int is_mtk = cm_objc_isKindOfClassName(view_obj, "MTKView");
     int is_ogl = cm_objc_isKindOfClassName(view_obj, "NSOpenGLView");
     if (!is_mtk && !is_ogl) return 0;

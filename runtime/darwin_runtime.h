@@ -47,6 +47,7 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
                  coxnu_free_exec_fn free_exec, void *mem_ctx);
 void   dyld_shutdown(dyld_state_t *ds);
 void  *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_name);
+void  *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym_name, int *out_is_data);
 
 /* Architecture-specific Win64 -> SysV guest callout (ObjC IMP / pthread / dispatch / qsort) */
 extern void *comac_call_sysv_imp3(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1, cm_usize a2);
@@ -728,5 +729,11 @@ int           cm_sqlite3_finalize(void *stmt);
 const char   *cm_sqlite3_column_text(void *stmt, int iCol);
 int           cm_sqlite3_column_int(void *stmt, int iCol);
 const char   *cm_sqlite3_libversion(void);
+
+/* ==================== Extended Cocoa / AppKit / Foundation (cocoa_extended_shim.c) ==================== */
+void         *cocoa_extended_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
+void          cocoa_extended_register_objc_classes(void);
+int           appkit_render_cocoa_extended_view(cg_context_t *cg, cm_id view_obj,
+                                                cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */

@@ -267,6 +267,37 @@ static void *resolve_sym_combined(coxnu_kernel_t *k, const char *dylib_hint, con
     return coxnu_dlsym(k, NULL, sym_name);
 }
 
+/* Resolve a symbol for either native x86_64/i386 or interpreted ARM64 images */
+static int resolve_sym_for_image(coxnu_kernel_t *k, coxnu_image_t *img,
+                                 const char *dylib_hint, const char *sym_name,
+                                 cm_i64 addend, cm_u64 *out_val) {
+    if (!k || !img || !sym_name || !out_val) return 0;
+    if (!img->is_arm64) {
+        void *p = resolve_sym_combined(k, dylib_hint, sym_name);
+        if (!p) return 0;
+        *out_val = (cm_u64)((cm_i64)(cm_usize)p + addend);
+        return 1;
+    }
+    /* ARM64 guest: use raw C host function pointers via sentinel stubs (no x64 SysV trampolines!) */
+    int is_data = 0;
+    void *raw = k->resolve_raw_sym ? k->resolve_raw_sym(k->dyld_ctx, dylib_hint, sym_name, &is_data) : NULL;
+    if (raw) {
+        if (is_data) {
+            *out_val = (cm_u64)((cm_i64)(cm_usize)raw + addend);
+        } else {
+            *out_val = coxnu_arm64_register_import(img, sym_name, raw, addend);
+        }
+        return (*out_val != 0);
+    }
+    /* Fallback: guest ARM64 dylib export */
+    void *gp = coxnu_dlsym(k, NULL, sym_name);
+    if (gp) {
+        *out_val = (cm_u64)((cm_i64)(cm_usize)gp + addend);
+        return 1;
+    }
+    return 0;
+}
+
 /* Execute LC_DYLD_INFO(_ONLY) bind / weak_bind / lazy_bind bytecode */
 static cm_i32 process_dyld_bind(coxnu_kernel_t *k, coxnu_image_t *img,
                                 const mapped_seg_info_t *segs, cm_u32 seg_count,
@@ -345,15 +376,15 @@ static cm_i32 process_dyld_bind(coxnu_kernel_t *k, coxnu_image_t *img,
                 const char *dylib_hint = (lib_ord > 0 && (cm_u32)(lib_ord - 1) < img->dylib_count)
                                              ? img->dylibs[lib_ord - 1]
                                              : NULL;
-                void *resolved = sym_name ? resolve_sym_combined(k, dylib_hint, sym_name) : NULL;
-                if (!resolved && !is_weak) {
+                cm_u64 val = 0;
+                int ok = sym_name ? resolve_sym_for_image(k, img, dylib_hint, sym_name, addend, &val) : 0;
+                if (!ok && !is_weak) {
                     fprintf(stderr, "[CoMac] Unresolved symbol: %s%s%s\n",
                             sym_name ? sym_name : "(null)",
                             dylib_hint ? " from " : "",
                             dylib_hint ? dylib_hint : "");
                     return CM_ERR_NOENT;
                 }
-                cm_u64 val = resolved ? (cm_u64)((cm_i64)(cm_usize)resolved + addend) : 0;
                 for (cm_u64 i = 0; i < count; ++i) {
                     cm_i32 rc = patch_ptr_slot(img, segs, seg_count, seg_idx, seg_off, val, is64);
                     if (rc != CM_OK) return rc;
@@ -369,7 +400,7 @@ static cm_i32 process_dyld_bind(coxnu_kernel_t *k, coxnu_image_t *img,
     return CM_OK;
 }
 
-/* Execute LC_DYLD_CHAINED_FIXUPS (modern macOS 12+ / Xcode format) */
+/* Execute LC_DYLD_CHAINED_FIXUPS (modern macOS 12+ / Xcode format, x86_64 & arm64/arm64e) */
 static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
                                      const mapped_seg_info_t *segs, cm_u32 seg_count,
                                      const cm_u8 *slice, cm_usize slice_size,
@@ -434,14 +465,25 @@ static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
                 cm_usize dst = segs[si].dst_off + (cm_usize)cur_off;
                 if (dst + ptr_sz > img->mapped_size) return CM_ERR_OVERFLOW;
 
-                if (sseg->pointer_format == DYLD_CHAINED_PTR_64 ||
-                    sseg->pointer_format == DYLD_CHAINED_PTR_64_OFFSET) {
+                cm_u16 pf = sseg->pointer_format;
+                if (pf == DYLD_CHAINED_PTR_64 || pf == DYLD_CHAINED_PTR_64_OFFSET ||
+                    pf == DYLD_CHAINED_PTR_ARM64E || pf == DYLD_CHAINED_PTR_ARM64E_USERLAND ||
+                    pf == DYLD_CHAINED_PTR_ARM64E_USERLAND24) {
                     cm_u64 raw = *(cm_u64 *)(img->mapped_base + dst);
-                    cm_u64 is_bind = (raw >> 63) & 1ull;
-                    cm_u64 next = (raw >> 51) & 0xFFFull;
+                    int is_arm64e_fmt = (pf == DYLD_CHAINED_PTR_ARM64E ||
+                                         pf == DYLD_CHAINED_PTR_ARM64E_USERLAND ||
+                                         pf == DYLD_CHAINED_PTR_ARM64E_USERLAND24);
+                    cm_u64 is_bind = is_arm64e_fmt ? ((raw >> 62) & 1ull) : ((raw >> 63) & 1ull);
+                    cm_u64 next    = is_arm64e_fmt ? ((raw >> 51) & 0x7FFull) : ((raw >> 51) & 0xFFFull);
+                    cm_u64 stride  = (pf == DYLD_CHAINED_PTR_ARM64E) ? 8ull : 4ull;
+
                     if (is_bind) {
-                        cm_u32 ordinal = (cm_u32)(raw & 0xFFFFFFu);
-                        cm_i64 inline_addend = (cm_i64)((cm_i8)((raw >> 24) & 0xFFu));
+                        cm_u32 ordinal = is_arm64e_fmt
+                                             ? ((pf == DYLD_CHAINED_PTR_ARM64E_USERLAND24)
+                                                    ? (cm_u32)(raw & 0xFFFFFFu)
+                                                    : (cm_u32)(raw & 0xFFFFu))
+                                             : (cm_u32)(raw & 0xFFFFFFu);
+                        cm_i64 inline_addend = is_arm64e_fmt ? 0 : (cm_i64)((cm_i8)((raw >> 24) & 0xFFu));
                         if (ordinal >= imp_cnt) return CM_ERR_BADFMT;
 
                         cm_u32 name_off = 0;
@@ -471,25 +513,31 @@ static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
                             return CM_ERR_BADFMT;
                         }
                         if (!strtab_is_nul_terminated(sym_pool, sym_pool_sz, name_off)) return CM_ERR_BADFMT;
-                        void *resolved = resolve_sym_combined(k, NULL, sym_pool + name_off);
-                        if (!resolved && !weak) {
+                        cm_u64 bound_val = 0;
+                        int ok = resolve_sym_for_image(k, img, NULL, sym_pool + name_off,
+                                                       inline_addend + imp_addend, &bound_val);
+                        if (!ok && !weak) {
                             fprintf(stderr, "[CoMac] Unresolved chained symbol: %s\n", sym_pool + name_off);
                             return CM_ERR_NOENT;
                         }
-                        *(cm_u64 *)(img->mapped_base + dst) =
-                            resolved ? (cm_u64)((cm_i64)(cm_usize)resolved + inline_addend + imp_addend) : 0;
+                        *(cm_u64 *)(img->mapped_base + dst) = ok ? bound_val : 0ull;
                         img->bound_symbols++;
                     } else {
-                        cm_u64 target = raw & 0xFFFFFFFFFull;
-                        cm_u64 val = (sseg->pointer_format == DYLD_CHAINED_PTR_64_OFFSET)
+                        cm_u64 target = is_arm64e_fmt
+                                            ? (((raw >> 63) & 1ull) ? (raw & 0xFFFFFFFFull) : (raw & 0x7FFFFFFFFFFull))
+                                            : (raw & 0xFFFFFFFFFull);
+                        cm_u64 val = (pf == DYLD_CHAINED_PTR_64_OFFSET ||
+                                      pf == DYLD_CHAINED_PTR_ARM64E_USERLAND ||
+                                      pf == DYLD_CHAINED_PTR_ARM64E_USERLAND24 ||
+                                      (is_arm64e_fmt && ((raw >> 63) & 1ull)))
                                          ? ((cm_u64)(cm_usize)img->mapped_base + target)
                                          : (cm_u64)((cm_i64)target + img->aslr_slide);
                         *(cm_u64 *)(img->mapped_base + dst) = val;
                         img->rebased_ptrs++;
                     }
                     if (next == 0) break;
-                    cur_off += next * 4u;
-                } else if (sseg->pointer_format == DYLD_CHAINED_PTR_32) {
+                    cur_off += next * stride;
+                } else if (pf == DYLD_CHAINED_PTR_32) {
                     cm_u32 raw = *(cm_u32 *)(img->mapped_base + dst);
                     cm_u32 is_bind = (raw >> 31) & 1u;
                     cm_u32 next = (raw >> 26) & 0x1Fu;
@@ -556,8 +604,8 @@ static cm_i32 bind_indirect_pointers(coxnu_kernel_t *k, const cm_u8 *slice, cm_u
         }
         if (!strtab_is_nul_terminated(strtab, symtab->strsize, strx)) return CM_ERR_BADFMT;
         const char *sym_name = strtab + strx;
-        void *resolved = resolve_sym_combined(k, NULL, sym_name);
-        if (!resolved) return CM_ERR_NOENT;
+        cm_u64 val = 0;
+        if (!resolve_sym_for_image(k, img, NULL, sym_name, 0, &val)) return CM_ERR_NOENT;
 
         cm_u64 slot_vm = sec_addr + (cm_u64)i * ptr_sz;
         if (slot_vm < img->vm_base) return CM_ERR_OVERFLOW;
@@ -565,9 +613,9 @@ static cm_i32 bind_indirect_pointers(coxnu_kernel_t *k, const cm_u8 *slice, cm_u
         if (rva + ptr_sz > img->mapped_size) return CM_ERR_OVERFLOW;
 
         if (is64) {
-            *(cm_u64 *)(img->mapped_base + rva) = (cm_u64)(cm_usize)resolved;
+            *(cm_u64 *)(img->mapped_base + rva) = val;
         } else {
-            *(cm_u32 *)(img->mapped_base + rva) = (cm_u32)(cm_usize)resolved;
+            *(cm_u32 *)(img->mapped_base + rva) = (cm_u32)val;
         }
         img->bound_symbols++;
     }
@@ -596,15 +644,15 @@ static cm_i32 bind_comac_imports(coxnu_kernel_t *k, const cm_u8 *slice, cm_usize
                           : ((const nlist_32_t *)(slice + symtab->symoff))[slots[i].sym_index].n_strx;
         if (!strtab_is_nul_terminated(strtab, symtab->strsize, strx)) return CM_ERR_BADFMT;
         const char *sym_name = strtab + strx;
-        void *resolved = resolve_sym_combined(k, NULL, sym_name);
-        if (!resolved) return CM_ERR_NOENT;
+        cm_u64 val = 0;
+        if (!resolve_sym_for_image(k, img, NULL, sym_name, 0, &val)) return CM_ERR_NOENT;
         if (slots[i].slot_rva > img->mapped_size || ptr_sz > img->mapped_size - slots[i].slot_rva) {
             return CM_ERR_OVERFLOW;
         }
         if (is64) {
-            *(cm_u64 *)(img->mapped_base + (cm_usize)slots[i].slot_rva) = (cm_u64)(cm_usize)resolved;
+            *(cm_u64 *)(img->mapped_base + (cm_usize)slots[i].slot_rva) = val;
         } else {
-            *(cm_u32 *)(img->mapped_base + (cm_usize)slots[i].slot_rva) = (cm_u32)(cm_usize)resolved;
+            *(cm_u32 *)(img->mapped_base + (cm_usize)slots[i].slot_rva) = (cm_u32)val;
         }
         img->bound_symbols++;
     }
@@ -692,13 +740,15 @@ static cm_i32 load_macho_common(coxnu_kernel_t *k, const cm_u8 *slice, cm_usize 
         cputype = h->cputype;
         filetype = h->filetype;
         ncmds = h->ncmds;
-        if (cputype != CPU_TYPE_X86_64) return CM_ERR_BADFMT;
+        if (cputype != CPU_TYPE_X86_64 && cputype != CPU_TYPE_ARM64) return CM_ERR_BADFMT;
+        img->is_arm64 = (cputype == CPU_TYPE_ARM64) ? 1u : 0u;
     } else {
         const mach_header_t *h = (const mach_header_t *)slice;
         cputype = h->cputype;
         filetype = h->filetype;
         ncmds = h->ncmds;
         if (cputype != CPU_TYPE_I386) return CM_ERR_BADFMT;
+        img->is_arm64 = 0u;
     }
     img->filetype = filetype;
 
@@ -1341,25 +1391,19 @@ cm_i32 coxnu_macho_load(coxnu_kernel_t *k, const cm_u8 *file_data, cm_usize file
         magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
         cm_i32 rc = select_fat_slice(file_data, file_size, host_cpu, &slice, &slice_size);
         if (rc != CM_OK) {
-            const cm_u8 *arm_slice = NULL; cm_usize arm_sz = 0;
-            if (select_fat_slice(file_data, file_size, CPU_TYPE_ARM64, &arm_slice, &arm_sz) == CM_OK) {
-                fprintf(stderr, "[CoMac] Apple Silicon (arm64) only Mach-O detected: no %s slice present.\n"
-                                "        Use `comac inspect` or `comac audit` to analyze arm64 slices, or supply a Universal/x86_64 binary.\n",
-                        host_cpu == CPU_TYPE_X86_64 ? "x86_64" : "i386");
-            }
-            return rc;
+            rc = select_fat_slice(file_data, file_size, CPU_TYPE_ARM64, &slice, &slice_size);
+            if (rc != CM_OK) return rc;
         }
         magic = *(const cm_u32 *)slice;
     }
 
+    if (magic == MH_MAGIC_64 && slice_size >= sizeof(mach_header_64_t) &&
+        ((const mach_header_64_t *)slice)->cputype == CPU_TYPE_ARM64) {
+        return load_macho_common(k, slice, slice_size, out_img, 1);
+    }
+
 #if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
     if (magic == MH_MAGIC_64) {
-        if (slice_size >= sizeof(mach_header_64_t) &&
-            ((const mach_header_64_t *)slice)->cputype == CPU_TYPE_ARM64) {
-            fprintf(stderr, "[CoMac] Apple Silicon (arm64) Mach-O binary cannot execute natively on x86_64 yet.\n"
-                            "        Use `comac inspect` or `comac audit` to analyze it, or provide a Universal/x86_64 binary.\n");
-            return CM_ERR_BADFMT;
-        }
         return load_macho_common(k, slice, slice_size, out_img, 1);
     }
     return CM_ERR_BADFMT;
@@ -1390,6 +1434,12 @@ void coxnu_macho_unload(coxnu_kernel_t *k, coxnu_image_t *img) {
         for (cm_u32 i = 0; i < img->sym_export_count; ++i) free(img->sym_exports[i].name);
         free(img->sym_exports);
         img->sym_exports = NULL;
+    }
+    if (img->arm64_imports) {
+        free(img->arm64_imports);
+        img->arm64_imports = NULL;
+        img->arm64_import_count = 0;
+        img->arm64_import_cap = 0;
     }
     if (img->mapped_base) {
         k->free_exec(k->mem_ctx, img->mapped_base, img->mapped_size);
@@ -1883,7 +1933,9 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
     printf("  Symbol coverage    : %u/%u resolved (%.1f%%) [CoMac shims=%u, Bundled dylibs=%u, Missing=%u]\n",
            by_shim + by_guest, total, pct, by_shim, by_guest, missing);
     if (st->has_arm64 && !st->has_x86_64 && !st->has_i386) {
-        printf("  Verdict            : APPLE SILICON ONLY (arm64%s — symbols audited; needs x86_64/Universal slice or ARM64 DBT to run)\n",
+        printf("  Verdict            : %s (Apple Silicon arm64%s via CoMac ARM64 engine)\n",
+               missing == 0 ? "READY TO RUN on CoMac" :
+               (pct >= 80.0 ? "NEARLY READY (small shim gap)" : "NEEDS ADDITIONAL FRAMEWORKS"),
                st->has_arm64e ? "e" : "");
     } else {
         printf("  Verdict            : %s%s\n",

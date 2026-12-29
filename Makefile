@@ -10,6 +10,7 @@ LDFLAGS := -static -static-libgcc -luser32 -lgdi32 -Wl,--nxcompat -Wl,--dynamicb
 CORE_SRCS := \
 	kernel/coxnu_main.c \
 	kernel/coxnu_macho.c \
+	kernel/coxnu_arm64.c \
 	kernel/coxnu_syscall.c \
 	kernel/coxnu_vfs.c \
 	runtime/dyld_shim.c \
@@ -30,6 +31,7 @@ CORE_SRCS := \
 	runtime/d3d11_metal_shim.c \
 	runtime/avfoundation_shim.c \
 	runtime/webkit_coredata_shim.c \
+	runtime/cocoa_extended_shim.c \
 	host/comac_backend.c \
 	host/comac_cofs.c \
 	host/comac_cowin.c \

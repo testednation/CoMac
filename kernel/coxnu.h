@@ -21,8 +21,18 @@ typedef void *(*coxnu_alloc_exec_fn)(void *ctx, cm_usize size);
 typedef void  (*coxnu_free_exec_fn)(void *ctx, void *ptr, cm_usize size);
 typedef cm_i32 (*coxnu_protect_mem_fn)(void *ctx, void *ptr, cm_usize size, cm_u32 vm_prot);
 
-/* Dynamic symbol resolver callback (implemented by runtime/dyld_shim.c) */
+/* Dynamic symbol resolver callbacks (implemented by runtime/dyld_shim.c) */
 typedef void *(*coxnu_resolve_sym_fn)(void *ctx, const char *dylib_hint, const char *sym_name);
+typedef void *(*coxnu_resolve_raw_sym_fn)(void *ctx, const char *dylib_hint, const char *sym_name, int *out_is_data);
+
+#define COXNU_ARM64_IMPORT_BASE   0xFFFF000000000000ull
+#define COXNU_ARM64_EXIT_SENTINEL 0xFFFF0000FFFF0000ull
+
+typedef struct coxnu_arm64_import {
+    char   name[160];
+    void  *host_fn;
+    cm_i64 addend;
+} coxnu_arm64_import_t;
 
 typedef struct coxnu_mach_port {
     cm_u32 in_use;
@@ -50,12 +60,13 @@ typedef struct coxnu_sym_export {
 
 typedef struct coxnu_image {
     cm_u32    arch_bits;         /* 64 or 32 */
+    cm_u32    is_arm64;          /* 1 if Apple Silicon AArch64 Mach-O */
     cm_u32    filetype;          /* MH_EXECUTE / MH_DYLIB / MH_BUNDLE */
     cm_u8    *mapped_base;
     cm_usize  mapped_size;
     cm_u64    vm_base;           /* Lowest mapped segment vmaddr */
     cm_i64    aslr_slide;        /* (mapped_base - vm_base) */
-    void     *entry_point;       /* Resolved native entry pointer (NULL for dylibs) */
+    void     *entry_point;       /* Resolved native/guest entry pointer (NULL for dylibs) */
     cm_u32    dylib_count;
     char      dylibs[COXNU_MAX_DYLIBS][192];
     cm_u32    rpath_count;
@@ -70,6 +81,10 @@ typedef struct coxnu_image {
     cm_usize            export_trie_sz;
     coxnu_sym_export_t *sym_exports;
     cm_u32              sym_export_count;
+    /* ARM64 import bridge table (maps sentinel PC -> raw CoMac host shim) */
+    coxnu_arm64_import_t *arm64_imports;
+    cm_u32                arm64_import_count;
+    cm_u32                arm64_import_cap;
     /* Mach-O Objective-C 2.0 metadata sections (mapped host addresses) */
     void     *objc_classlist;    cm_usize objc_classlist_sz;
     void     *objc_catlist;      cm_usize objc_catlist_sz;
@@ -85,14 +100,15 @@ typedef struct coxnu_image {
 typedef void (*coxnu_objc_init_fn)(coxnu_image_t *img);
 
 typedef struct coxnu_kernel {
-    comac_hal_t          hal;
-    coxnu_alloc_exec_fn  alloc_exec;
-    coxnu_free_exec_fn   free_exec;
-    coxnu_protect_mem_fn protect_mem;
-    void                *mem_ctx;
-    coxnu_resolve_sym_fn resolve_sym;
-    void                *dyld_ctx;
-    coxnu_objc_init_fn   objc_init;
+    comac_hal_t              hal;
+    coxnu_alloc_exec_fn      alloc_exec;
+    coxnu_free_exec_fn       free_exec;
+    coxnu_protect_mem_fn     protect_mem;
+    void                    *mem_ctx;
+    coxnu_resolve_sym_fn     resolve_sym;
+    coxnu_resolve_raw_sym_fn resolve_raw_sym;
+    void                    *dyld_ctx;
+    coxnu_objc_init_fn       objc_init;
 
     cm_i32               pid;
     cm_i32               ppid;
@@ -160,6 +176,13 @@ coxnu_image_t *coxnu_dlopen(coxnu_kernel_t *k, const char *dylib_spec, const cha
 void  *coxnu_dlsym(coxnu_kernel_t *k, const coxnu_image_t *img_or_null, const char *sym_name);
 cm_i32 coxnu_macho_inspect(const cm_u8 *file_data, cm_usize file_size, const char *label);
 cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path);
+
+/* Apple Silicon (ARM64 / AArch64) Mach-O execution engine (kernel/coxnu_arm64.c) */
+cm_u64 coxnu_arm64_register_import(coxnu_image_t *img, const char *sym_name, void *raw_host_fn, cm_i64 addend);
+cm_i32 coxnu_arm64_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,
+                              int argc, char **argv, char **envp, char **apple);
+cm_u64 coxnu_arm64_exec_code(coxnu_kernel_t *k, const cm_u32 *code, cm_usize insn_count,
+                             cm_u64 x0, cm_u64 x1, cm_u64 x2, cm_u64 x3);
 
 /* Execute a loaded Mach-O image (runs dependency & app __mod_init_func + LC_MAIN) */
 cm_i32 coxnu_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,

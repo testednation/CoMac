@@ -542,6 +542,7 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     media_gpu_register_objc_classes();
     avfoundation_register_objc_classes();
     webkit_coredata_register_objc_classes();
+    cocoa_extended_register_objc_classes();
     return CM_OK;
 }
 
@@ -739,6 +740,9 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
         sub_ptr = webkit_coredata_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
     }
     if (!sub_ptr) {
+        sub_ptr = cocoa_extended_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    }
+    if (!sub_ptr) {
         sub_ptr = avfoundation_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
         from_av = 1;
     }
@@ -759,5 +763,46 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
 #endif
     }
 
+    return NULL;
+}
+
+/* Raw symbol resolver (no x64 SysV trampoline wrapping) for the ARM64 execution engine */
+void *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym_name, int *out_is_data) {
+    (void)ctx; (void)dylib_hint;
+    if (out_is_data) *out_is_data = 0;
+    if (!sym_name) return NULL;
+
+    if (strncmp(sym_name, "_OBJC_CLASS_$_", 14) == 0) {
+        if (out_is_data) *out_is_data = 1;
+        return cm_objc_getClass(sym_name + 14);
+    }
+    if (strncmp(sym_name, "_OBJC_METACLASS_$_", 18) == 0) {
+        if (out_is_data) *out_is_data = 1;
+        return cm_objc_getClass(sym_name + 18);
+    }
+
+    for (cm_usize i = 0; i < CM_ARRAY_LEN(g_exports); ++i) {
+        if (strcmp(g_exports[i].name, sym_name) == 0) {
+            if (g_exports[i].kind == DYLD_KIND_DATA) {
+                if (out_is_data) *out_is_data = 1;
+                return g_exports[i].ptr;
+            }
+            if (g_exports[i].kind == DYLD_KIND_SNPRINTF) return (void *)darwin_snprintf;
+            return g_exports[i].ptr;
+        }
+    }
+
+    int sub_kind = 0;
+    const char *canon_name = NULL;
+    void *sub_ptr = swift_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    if (!sub_ptr) sub_ptr = swiftui_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    if (!sub_ptr) sub_ptr = network_security_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    if (!sub_ptr) sub_ptr = webkit_coredata_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    if (!sub_ptr) sub_ptr = cocoa_extended_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    if (!sub_ptr) sub_ptr = avfoundation_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    if (sub_ptr) {
+        if (out_is_data) *out_is_data = (sub_kind == 1) ? 1 : 0;
+        return sub_ptr;
+    }
     return NULL;
 }

@@ -79,6 +79,12 @@ cm_i32 coxnu_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,
 
     cm_i32 rc = 0;
     k->exit_jmp_armed = 1;
+    if (img->is_arm64) {
+        rc = coxnu_arm64_exec_image(k, img, argc, argv, envp, apple_vec);
+        k->exit_jmp_armed = 0;
+        k->active_image = NULL;
+        return k->exited ? k->exit_code : rc;
+    }
     /* Invoke __mod_init_func initializers of dependent guest dylibs first (bottom-up) */
     for (cm_u32 d = 0; d < k->loaded_image_count && !k->exited; ++d) {
         coxnu_image_t *dep = k->loaded_images[d];
