@@ -14,8 +14,9 @@ foreach ($Arch in @("x64", "x86")) {
     $Comac = Join-Path $Root "build\$Arch\comac.exe"
     Write-Host "`n=== 2. Testing CoMac ($Arch) ===" -ForegroundColor Cyan
 
+    $ExpectedVer = (Get-Content (Join-Path $Root "VERSION") -Raw).Trim()
     $verOut = & $Comac --version
-    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.8\.0") { throw "$Arch --version failed: $verOut" }
+    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch [regex]::Escape($ExpectedVer)) { throw "$Arch --version failed: $verOut" }
 
     & $Comac --sim --headless info
     if ($LASTEXITCODE -ne 0) { throw "$Arch info failed" }
