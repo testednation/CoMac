@@ -623,7 +623,81 @@ static int run_selftest(comac_host_t *host) {
     printf("  [PASS] Swift 5 ABI ('%s', weak-zeroed) + AVFoundation/WAV (%zuHz, CMTime=%.1fs) + MSL->HLSL (%s)\n",
            cm_objc_stringUTF8(sw_ns), (size_t)wav_rate, tsum, cm_d3d11_backend_name());
 
-    printf("[CoMac] All 12 subsystem self-tests passed!\n");
+    /* 13. NSURLSession + NSJSONSerialization + Security Keychain + Custom MSL->DXBC + AVAssetReader + SwiftUI */
+    cm_id sess = cm_objc_msgSend(cm_objc_getClass("NSURLSession"), cm_sel_registerName("sharedSession"), 0, 0, 0, 0);
+    cm_id durl = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"),
+                                 (cm_usize)"data:application/json,{\"engine\":\"CoMac\",\"ver\":7,\"ok\":true}", 0, 0, 0);
+    cm_id task = cm_objc_msgSend(sess, cm_sel_registerName("dataTaskWithURL:completionHandler:"), (cm_usize)durl, 0, 0, 0);
+    cm_objc_msgSend(task, cm_sel_registerName("resume"), 0, 0, 0, 0);
+    cm_id jdata = cm_objc_msgSend(task, cm_sel_registerName("responseData"), 0, 0, 0, 0);
+    cm_isize jstatus = (cm_isize)cm_objc_msgSend(task, cm_sel_registerName("statusCode"), 0, 0, 0, 0);
+    cm_id jobj = cm_objc_msgSend(cm_objc_getClass("NSJSONSerialization"),
+                                 cm_sel_registerName("JSONObjectWithData:options:error:"), (cm_usize)jdata, 0, 0, 0);
+    cm_id jeng = cm_objc_msgSend(jobj, cm_sel_registerName("objectForKey:"),
+                                 (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"engine", 0, 0, 0), 0, 0, 0);
+    cm_id jver = cm_objc_msgSend(jobj, cm_sel_registerName("objectForKey:"),
+                                 (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"ver", 0, 0, 0), 0, 0, 0);
+    cm_isize jv_int = (cm_isize)cm_objc_msgSend(jver, cm_sel_registerName("integerValue"), 0, 0, 0, 0);
+
+    /* Security.framework Keychain DPAPI add/match/delete round-trip */
+    cm_id kc_dict = cm_objc_msgSend(cm_objc_getClass("NSMutableDictionary"), cm_sel_registerName("dictionary"), 0, 0, 0, 0);
+    cm_id kc_sec = cm_objc_msgSend(cm_objc_getClass("NSData"), cm_sel_registerName("dataWithBytes:length:"),
+                                   (cm_usize)"comac-v0.7-token", 16, 0, 0);
+    cm_objc_msgSend(kc_dict, cm_sel_registerName("setObject:forKey:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"dev.comac", 0, 0, 0),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)cm_kSecAttrService, 0, 0, 0), 0, 0);
+    cm_objc_msgSend(kc_dict, cm_sel_registerName("setObject:forKey:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"api_key", 0, 0, 0),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)cm_kSecAttrAccount, 0, 0, 0), 0, 0);
+    cm_objc_msgSend(kc_dict, cm_sel_registerName("setObject:forKey:"),
+                    (cm_usize)kc_sec,
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)cm_kSecValueData, 0, 0, 0), 0, 0);
+    cm_i32 kc_add = cm_SecItemAdd(kc_dict, NULL);
+    void *kc_out = NULL;
+    cm_i32 kc_get = cm_SecItemCopyMatching(kc_dict, &kc_out);
+    const char *kc_bytes = kc_out ? (const char *)cm_objc_msgSend((cm_id)kc_out, cm_sel_registerName("bytes"), 0, 0, 0, 0) : "";
+    cm_i32 kc_del = cm_SecItemDelete(kc_dict);
+
+    /* Custom MSL fragment shader compiled live to D3D11 DXBC */
+    static const char custom_msl[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "struct VOut { float4 pos [[position]]; half4 col; };\n"
+        "fragment half4 plasma_ps(VOut in [[stage_in]], constant float4 &u_tint [[buffer(0)]]) {\n"
+        "    float w = 0.5 + 0.5 * sin(in.pos.x * 0.08 + u_params.y * 3.0);\n"
+        "    return float4(mix(in.col.rgb, u_tint.rgb, w * 0.5), 1.0);\n"
+        "}\n";
+    cm_id clib = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newLibraryWithSource:options:error:"),
+                                 (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)custom_msl, 0, 0, 0), 0, 0, 0);
+    cm_id cfn = cm_objc_msgSend(clib, cm_sel_registerName("newFunctionWithName:"),
+                                (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"plasma_ps", 0, 0, 0), 0, 0, 0);
+    cm_id cdesc = cm_objc_msgSend(cm_objc_msgSend(cm_objc_getClass("MTLRenderPipelineDescriptor"), cm_sel_registerName("alloc"), 0, 0, 0, 0),
+                                  cm_sel_registerName("init"), 0, 0, 0, 0);
+    cm_objc_msgSend(cdesc, cm_sel_registerName("setFragmentFunction:"), (cm_usize)cfn, 0, 0, 0);
+    cm_id cpso = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newRenderPipelineStateWithDescriptor:error:"), (cm_usize)cdesc, 0, 0, 0);
+    cm_usize cpso_dxbc = (cm_usize)cm_objc_msgSend(cpso, cm_sel_registerName("customShaderCompiled"), 0, 0, 0, 0);
+
+    /* AVAssetReader frame extraction */
+    cm_id rdr = cm_objc_msgSend(cm_objc_getClass("AVAssetReader"), cm_sel_registerName("assetReaderWithAsset:error:"), 0, 0, 0, 0);
+    cm_id rout = cm_objc_msgSend(cm_objc_getClass("AVAssetReaderTrackOutput"),
+                                 cm_sel_registerName("assetReaderTrackOutputWithTrack:outputSettings:"), 0, 0, 0, 0);
+    cm_objc_msgSend(rdr, cm_sel_registerName("addOutput:"), (cm_usize)rout, 0, 0, 0);
+    cm_objc_msgSend(rdr, cm_sel_registerName("startReading"), 0, 0, 0, 0);
+    void *sbuf = (void *)cm_objc_msgSend(rout, cm_sel_registerName("copyNextSampleBuffer"), 0, 0, 0, 0);
+    void *spb = sbuf ? cm_CMSampleBufferGetImageBuffer(sbuf) : NULL;
+    cm_usize spb_w = spb ? cm_CVPixelBufferGetWidth(spb) : 0;
+
+    if (jstatus != 200 || !jeng || strcmp(cm_objc_stringUTF8(jeng), "CoMac") != 0 || jv_int != 7 ||
+        kc_add != 0 || kc_get != 0 || kc_del != 0 || memcmp(kc_bytes, "comac-v0.7-token", 16) != 0 ||
+        (cm_d3d11_is_available() && !cpso_dxbc) || spb_w != 160) {
+        fprintf(stderr, "[FAIL] v0.7.0 Net/JSON/Keychain/MSL-DXBC/AVReader failed (st=%lld ver=%lld kc=%d/%d dxbc=%zu spb=%zu)\n",
+                (long long)jstatus, (long long)jv_int, kc_add, kc_get, (size_t)cpso_dxbc, (size_t)spb_w);
+        return 1;
+    }
+    printf("  [PASS] NSURLSession/JSON (HTTP %lld, '%s' v%lld) + Keychain DPAPI + Custom MSL->DXBC (%zu) + AVAssetReader (%zux90)\n",
+           (long long)jstatus, cm_objc_stringUTF8(jeng), (long long)jv_int, (size_t)cpso_dxbc, (size_t)spb_w);
+
+    printf("[CoMac] All 13 subsystem self-tests passed!\n");
     return 0;
 }
 

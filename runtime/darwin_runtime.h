@@ -674,8 +674,34 @@ cm_usize      cm_msl_to_hlsl(const char *msl_src, char *out_hlsl, cm_usize out_c
 int           cm_d3d11_init(void);
 int           cm_d3d11_is_available(void);
 const char   *cm_d3d11_backend_name(void);
+void         *cm_d3d11_compile_msl_pipeline(const char *msl_src, const char *vs_name, const char *ps_name,
+                                            int *out_custom_compiled);
+int           cm_d3d11_render_triangles_pso(cg_context_t *fb, cm_u32 clear_argb,
+                                            const float *verts, cm_usize vert_count,
+                                            const float uniform_tint[4], const float uniform_params[4],
+                                            void *custom_pso_ptr);
 int           cm_d3d11_render_triangles(cg_context_t *fb, cm_u32 clear_argb,
                                         const float *verts, cm_usize vert_count,
                                         const float uniform_tint[4], const float uniform_params[4]);
+int           cm_av_source_reader_available(void);
+
+/* ==================== SwiftUI, Combine & Swift Foundation (swiftui_shim.c) ==================== */
+void         *swiftui_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
+void          swiftui_register_objc_classes(void);
+int           appkit_render_swiftui_view(cg_context_t *cg, cm_id view_obj,
+                                         cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
+int           appkit_hit_test_swiftui_view(cm_id view_obj, cm_i32 click_x, cm_i32 click_y);
+
+/* ==================== Networking, Security/Keychain, JSON & Desktop Services ==================== */
+void         *network_security_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
+void          network_security_register_objc_classes(void);
+extern const char *cm_kSecAttrService;
+extern const char *cm_kSecAttrAccount;
+extern const char *cm_kSecValueData;
+cm_i32        cm_SecItemAdd(void *attrs_dict, void **result);
+cm_i32        cm_SecItemCopyMatching(void *query_dict, void **result);
+cm_i32        cm_SecItemDelete(void *query_dict);
+cm_i32        cm_SecRandomCopyBytes(void *rnd, cm_usize count, void *bytes);
+void         *cm_CMSampleBufferGetImageBuffer(void *sbuf);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */

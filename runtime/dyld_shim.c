@@ -532,6 +532,8 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     nib_register_objc_classes();
     cxx_blocks_register_objc_classes();
     swift_register_objc_classes();
+    swiftui_register_objc_classes();
+    network_security_register_objc_classes();
     quartzcore_register_objc_classes();
     appkit_register_objc_classes();
     appkit_drawing_register_objc_classes();
@@ -719,11 +721,17 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
         }
     }
 
-    /* Modular subsystem symbol tables: Swift 5 ABI & AVFoundation/CoreMedia/CoreVideo/CoreAudio */
+    /* Modular subsystem symbol tables: Swift 5, SwiftUI/Combine, Network/Security/AX, AVFoundation */
     int sub_kind = 0;
     const char *canon_name = NULL;
     void *sub_ptr = swift_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
     int from_av = 0;
+    if (!sub_ptr) {
+        sub_ptr = swiftui_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    }
+    if (!sub_ptr) {
+        sub_ptr = network_security_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    }
     if (!sub_ptr) {
         sub_ptr = avfoundation_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
         from_av = 1;

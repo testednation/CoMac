@@ -741,6 +741,8 @@ typedef struct mtl_pso_data {
     cm_id vertex_fn;
     cm_id fragment_fn;
     int   uses_d3d11;
+    int   custom_compiled;
+    void *d3d11_pso;
     char  label[64];
 } mtl_pso_data_t;
 
@@ -865,7 +867,19 @@ static cm_id imp_mtldev_newPSO(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_u
     if (pd) {
         if (desc) { pd->vertex_fn = desc->vertex_fn; pd->fragment_fn = desc->fragment_fn; }
         pd->uses_d3d11 = cm_d3d11_is_available();
-        snprintf(pd->label, sizeof(pd->label), "%s", cm_d3d11_backend_name());
+        if (pd->uses_d3d11 && pd->fragment_fn) {
+            mtl_fn_data_t *ffd = (mtl_fn_data_t *)cm_objc_instancePayload(pd->fragment_fn);
+            mtl_fn_data_t *vfd = pd->vertex_fn ? (mtl_fn_data_t *)cm_objc_instancePayload(pd->vertex_fn) : NULL;
+            mtl_lib_data_t *ld = (ffd && ffd->library) ? (mtl_lib_data_t *)cm_objc_instancePayload(ffd->library) : NULL;
+            if (ld && ld->msl_src && ffd->name[0]) {
+                pd->d3d11_pso = cm_d3d11_compile_msl_pipeline(ld->msl_src,
+                                                              vfd ? vfd->name : NULL,
+                                                              ffd->name,
+                                                              &pd->custom_compiled);
+            }
+        }
+        snprintf(pd->label, sizeof(pd->label), "%s%s",
+                 cm_d3d11_backend_name(), pd->custom_compiled ? " [Custom MSL->DXBC]" : "");
     }
     return pso;
 }
@@ -906,6 +920,11 @@ static cm_id imp_mtlpso_label(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_us
     (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
     mtl_pso_data_t *d = (mtl_pso_data_t *)cm_objc_instancePayload(s);
     return make_nsstr(d ? d->label : "");
+}
+static cm_id imp_mtlpso_customCompiled(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    mtl_pso_data_t *d = (mtl_pso_data_t *)cm_objc_instancePayload(s);
+    return (cm_id)(cm_usize)(d ? d->custom_compiled : 0);
 }
 static cm_id imp_mtldev_newBufLen(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)s; (void)c; (void)a1; (void)a2; (void)a3;
@@ -1044,11 +1063,17 @@ static cm_id imp_mtlenc_drawPrim(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm
     if (ed->vbuf_off + (vstart + vcnt) * sizeof(gpu_vertex_t) > bd->length) return NULL;
     const gpu_vertex_t *verts = (const gpu_vertex_t *)((const cm_u8 *)bd->bytes + ed->vbuf_off) + vstart;
 
-    /* Try real Direct3D 11 Hardware/WARP GPU backend first (only on first draw to preserve multi-draw clear) */
+    /* Try real Direct3D 11 Hardware/WARP GPU backend (with custom compiled guest MSL shader if bound!) */
+    void *custom_pso = NULL;
+    if (ed->pso) {
+        mtl_pso_data_t *pd = (mtl_pso_data_t *)cm_objc_instancePayload(ed->pso);
+        if (pd && pd->d3d11_pso) custom_pso = pd->d3d11_pso;
+    }
     if (!ed->did_draw &&
-        cm_d3d11_render_triangles(ed->fb, ed->clear_argb, (const float *)verts, vcnt,
-                                  ed->has_tint ? ed->uniform_tint : NULL,
-                                  ed->has_params ? ed->uniform_params : NULL)) {
+        cm_d3d11_render_triangles_pso(ed->fb, ed->clear_argb, (const float *)verts, vcnt,
+                                      ed->has_tint ? ed->uniform_tint : NULL,
+                                      ed->has_params ? ed->uniform_params : NULL,
+                                      custom_pso)) {
         ed->did_draw = 1;
         return NULL;
     }
@@ -1205,10 +1230,11 @@ const char *cm_glGetString(cm_u32 name) {
     return "";
 }
 
-/* Render MTKView, NSOpenGLView, or AVPlayerView into parent window's cg_context_t */
+/* Render MTKView, NSOpenGLView, AVPlayerView, or SwiftUI NSHostingView into parent window */
 int appkit_render_gpu_view(cg_context_t *cg, cm_id view_obj,
                            cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh) {
     if (!cg || !view_obj || vw <= 0 || vh <= 0) return 0;
+    if (appkit_render_swiftui_view(cg, view_obj, vx, vy, vw, vh)) return 1;
     if (appkit_render_av_view(cg, view_obj, vx, vy, vw, vh)) return 1;
     int is_mtk = cm_objc_isKindOfClassName(view_obj, "MTKView");
     int is_ogl = cm_objc_isKindOfClassName(view_obj, "NSOpenGLView");
@@ -1279,6 +1305,7 @@ void media_gpu_register_objc_classes(void) {
     cm_objc_registerMethod("MTLRenderPipelineDescriptor", "setVertexFunction:", imp_mtlpdesc_setVF);
     cm_objc_registerMethod("MTLRenderPipelineDescriptor", "setFragmentFunction:", imp_mtlpdesc_setFF);
     cm_objc_registerMethod("MTLRenderPipelineState", "label", imp_mtlpso_label);
+    cm_objc_registerMethod("MTLRenderPipelineState", "customShaderCompiled", imp_mtlpso_customCompiled);
 
     cm_objc_registerMethod("MTLBuffer", "contents", imp_mtlbuf_contents);
     cm_objc_registerMethod("MTLBuffer", "length", imp_mtlbuf_length);

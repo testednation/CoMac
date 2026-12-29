@@ -1025,10 +1025,88 @@ static cm_id imp_avaudio_alloc(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_u
     return cm_objc_allocInstance("AVAudioPlayer", sizeof(av_audio_player_data_t));
 }
 
+/* ==================== 7. AVAssetReader & Dynamic mfreadwrite.dll SourceReader ==================== */
+
+typedef struct av_reader_data {
+    cm_id  asset;
+    cm_id  output;
+    cm_u32 frame_idx;
+    cm_u32 max_frames;
+    int    status; /* 0=unknown, 1=reading, 2=completed */
+} av_reader_data_t;
+
+int cm_av_source_reader_available(void) {
+    HMODULE hmfr = LoadLibraryA("mfreadwrite.dll");
+    if (!hmfr) return 0;
+    void *fn = (void *)GetProcAddress(hmfr, "MFCreateSourceReaderFromURL");
+    FreeLibrary(hmfr);
+    return (fn != NULL) ? 1 : 0;
+}
+
+static cm_id imp_avreader_withAsset(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    cm_id r = cm_objc_allocInstance("AVAssetReader", sizeof(av_reader_data_t));
+    av_reader_data_t *rd = (av_reader_data_t *)cm_objc_instancePayload(r);
+    if (rd) { rd->asset = (cm_id)a0; rd->max_frames = 60; rd->status = 0; }
+    return r;
+}
+static cm_id imp_avreader_addOutput(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    av_reader_data_t *rd = (av_reader_data_t *)cm_objc_instancePayload(s);
+    if (rd) {
+        rd->output = (cm_id)a0;
+        cm_id *owner = (cm_id *)cm_objc_instancePayload((cm_id)a0);
+        if (owner) *owner = s;
+    }
+    return NULL;
+}
+static cm_id imp_avreader_start(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    av_reader_data_t *rd = (av_reader_data_t *)cm_objc_instancePayload(s);
+    if (rd) rd->status = 1;
+    return (cm_id)1;
+}
+static cm_id imp_avreader_status(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    av_reader_data_t *rd = (av_reader_data_t *)cm_objc_instancePayload(s);
+    return (cm_id)(cm_usize)(rd ? rd->status : 0);
+}
+static cm_id imp_avtrackout_make(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return cm_objc_allocInstance("AVAssetReaderTrackOutput", sizeof(cm_id));
+}
+static cm_id imp_avtrackout_nextSample(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_id *owner = (cm_id *)cm_objc_instancePayload(s);
+    av_reader_data_t *rd = (owner && *owner) ? (av_reader_data_t *)cm_objc_instancePayload(*owner) : NULL;
+    if (!rd || rd->status != 1 || rd->frame_idx >= rd->max_frames) {
+        if (rd) rd->status = 2;
+        return NULL;
+    }
+    av_player_data_t tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.asset = rd->asset;
+    tmp.frame_index = rd->frame_idx;
+    tmp.current_sec = (double)rd->frame_idx / 30.0;
+    tmp.duration_sec = (double)rd->max_frames / 30.0;
+    tmp.rate = 1.0f;
+    av_render_video_frame(&tmp, 160, 90);
+    void *sbuf = NULL;
+    cm_CMSampleBufferCreate(NULL, tmp.pb, 1, NULL, NULL, NULL, 1, 0, NULL, 0, NULL, &sbuf);
+    if (sbuf) {
+        cm_sample_buf_t *sb = (cm_sample_buf_t *)sbuf;
+        sb->pts = cm_CMTimeMake((cm_i64)rd->frame_idx, 30);
+    }
+    rd->frame_idx++;
+    return (cm_id)sbuf;
+}
+
 void avfoundation_register_objc_classes(void) {
     cm_objc_registerSubclass("AVAsset", "NSObject");
     cm_objc_registerSubclass("AVURLAsset", "AVAsset");
     cm_objc_registerSubclass("AVAssetTrack", "NSObject");
+    cm_objc_registerSubclass("AVAssetReader", "NSObject");
+    cm_objc_registerSubclass("AVAssetReaderTrackOutput", "NSObject");
     cm_objc_registerSubclass("AVPlayerItem", "NSObject");
     cm_objc_registerSubclass("AVPlayer", "NSObject");
     cm_objc_registerSubclass("AVPlayerLayer", "CALayer");
@@ -1044,6 +1122,13 @@ void avfoundation_register_objc_classes(void) {
     cm_objc_registerMethod("AVURLAsset", "assetWithURL:", imp_avasset_withURL);
     cm_objc_registerMethod("AVAsset", "isPlayable", imp_avasset_playable);
     cm_objc_registerMethod("AVAsset", "tracksWithMediaType:", imp_avasset_tracks);
+
+    cm_objc_registerMethod("AVAssetReader", "assetReaderWithAsset:error:", imp_avreader_withAsset);
+    cm_objc_registerMethod("AVAssetReader", "addOutput:", imp_avreader_addOutput);
+    cm_objc_registerMethod("AVAssetReader", "startReading", imp_avreader_start);
+    cm_objc_registerMethod("AVAssetReader", "status", imp_avreader_status);
+    cm_objc_registerMethod("AVAssetReaderTrackOutput", "assetReaderTrackOutputWithTrack:outputSettings:", imp_avtrackout_make);
+    cm_objc_registerMethod("AVAssetReaderTrackOutput", "copyNextSampleBuffer", imp_avtrackout_nextSample);
 
     cm_objc_registerMethod("AVPlayerItem", "playerItemWithAsset:", imp_avitem_withAsset);
     cm_objc_registerMethod("AVPlayerItem", "playerItemWithURL:", imp_avitem_withURL);

@@ -61,6 +61,7 @@ static void translate_msl_tokens(const char *src, char *dst, cm_usize cap) {
         { "uchar",            "uint",          1 },
         { "mix",              "lerp",          1 },
         { "fract",            "frac",          1 },
+        { "in",               "msl_in",        1 },
         { "constant ",        "",              0 },
         { "device ",          "",              0 },
         { "thread ",          "",              0 },
@@ -414,16 +415,153 @@ int cm_d3d11_is_available(void) {
     return cm_d3d11_init();
 }
 
+typedef struct cm_d3d11_custom_pso {
+    void **vs;
+    void **ps;
+    void **il;
+    int    has_custom_vs;
+    int    has_custom_ps;
+} cm_d3d11_custom_pso_t;
+
+/*
+ * Build a D3DCompile-ready HLSL SM 4.0 fragment shader from guest MSL source:
+ * - Translates MSL tokens & [[position]]/[[stage_in]]/[[color(0)]]
+ * - Adds : COLOR semantic to struct color fields
+ * - Strips extra cbuffer reference params (constant float4 &u_tint [[buffer(...)]])
+ *   since u_tint & u_params are bound globally via cbuffer CoMacUniforms : register(b0)
+ */
+static cm_usize build_compilable_hlsl_from_msl(const char *msl_src, char *out, cm_usize cap) {
+    if (!msl_src || !out || cap < 512) return 0;
+    cm_usize pos = 0;
+    out[0] = '\0';
+
+    append_str(out, cap, &pos,
+               "cbuffer CoMacUniforms : register(b0) {\n"
+               "    float4 u_tint;\n"
+               "    float4 u_params;\n"
+               "};\n"
+               "struct VS_IN { float3 pos : POSITION; float4 col : COLOR; };\n"
+               "struct CM_PS_IN { float4 pos : SV_Position; float4 col : COLOR; };\n"
+               "CM_PS_IN _comac_default_vs(VS_IN input) {\n"
+               "    CM_PS_IN o;\n"
+               "    float ang = u_params.x;\n"
+               "    float cs = cos(ang), sn = sin(ang);\n"
+               "    o.pos = float4(input.pos.x * cs - input.pos.y * sn, input.pos.x * sn + input.pos.y * cs, input.pos.z, 1.0);\n"
+               "    o.col = input.col;\n"
+               "    return o;\n"
+               "}\n\n");
+
+    const char *p = msl_src;
+    while (*p && pos + 128 < cap) {
+        const char *nl = strchr(p, '\n');
+        cm_usize len = nl ? (cm_usize)(nl - p) : strlen(p);
+        char line[512];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        p = nl ? (nl + 1) : (p + len);
+
+        const char *trim = line;
+        while (*trim == ' ' || *trim == '\t') trim++;
+        if (strncmp(trim, "#include <metal_", 16) == 0 ||
+            strncmp(trim, "using namespace metal", 21) == 0) continue;
+
+        char work[640];
+        if (strncmp(trim, "fragment ", 9) == 0) {
+            /* Rewrite signature to keep first [[stage_in]] param and drop extra buffer params */
+            const char *lp = strchr(trim + 9, '(');
+            const char *rp = lp ? strchr(lp, ')') : NULL;
+            const char *brace = rp ? strchr(rp, '{') : NULL;
+            if (lp && rp) {
+                char fn_head[128] = {0};
+                cm_usize hlen = (cm_usize)(lp - (trim + 9));
+                if (hlen >= sizeof(fn_head)) hlen = sizeof(fn_head) - 1;
+                memcpy(fn_head, trim + 9, hlen);
+                char first_param[128] = {0};
+                const char *comma = strchr(lp + 1, ',');
+                const char *pend = (comma && comma < rp) ? comma : rp;
+                cm_usize plen = (cm_usize)(pend - (lp + 1));
+                if (plen >= sizeof(first_param)) plen = sizeof(first_param) - 1;
+                memcpy(first_param, lp + 1, plen);
+                snprintf(work, sizeof(work), "%s(%s) : SV_Target %s", fn_head, first_param, brace ? brace : "");
+            } else {
+                snprintf(work, sizeof(work), "%s", trim + 9);
+            }
+        } else if (strncmp(trim, "vertex ", 7) == 0) {
+            /* Skip non-HLSL raw-pointer vertex shader; _comac_default_vs handles vertex transform */
+            continue;
+        } else {
+            snprintf(work, sizeof(work), "%s", line);
+        }
+
+        char xlat[768];
+        translate_msl_tokens(work, xlat, sizeof(xlat));
+        /* Add : COLOR semantic to struct color/col fields (works on both single-line & multi-line structs) */
+        if ((strstr(xlat, "float4 col;") || strstr(xlat, "float4 color;")) && !strstr(xlat, ": COLOR")) {
+            char *semi = strstr(xlat, "col;");
+            if (semi) {
+                char patched[768];
+                cm_usize pre = (cm_usize)(semi - xlat);
+                snprintf(patched, sizeof(patched), "%.*scol : COLOR;%s", (int)pre, xlat, semi + 4);
+                snprintf(xlat, sizeof(xlat), "%s", patched);
+            } else if ((semi = strstr(xlat, "color;")) != NULL) {
+                char patched[768];
+                cm_usize pre = (cm_usize)(semi - xlat);
+                snprintf(patched, sizeof(patched), "%.*scolor : COLOR;%s", (int)pre, xlat, semi + 6);
+                snprintf(xlat, sizeof(xlat), "%s", patched);
+            }
+        }
+        append_str(out, cap, &pos, xlat);
+        append_str(out, cap, &pos, "\n");
+    }
+    return pos;
+}
+
+void *cm_d3d11_compile_msl_pipeline(const char *msl_src, const char *vs_name, const char *ps_name,
+                                    int *out_custom_compiled) {
+    if (out_custom_compiled) *out_custom_compiled = 0;
+    (void)vs_name;
+    if (!msl_src || !ps_name || !ps_name[0] || !cm_d3d11_init()) return NULL;
+
+    cm_usize hcap = strlen(msl_src) * 2u + 1536u;
+    char *hlsl = (char *)malloc(hcap);
+    if (!hlsl) return NULL;
+    build_compilable_hlsl_from_msl(msl_src, hlsl, hcap);
+
+    void **vs = NULL, **ps = NULL, **il = NULL;
+    int ok = d3d11_compile_hlsl_pair(hlsl, "_comac_default_vs", ps_name, &vs, &ps, &il);
+    free(hlsl);
+    if (!ok) return NULL;
+
+    cm_d3d11_custom_pso_t *pso = (cm_d3d11_custom_pso_t *)calloc(1, sizeof(cm_d3d11_custom_pso_t));
+    if (!pso) {
+        com_release(vs); com_release(ps); com_release(il);
+        return NULL;
+    }
+    pso->vs = vs;
+    pso->ps = ps;
+    pso->il = il;
+    pso->has_custom_ps = 1;
+    if (out_custom_compiled) *out_custom_compiled = 1;
+    return pso;
+}
+
 /*
  * Render a triangle vertex array (packed float[7] = {x,y,z,r,g,b,a}) using real
  * Direct3D 11 offscreen RT + staging readback into CoMac's ARGB32 cg_context_t.
- * Returns 1 if rendered on D3D11, or 0 if caller should use software fallback.
+ * If custom_pso is provided and compiled from guest MSL, binds its custom DXBC shaders!
  */
-int cm_d3d11_render_triangles(cg_context_t *fb, cm_u32 clear_argb,
-                              const float *verts, cm_usize vert_count,
-                              const float uniform_tint[4], const float uniform_params[4]) {
+int cm_d3d11_render_triangles_pso(cg_context_t *fb, cm_u32 clear_argb,
+                                  const float *verts, cm_usize vert_count,
+                                  const float uniform_tint[4], const float uniform_params[4],
+                                  void *custom_pso_ptr) {
     if (!fb || !fb->pixels || !verts || vert_count < 3) return 0;
     if (!cm_d3d11_init()) return 0;
+
+    cm_d3d11_custom_pso_t *cpso = (cm_d3d11_custom_pso_t *)custom_pso_ptr;
+    void **use_vs = (cpso && cpso->vs) ? cpso->vs : g_d3d11.default_vs;
+    void **use_ps = (cpso && cpso->ps) ? cpso->ps : g_d3d11.default_ps;
+    void **use_il = (cpso && cpso->il) ? cpso->il : g_d3d11.default_il;
 
     void **dev = g_d3d11.device;
     void **ctx = g_d3d11.ctx;
@@ -513,7 +651,7 @@ int cm_d3d11_render_triangles(cg_context_t *fb, cm_u32 clear_argb,
         ((pfn_RSSetState)cvt[43])(ctx, g_d3d11.default_rs);
     }
     ((pfn_SetVP)cvt[44])(ctx, 1, &vp);
-    ((pfn_SetIL)cvt[17])(ctx, g_d3d11.default_il);
+    ((pfn_SetIL)cvt[17])(ctx, use_il);
 
     void *vb_arr[1] = { vbuf };
     UINT stride = 7u * sizeof(float), offset = 0;
@@ -523,8 +661,8 @@ int cm_d3d11_render_triangles(cg_context_t *fb, cm_u32 clear_argb,
     void *cb_arr[1] = { cbuf };
     ((pfn_SetCB)cvt[7])(ctx, 0, 1, cb_arr);
     ((pfn_SetCB)cvt[16])(ctx, 0, 1, cb_arr);
-    ((pfn_SetShader)cvt[11])(ctx, g_d3d11.default_vs, NULL, 0);
-    ((pfn_SetShader)cvt[9])(ctx, g_d3d11.default_ps, NULL, 0);
+    ((pfn_SetShader)cvt[11])(ctx, use_vs, NULL, 0);
+    ((pfn_SetShader)cvt[9])(ctx, use_ps, NULL, 0);
 
     ((pfn_Draw)cvt[13])(ctx, (UINT)vert_count, 0);
     ((pfn_CopyRes)cvt[47])(ctx, stg_tex, rt_tex);
@@ -557,4 +695,10 @@ fail:
     if (stg_tex) com_release(stg_tex);
     if (rt_tex)  com_release(rt_tex);
     return 0;
+}
+
+int cm_d3d11_render_triangles(cg_context_t *fb, cm_u32 clear_argb,
+                              const float *verts, cm_usize vert_count,
+                              const float uniform_tint[4], const float uniform_params[4]) {
+    return cm_d3d11_render_triangles_pso(fb, clear_argb, verts, vert_count, uniform_tint, uniform_params, NULL);
 }

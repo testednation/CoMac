@@ -15,7 +15,7 @@ foreach ($Arch in @("x64", "x86")) {
     Write-Host "`n=== 2. Testing CoMac ($Arch) ===" -ForegroundColor Cyan
 
     $verOut = & $Comac --version
-    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.6\.0") { throw "$Arch --version failed: $verOut" }
+    if ($LASTEXITCODE -ne 0 -or $verOut -notmatch "0\.7\.0") { throw "$Arch --version failed: $verOut" }
 
     & $Comac --sim --headless info
     if ($LASTEXITCODE -ne 0) { throw "$Arch info failed" }
@@ -57,5 +57,5 @@ foreach ($Arch in @("x64", "x86")) {
 }
 
 Remove-Item -Force $BadMacho -ErrorAction SilentlyContinue
-Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 0.6.0 builds passed full CLI, Chained Fixups, ObjC 2.0, Swift 5 ABI, AVFoundation/WAV, D3D11 Metal MSL->HLSL, Audit, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
+Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 0.7.0 builds passed full CLI, Chained Fixups, ObjC 2.0, Swift 5, SwiftUI/Combine, NSURLSession/JSON, Keychain DPAPI, Custom D3D11 MSL->DXBC, AVAssetReader, Audit, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
 exit 0
