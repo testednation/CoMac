@@ -27,10 +27,10 @@ typedef struct psc_swift_vwt {
     cm_u32   extraInhabitantCount;             /* +0x54 */
 } psc_swift_vwt_t;
 
-/* FullMetadata: VWT pointer sits at offset -8 before &words[0] (the metadata pointer itself!) */
+/* FullMetadata: VWT pointer sits immediately at -sizeof(void*) before &words[0] on both x64 and x86 */
 typedef struct psc_swift_meta {
     const psc_swift_vwt_t *vwt;
-    cm_u64                 words[7];
+    cm_usize               words[7];
 } psc_swift_meta_t;
 
 typedef struct psc_cxx_slot {
