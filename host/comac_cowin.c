@@ -11,6 +11,7 @@
  */
 
 #include "comac_host.h"
+#include "../runtime/darwin_runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,6 +26,8 @@ typedef struct cowin_slot {
     cm_u32 *pixels;
     cm_u32  width;
     cm_u32  height;
+    void   *dxgi_sc;
+    int     dxgi_attempted;
 } cowin_slot_t;
 
 static cowin_slot_t    g_wins[COMAC_MAX_WINDOWS];
@@ -217,6 +220,11 @@ static cowin_slot_t *find_slot_by_hwnd(HWND hwnd) {
 }
 
 static void release_surface(cowin_slot_t *s) {
+    if (s->dxgi_sc) {
+        cm_d3d11_swapchain_destroy(s->dxgi_sc);
+        s->dxgi_sc = NULL;
+    }
+    s->dxgi_attempted = 0;
     if (g_headless) {
         free(s->pixels);
         s->pixels = NULL;
@@ -510,18 +518,33 @@ cm_i64 comac_cowin_handle(cowin_req_t *req) {
         case COWIN_OP_PRESENT: {
             cowin_slot_t *s = find_slot_by_id(req->window_id);
             if (!s) { req->result = -1; return CM_ERR_NOENT; }
-            if (!g_headless && s->hwnd && s->mem_dc) {
-                cm_u32 dx = req->dirty_x;
-                cm_u32 dy = req->dirty_y;
-                cm_u32 dw = req->dirty_w ? req->dirty_w : s->width;
-                cm_u32 dh = req->dirty_h ? req->dirty_h : s->height;
-                if (dx < s->width && dy < s->height) {
-                    if (dx + dw > s->width)  dw = s->width - dx;
-                    if (dy + dh > s->height) dh = s->height - dy;
-                    HDC hdc = GetDC(s->hwnd);
-                    BitBlt(hdc, (int)dx, (int)dy, (int)dw, (int)dh,
-                           s->mem_dc, (int)dx, (int)dy, SRCCOPY);
-                    ReleaseDC(s->hwnd, hdc);
+            if (!g_headless && s->hwnd && s->pixels) {
+                int presented_dxgi = 0;
+                if (!s->dxgi_attempted) {
+                    s->dxgi_attempted = 1;
+                    if (cm_d3d11_swapchain_available()) {
+                        s->dxgi_sc = cm_d3d11_swapchain_create((void *)s->hwnd, s->width, s->height);
+                    }
+                }
+                if (s->dxgi_sc) {
+                    if (cm_d3d11_swapchain_present_pixels(s->dxgi_sc, s->pixels, s->width, s->height,
+                                                          s->width * 4u) == 0) {
+                        presented_dxgi = 1;
+                    }
+                }
+                if (!presented_dxgi && s->mem_dc) {
+                    cm_u32 dx = req->dirty_x;
+                    cm_u32 dy = req->dirty_y;
+                    cm_u32 dw = req->dirty_w ? req->dirty_w : s->width;
+                    cm_u32 dh = req->dirty_h ? req->dirty_h : s->height;
+                    if (dx < s->width && dy < s->height) {
+                        if (dx + dw > s->width)  dw = s->width - dx;
+                        if (dy + dh > s->height) dh = s->height - dy;
+                        HDC hdc = GetDC(s->hwnd);
+                        BitBlt(hdc, (int)dx, (int)dy, (int)dw, (int)dh,
+                               s->mem_dc, (int)dx, (int)dy, SRCCOPY);
+                        ReleaseDC(s->hwnd, hdc);
+                    }
                 }
             }
             if (g_auto_screenshot[0] != '\0' && s->pixels) {

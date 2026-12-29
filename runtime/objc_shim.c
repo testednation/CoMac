@@ -22,9 +22,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define OBJC_MAX_CLASSES      256
-#define OBJC_MAX_METHODS      2048
-#define OBJC_MAX_SELECTORS    2048
+#define OBJC_MAX_CLASSES      2048
+#define OBJC_MAX_METHODS      16384
+#define OBJC_MAX_SELECTORS    8192
 #define OBJC_INST_MAGIC       0x4F424A43u /* 'OBJC' */
 #define OBJC_GUEST_IVAR_MIN   256u        /* Minimum guest ivar area starting at obj+0 (includes isa) */
 
@@ -915,4 +915,25 @@ cm_id cm_objc_msgSendSuper2_sysv(objc_super_t *super_info, cm_SEL sel, cm_usize 
 cm_id cm_objc_msgSendSuper2(objc_super_t *super_info, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)a3;
     return cm_objc_msgSendSuper2_sysv(super_info, sel, a0, a1, a2, NULL);
+}
+
+void cm_objc_get_stats(cm_u32 *out_classes, cm_u32 *out_methods, cm_u32 *out_selectors) {
+    if (out_classes)   *out_classes   = g_class_count;
+    if (out_methods)   *out_methods   = g_method_count;
+    if (out_selectors) *out_selectors = g_selector_count;
+}
+
+cm_id cm_objc_findAppDelegateClass(void) {
+    cm_SEL did_finish = cm_sel_registerName("applicationDidFinishLaunching:");
+    for (cm_u32 i = 0; i < g_class_count; ++i) {
+        if (!g_classes[i].guest_class_ptr) continue;
+        /* Skip Swift-mangled classes (_TtC*) which require Swift metadata allocation */
+        if (strncmp(g_classes[i].name, "_Tt", 3) == 0) continue;
+        for (cm_u32 m = 0; m < g_method_count; ++m) {
+            if (g_methods[m].class_idx == i && g_methods[m].is_guest_imp && g_methods[m].sel == did_finish) {
+                return (cm_id)&g_classes[i];
+            }
+        }
+    }
+    return NULL;
 }

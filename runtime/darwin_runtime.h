@@ -25,7 +25,7 @@
  *                        NSProcessInfo, NSApplicationMain)
  */
 
-#define DYLD_MAX_TRAMPOLINES 1536
+#define DYLD_MAX_TRAMPOLINES 4096
 
 typedef struct dyld_cache_entry {
     const char *name;
@@ -289,6 +289,8 @@ const char *cm_objc_className(cm_id obj);
 int    cm_objc_isKindOfClassName(cm_id obj, const char *class_name);
 int    cm_objc_hasGuestMethod(cm_id obj, const char *sel_name);
 void   cm_objc_sendRect(cm_id obj, const char *sel_name, const double rect[4]);
+void   cm_objc_get_stats(cm_u32 *out_classes, cm_u32 *out_methods, cm_u32 *out_selectors);
+cm_id  cm_objc_findAppDelegateClass(void);
 int    cm_objc_isConstantString(cm_id obj);
 const char *cm_objc_stringUTF8(cm_id nsstr);
 const void *cm_objc_get_stack_args(void);
@@ -743,5 +745,9 @@ int           appkit_render_cocoa_extended_view(cg_context_t *cg, cm_id view_obj
 int           appkit_hit_test_cocoa_extended_view(cm_id view_obj, cm_i32 vx, cm_i32 vy,
                                                   cm_i32 vw, cm_i32 vh,
                                                   cm_i32 click_x, cm_i32 click_y);
+cm_u32        cocoa_extended_status_item_count(void);
+void          appkit_render_status_bar_strip(cg_context_t *cg, cm_u32 win_w, cm_u32 bar_h);
+void          appkit_render_view_subtree(cg_context_t *cg, cm_id view_obj,
+                                         cm_i32 parent_x, cm_i32 parent_y, cm_i32 parent_h);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */

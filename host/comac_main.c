@@ -904,7 +904,63 @@ static int run_selftest(comac_host_t *host) {
     printf("  [PASS] Interactive NSTabView/NSOutlineView (row=%lld) + ARM64 FP Callback (37.5+62.5=%llu) + DXGI SwapChain (%d)\n",
            (long long)ov_sel, (unsigned long long)arm_fp_res, dxgi_avail);
 
-    printf("[CoMac] All 16 subsystem self-tests passed!\n");
+    /* 17. NSStatusBar/NSStatusItem + ARM64 LSE Atomics (LDADDAL/CASAL) & FMA (FMADD) + High-Capacity ObjC (>256 classes) */
+    cm_id sb = cm_objc_msgSend(cm_objc_getClass("NSStatusBar"), cm_sel_registerName("systemStatusBar"), 0, 0, 0, 0);
+    cm_id si = cm_objc_msgSend(sb, cm_sel_registerName("statusItemWithLength:"), 0, 0, 0, 0);
+    cm_id sbtn = cm_objc_msgSend(si, cm_sel_registerName("button"), 0, 0, 0, 0);
+    cm_objc_msgSend(sbtn, cm_sel_registerName("setTitle:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"CoMac11", 0, 0, 0), 0, 0, 0);
+    cm_id si_title = cm_objc_msgSend(si, cm_sel_registerName("title"), 0, 0, 0, 0);
+    int sb_ok = (si && sbtn && si_title && strcmp(cm_objc_stringUTF8(si_title), "CoMac11") == 0 &&
+                 cocoa_extended_status_item_count() >= 1);
+
+    /* ARM64 LSE Atomics: LDADDAL x1, x2, [x0] (10+7=17, x2=10) then CASAL x3, x4, [x0] (17->42), return *x0 + x2 = 52 */
+    static const cm_u32 arm64_lse_code[5] = {
+        0xF8E10002u, /* LDADDAL x1, x2, [x0] */
+        0xC8E3FC04u, /* CASAL   x3, x4, [x0] */
+        0xF9400000u, /* LDR     x0, [x0]     */
+        0x8B020000u, /* ADD     x0, x0, x2   */
+        0xD65F03C0u  /* RET                  */
+    };
+    cm_u64 lse_cell = 10ull;
+    cm_u64 lse_res = coxnu_arm64_call_fn(&host->kernel, NULL, (void *)arm64_lse_code,
+                                         (cm_u64)(cm_usize)&lse_cell, 7ull, 0ull, 17ull, 42ull, 0ull, NULL, 0);
+
+    /* ARM64 Scalar FMA: FMADD d0, d0, d1, d2 (5.0 + 3.0 * 4.0 = 17.0) */
+    static const cm_u32 arm64_fma_code[3] = {
+        0x1F410800u, /* FMADD  d0, d0, d1, d2 */
+        0x9E780000u, /* FCVTZS x0, d0         */
+        0xD65F03C0u  /* RET                   */
+    };
+    double fma_args[3] = { 3.0, 4.0, 5.0 };
+    cm_u64 fma_res = coxnu_arm64_call_fn(&host->kernel, NULL, (void *)arm64_fma_code,
+                                         0, 0, 0, 0, 0, 0, fma_args, 3);
+
+    /* High-capacity ObjC class table (>256 classes without overflow, for large Universal apps like Rectangle.app) */
+    cm_u32 cls_before = 0, meth_before = 0, sel_before = 0;
+    cm_objc_get_stats(&cls_before, &meth_before, &sel_before);
+    cm_id ns_root = cm_objc_getClass("NSObject");
+    for (int ci = 0; ci < 60; ++ci) {
+        char cname[48];
+        snprintf(cname, sizeof(cname), "CoMacScaleProbe_%d", ci);
+        cm_id nc = cm_objc_allocateClassPair(ns_root, cname, 0);
+        if (nc) cm_objc_registerClassPair(nc);
+    }
+    cm_u32 cls_after = 0;
+    cm_objc_get_stats(&cls_after, NULL, NULL);
+    int scale_ok = (cls_after >= cls_before + 60 && cls_after > 256);
+
+    if (!sb_ok || lse_cell != 42ull || lse_res != 52ull || fma_res != 17ull || !scale_ok) {
+        fprintf(stderr, "[FAIL] v1.1.0 StatusBar/LSE/FMA/Scale failed (sb=%d cell=%llu lse=%llu fma=%llu cls=%u->%u)\n",
+                sb_ok, (unsigned long long)lse_cell, (unsigned long long)lse_res,
+                (unsigned long long)fma_res, cls_before, cls_after);
+        return 1;
+    }
+    printf("  [PASS] NSStatusBar ('%s') + ARM64 LSE Atomics (cell=%llu, sum=%llu) + FMADD (3*4+5=%llu) + ObjC Scale (%u classes)\n",
+           cm_objc_stringUTF8(si_title), (unsigned long long)lse_cell,
+           (unsigned long long)lse_res, (unsigned long long)fma_res, cls_after);
+
+    printf("[CoMac] All 17 subsystem self-tests passed!\n");
     return 0;
 }
 
@@ -915,14 +971,23 @@ static void print_usage(void) {
            "  comac [--sim|--driver] [--headless] selftest\n"
            "  comac inspect <mach-o-binary | MyApp.app>\n"
            "  comac audit   <mach-o-binary | MyApp.app>\n"
-           "  comac [--sim|--driver] [--headless] [--click X,Y ...] [--type TEXT] [--screenshot out.png] [--env K=V] run <binary|.app> [args...]\n"
+           "  comac [--sim|--driver] [--headless] [--trace] [--click X,Y ...] [--type TEXT] [--screenshot out.png] [--env K=V] run <binary|.app> [args...]\n"
            "  comac --version | --help\n",
            COMAC_VERSION_STR, COMAC_ABI_VERSION);
+}
+
+static double qpc_now_ms(void) {
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&cnt);
+    if (freq.QuadPart == 0) return 0.0;
+    return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
 }
 
 int main(int argc, char **argv) {
     comac_backend_mode_t mode = COMAC_BACKEND_AUTO;
     int headless = (getenv("COMAC_HEADLESS") != NULL) ? 1 : 0;
+    int trace_mode = 0;
     const char *screenshot_path = NULL;
     char *extra_envs[32];
     int extra_env_count = 0;
@@ -932,6 +997,7 @@ int main(int argc, char **argv) {
         if (strcmp(argv[argi], "--sim") == 0) mode = COMAC_BACKEND_SIM;
         else if (strcmp(argv[argi], "--driver") == 0) mode = COMAC_BACKEND_DRIVER;
         else if (strcmp(argv[argi], "--headless") == 0) headless = 1;
+        else if (strcmp(argv[argi], "--trace") == 0) trace_mode = 1;
         else if (strcmp(argv[argi], "--screenshot") == 0 && argi + 1 < argc) {
             screenshot_path = argv[++argi];
         } else if (strcmp(argv[argi], "--click") == 0 && argi + 1 < argc) {
@@ -1035,8 +1101,10 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "[CoMac] Failed to resolve .app bundle: %s\n", argv[argi]);
                 exit_code = 1;
             } else {
+                double t0 = qpc_now_ms();
                 coxnu_image_t img;
                 cm_i32 lrc = coxnu_macho_load_file(&host.kernel, exe_path, &img);
+                double t_load = qpc_now_ms() - t0;
                 if (lrc != CM_OK) {
                     fprintf(stderr, "[CoMac] Mach-O load failed (%d) for %s\n", lrc, exe_path);
                     exit_code = 1;
@@ -1065,8 +1133,39 @@ int main(int argc, char **argv) {
                     }
                     guest_env[ei] = NULL;
 
+                    coxnu_arm64_reset_stats();
+                    double t_exec0 = qpc_now_ms();
                     exit_code = coxnu_exec_image(&host.kernel, &img,
                                                  argc - argi, &argv[argi], guest_env);
+                    double t_exec = qpc_now_ms() - t_exec0;
+
+                    if (trace_mode) {
+                        cm_u32 oc = 0, om = 0, os = 0;
+                        cm_objc_get_stats(&oc, &om, &os);
+                        cm_u64 a_steps = 0, a_imps = 0;
+                        coxnu_arm64_get_stats(&a_steps, &a_imps);
+                        double mips = (t_exec > 0.001 && a_steps > 0) ? ((double)a_steps / (t_exec * 1000.0)) : 0.0;
+                        printf("[CoMac Trace] Summary for %s\n", exe_path);
+                        printf("  Arch / Exit     : %s (%u-bit) | exit=%d\n",
+                               img.is_arm64 ? "arm64 (Apple Silicon)" : (img.arch_bits == 64 ? "x86_64" : "i386"),
+                               img.arch_bits, exit_code);
+                        printf("  Timings         : load=%.2f ms | exec=%.2f ms | total=%.2f ms\n",
+                               t_load, t_exec, t_load + t_exec);
+                        printf("  Loader / Dyld   : dylibs=%u | guest_deps=%u | bound=%u | rebased=%u | inits=%u\n",
+                               img.dylib_count, img.loaded_dep_count, img.bound_symbols,
+                               img.rebased_ptrs, img.init_func_count);
+                        printf("  ObjC 2.0 Runtime: image_classes=%u | total_classes=%u | methods=%u | selectors=%u\n",
+                               img.objc_classes_loaded, oc, om, os);
+                        if (img.is_arm64 || a_steps > 0) {
+                            printf("  ARM64 Engine    : steps=%llu | import_calls=%llu | throughput=%.2f MIPS\n",
+                                   (unsigned long long)a_steps, (unsigned long long)a_imps, mips);
+                        }
+                        printf("  Host Subsystems : status_items=%u | dxgi_swapchain=%s | media_foundation=%s\n",
+                               cocoa_extended_status_item_count(),
+                               cm_d3d11_swapchain_available() ? "available" : "gdi-fallback",
+                               cm_av_source_reader_available() ? "available" : "builtin");
+                    }
+
                     coxnu_macho_unload(&host.kernel, &img);
                     coxnu_unload_all_dylibs(&host.kernel);
                 }

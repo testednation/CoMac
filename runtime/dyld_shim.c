@@ -523,7 +523,7 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     ds->alloc_exec = alloc_exec;
     ds->free_exec = free_exec;
     ds->mem_ctx = mem_ctx;
-    ds->trampoline_pool_size = CM_PAGE_SIZE * 48u; /* 192 KB = 1536 trampolines @ 128B */
+    ds->trampoline_pool_size = CM_PAGE_SIZE * 128u; /* 512 KB = 4096 trampolines @ 128B */
     ds->trampoline_pool = (cm_u8 *)alloc_exec(mem_ctx, ds->trampoline_pool_size);
     if (!ds->trampoline_pool) return CM_ERR_NOMEM;
 

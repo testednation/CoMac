@@ -424,7 +424,7 @@ static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
 
     /* Resolve import table indices into addresses */
     cm_u32 imp_cnt = hdr->imports_count;
-    if (imp_cnt > 4096) return CM_ERR_OVERFLOW;
+    if (imp_cnt > 16384) return CM_ERR_OVERFLOW;
 
     /* Walk starts_in_image */
     if (hdr->starts_offset + sizeof(dyld_chained_starts_in_image_t) > dsz) return CM_ERR_BADFMT;
@@ -452,11 +452,26 @@ static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
 
         for (cm_u32 pi = 0; pi < sseg->page_count; ++pi) {
             cm_u16 pstart = page_starts[pi];
-            if (pstart == DYLD_CHAINED_PTR_START_NONE || (pstart & DYLD_CHAINED_PTR_START_MULTI)) {
-                continue;
+            if (pstart == DYLD_CHAINED_PTR_START_NONE) continue;
+
+            /* Support both single-chain pages and DYLD_CHAINED_PTR_START_MULTI overflow chains */
+            cm_u16 chain_list[64];
+            cm_u32 chain_cnt = 0;
+            if (pstart & DYLD_CHAINED_PTR_START_MULTI) {
+                cm_u32 ovf_idx = (cm_u32)(pstart & ~DYLD_CHAINED_PTR_START_MULTI);
+                cm_u32 max_u16 = (dsz - (off + (cm_u32)sizeof(dyld_chained_starts_in_segment_t))) / 2u;
+                while (ovf_idx < max_u16 && chain_cnt < 64) {
+                    cm_u16 entry = page_starts[ovf_idx++];
+                    chain_list[chain_cnt++] = (cm_u16)(entry & ~DYLD_CHAINED_PTR_START_MULTI);
+                    if (entry & DYLD_CHAINED_PTR_START_MULTI) break; /* last overflow entry */
+                }
+            } else {
+                chain_list[chain_cnt++] = pstart;
             }
-            cm_u64 cur_off = (cm_u64)pi * page_sz + (cm_u64)pstart;
-            for (cm_u32 guard = 0; guard < 4096; ++guard) {
+
+            for (cm_u32 ci = 0; ci < chain_cnt; ++ci) {
+                cm_u64 cur_off = (cm_u64)pi * page_sz + (cm_u64)chain_list[ci];
+                for (cm_u32 guard = 0; guard < 16384; ++guard) {
                 if (!segs[si].mapped) break;
                 cm_usize ptr_sz = is64 ? 8u : 4u;
                 if (cur_off > segs[si].vmsize || ptr_sz > segs[si].vmsize - cur_off) {
@@ -568,6 +583,7 @@ static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
                     cur_off += next * 4u;
                 } else {
                     break;
+                }
                 }
             }
         }

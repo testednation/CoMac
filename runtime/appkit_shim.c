@@ -436,6 +436,11 @@ static void cocoa_render_view_tree(cg_context_t *cg, cm_id view_obj,
     }
 }
 
+void appkit_render_view_subtree(cg_context_t *cg, cm_id view_obj,
+                                cm_i32 parent_x, cm_i32 parent_y, cm_i32 parent_h) {
+    cocoa_render_view_tree(cg, view_obj, parent_x, parent_y, parent_h);
+}
+
 static void cocoa_render_window(cm_id win_obj) {
     cocoa_window_data_t *wd = (cocoa_window_data_t *)cm_objc_instancePayload(win_obj);
     if (!wd || !wd->native_win) return;
@@ -468,6 +473,10 @@ static void cocoa_render_window(cm_id win_obj) {
         cm_i32 tx = ((cm_i32)tw - tlen * 8) / 2;
         if (tx < 76) tx = 76;
         cm_CGContextDrawTextScaled(cg, tx, 13, wd->title, 0xFFE6E8ECu, 1);
+    }
+
+    if (cocoa_extended_status_item_count() > 0) {
+        appkit_render_status_bar_strip(cg, tw, COCOA_TITLEBAR_H);
     }
 
     if (wd->content_view) {
@@ -721,6 +730,18 @@ cm_i32 cm_NSApplicationMain(cm_i32 argc, const char **argv) {
     (void)argc; (void)argv;
     cm_id app = cm_objc_msgSend(cm_objc_getClass("NSApplication"),
                                 cm_sel_registerName("sharedApplication"), 0, 0, 0, 0);
+    cocoa_app_data_t *ad = (cocoa_app_data_t *)cm_objc_instancePayload(app);
+    if (ad && !ad->delegate) {
+        cm_id del_cls = cm_objc_findAppDelegateClass();
+        if (del_cls) {
+            cm_id del = cm_objc_msgSend(del_cls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+            del = cm_objc_msgSend(del, cm_sel_registerName("init"), 0, 0, 0, 0);
+            if (del) {
+                ad->delegate = del;
+                cm_objc_msgSend(del, cm_sel_registerName("applicationWillFinishLaunching:"), 0, 0, 0, 0);
+            }
+        }
+    }
     cm_objc_msgSend(app, cm_sel_registerName("run"), 0, 0, 0, 0);
     return 0;
 }

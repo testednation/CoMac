@@ -577,7 +577,9 @@ int appkit_render_cocoa_extended_view(cg_context_t *cg, cm_id view_obj,
             /* Render selected tab's child view inside content area */
             tab_item_data_t *sel_d = (tab_item_data_t *)cm_objc_instancePayload(r->items[r->selected]);
             if (sel_d && sel_d->view) {
-                appkit_render_gpu_view(cg, sel_d->view, vx + 8, vy + 38, vw - 16, vh - 46);
+                if (!appkit_render_gpu_view(cg, sel_d->view, vx + 8, vy + 38, vw - 16, vh - 46)) {
+                    appkit_render_view_subtree(cg, sel_d->view, vx + 8, vy + 38, vh - 46);
+                }
             }
         }
         cm_CGContextSetRGBStrokeColor(cg, 0x35, 0x40, 0x56, 0xFF);
@@ -1105,10 +1107,140 @@ void *cocoa_extended_shim_resolve_symbol(const char *sym_name, int *out_is_data,
     return NULL;
 }
 
+/* ==================== NSStatusBar / NSStatusItem / NSStatusBarButton (v1.1.0) ==================== */
+
+#define CX_MAX_STATUS_ITEMS 16
+
+typedef struct cx_status_item {
+    cm_id  item_obj;
+    cm_id  button_obj;
+    cm_id  menu_obj;
+    double length;
+    int    visible;
+    char   title[128];
+    char   tooltip[128];
+} cx_status_item_t;
+
+static cx_status_item_t g_status_items[CX_MAX_STATUS_ITEMS];
+static cm_u32           g_status_item_cnt = 0;
+
+static cx_status_item_t *find_status_item(cm_id obj) {
+    for (cm_u32 i = 0; i < g_status_item_cnt; ++i) {
+        if (g_status_items[i].item_obj == obj || g_status_items[i].button_obj == obj) {
+            return &g_status_items[i];
+        }
+    }
+    return NULL;
+}
+
+static cm_id imp_sb_statusItemWithLength(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_id item = cm_objc_allocInstance("NSStatusItem", 16);
+    cm_id btn  = cm_objc_allocInstance("NSStatusBarButton", 16);
+    if (g_status_item_cnt < CX_MAX_STATUS_ITEMS) {
+        cx_status_item_t *st = &g_status_items[g_status_item_cnt++];
+        memset(st, 0, sizeof(*st));
+        st->item_obj   = item;
+        st->button_obj = btn;
+        st->length     = cm_objc_get_fp_arg(0);
+        if (st->length == 0.0) st->length = -1.0; /* NSVariableStatusItemLength */
+        st->visible    = 1;
+        snprintf(st->title, sizeof(st->title), "App");
+    }
+    return item;
+}
+static cm_id imp_sb_removeStatusItem(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item((cm_id)a0);
+    if (st) st->visible = 0;
+    return NULL;
+}
+static cm_id imp_si_button(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    return st ? st->button_obj : NULL;
+}
+static cm_id imp_si_setTitle(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    if (st && a0) snprintf(st->title, sizeof(st->title), "%s", cm_objc_stringUTF8((cm_id)a0));
+    return NULL;
+}
+static cm_id imp_si_title(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    return cx_nsstr(st ? st->title : "");
+}
+static cm_id imp_si_setToolTip(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    if (st && a0) snprintf(st->tooltip, sizeof(st->tooltip), "%s", cm_objc_stringUTF8((cm_id)a0));
+    return NULL;
+}
+static cm_id imp_si_toolTip(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    return cx_nsstr(st ? st->tooltip : "");
+}
+static cm_id imp_si_setMenu(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    if (st) st->menu_obj = (cm_id)a0;
+    return NULL;
+}
+static cm_id imp_si_menu(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    return st ? st->menu_obj : NULL;
+}
+static cm_id imp_si_setVisible(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    if (st) st->visible = a0 ? 1 : 0;
+    return NULL;
+}
+static cm_id imp_si_isVisible(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cx_status_item_t *st = find_status_item(s);
+    return (cm_id)(cm_usize)(st && st->visible ? 1 : 0);
+}
+
+cm_u32 cocoa_extended_status_item_count(void) {
+    cm_u32 active = 0;
+    for (cm_u32 i = 0; i < g_status_item_cnt; ++i) {
+        if (g_status_items[i].visible) active++;
+    }
+    return active;
+}
+
+void appkit_render_status_bar_strip(cg_context_t *cg, cm_u32 win_w, cm_u32 bar_h) {
+    if (!cg || g_status_item_cnt == 0 || win_w < 220) return;
+    cm_i32 rx = (cm_i32)win_w - 10;
+    cm_i32 pill_h = (bar_h >= 24) ? 20 : (cm_i32)bar_h - 4;
+    cm_i32 py = ((cm_i32)bar_h - pill_h) / 2;
+    for (cm_i32 i = (cm_i32)g_status_item_cnt - 1; i >= 0; --i) {
+        if (!g_status_items[i].visible || !g_status_items[i].title[0]) continue;
+        cm_i32 tlen = (cm_i32)strlen(g_status_items[i].title);
+        cm_i32 pw = tlen * 8 + 18;
+        if (pw < 42) pw = 42;
+        if (rx - pw < 180) break;
+        cm_i32 px = rx - pw;
+        cm_CGContextSetRGBFillColor(cg, 0x1E, 0x26, 0x36, 0xFF);
+        cm_CGContextFillRoundedRect(cg, px, py, (cm_u32)pw, (cm_u32)pill_h, 6);
+        cm_CGContextSetRGBStrokeColor(cg, 0x3A, 0x5A, 0x8A, 0xFF);
+        cm_CGContextStrokeRoundedRect(cg, px, py, (cm_u32)pw, (cm_u32)pill_h, 6);
+        cm_CGContextSetRGBFillColor(cg, 0x30, 0xD1, 0x58, 0xFF);
+        cm_CGContextFillCircle(cg, px + 8, py + pill_h / 2, 3);
+        cm_CGContextDrawTextScaled(cg, px + 15, py + (pill_h - 8) / 2, g_status_items[i].title, 0xFFE6EDF3u, 1);
+        rx = px - 6;
+    }
+}
+
 void cocoa_extended_register_objc_classes(void) {
     g_tab_cnt = 0;
     g_outline_cnt = 0;
     g_split_cnt = 0;
+    g_status_item_cnt = 0;
 
     /* Foundation classes */
     cm_objc_registerSubclass("NSTask", "NSObject");
@@ -1167,6 +1299,8 @@ void cocoa_extended_register_objc_classes(void) {
     cm_objc_registerSubclass("NSWindowController", "NSObject");
     cm_objc_registerSubclass("NSPanel", "NSWindow");
     cm_objc_registerSubclass("NSStatusBar", "NSObject");
+    cm_objc_registerSubclass("NSStatusItem", "NSObject");
+    cm_objc_registerSubclass("NSStatusBarButton", "NSButton");
     cm_objc_registerSubclass("NSWorkspace", "NSObject");
     cm_objc_registerSubclass("NSRunningApplication", "NSObject");
     cm_objc_registerSubclass("NSAppearance", "NSObject");
@@ -1290,6 +1424,21 @@ void cocoa_extended_register_objc_classes(void) {
     cm_objc_registerMethod("NSWorkspace", "sharedWorkspace", imp_cx_shared);
     cm_objc_registerMethod("NSWorkspace", "runningApplications", imp_cx_emptyArr);
     cm_objc_registerMethod("NSStatusBar", "systemStatusBar", imp_cx_shared);
+    cm_objc_registerMethod("NSStatusBar", "statusItemWithLength:", imp_sb_statusItemWithLength);
+    cm_objc_registerMethod("NSStatusBar", "removeStatusItem:", imp_sb_removeStatusItem);
+    cm_objc_registerMethod("NSStatusItem", "button", imp_si_button);
+    cm_objc_registerMethod("NSStatusItem", "setTitle:", imp_si_setTitle);
+    cm_objc_registerMethod("NSStatusItem", "title", imp_si_title);
+    cm_objc_registerMethod("NSStatusItem", "setToolTip:", imp_si_setToolTip);
+    cm_objc_registerMethod("NSStatusItem", "toolTip", imp_si_toolTip);
+    cm_objc_registerMethod("NSStatusItem", "setMenu:", imp_si_setMenu);
+    cm_objc_registerMethod("NSStatusItem", "menu", imp_si_menu);
+    cm_objc_registerMethod("NSStatusItem", "setVisible:", imp_si_setVisible);
+    cm_objc_registerMethod("NSStatusItem", "isVisible", imp_si_isVisible);
+    cm_objc_registerMethod("NSStatusBarButton", "setTitle:", imp_si_setTitle);
+    cm_objc_registerMethod("NSStatusBarButton", "title", imp_si_title);
+    cm_objc_registerMethod("NSStatusBarButton", "setToolTip:", imp_si_setToolTip);
+    cm_objc_registerMethod("NSStatusBarButton", "toolTip", imp_si_toolTip);
     cm_objc_registerMethod("NSRunLoop", "mainRunLoop", imp_cx_shared);
     cm_objc_registerMethod("NSRunLoop", "currentRunLoop", imp_cx_shared);
     cm_objc_registerMethod("NSThread", "isMainThread", imp_cx_true);
