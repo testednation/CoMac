@@ -424,7 +424,7 @@ static cm_i32 process_chained_fixups(coxnu_kernel_t *k, coxnu_image_t *img,
 
     /* Resolve import table indices into addresses */
     cm_u32 imp_cnt = hdr->imports_count;
-    if (imp_cnt > 16384) return CM_ERR_OVERFLOW;
+    if (imp_cnt > 65536) return CM_ERR_OVERFLOW;
 
     /* Walk starts_in_image */
     if (hdr->starts_offset + sizeof(dyld_chained_starts_in_image_t) > dsz) return CM_ERR_BADFMT;
@@ -743,6 +743,20 @@ static void index_symtab_exports(coxnu_image_t *img, const cm_u8 *slice, cm_usiz
         }
     }
     img->sym_export_count = cnt;
+    if (cnt > 1) {
+        /* Sort exports for O(log N) binary search across large ProApps frameworks */
+        for (cm_u32 gap = cnt / 2u; gap > 0; gap /= 2u) {
+            for (cm_u32 i = gap; i < cnt; ++i) {
+                coxnu_sym_export_t tmp = img->sym_exports[i];
+                cm_u32 j = i;
+                while (j >= gap && strcmp(img->sym_exports[j - gap].name, tmp.name) > 0) {
+                    img->sym_exports[j] = img->sym_exports[j - gap];
+                    j -= gap;
+                }
+                img->sym_exports[j] = tmp;
+            }
+        }
+    }
 }
 
 static cm_i32 load_macho_common(coxnu_kernel_t *k, const cm_u8 *slice, cm_usize slice_size,
@@ -938,7 +952,7 @@ static cm_i32 load_macho_common(coxnu_kernel_t *k, const cm_u8 *slice, cm_usize 
     }
 
     cm_u64 span = max_vm - min_vm;
-    if (span > (256ull * 1024ull * 1024ull)) return CM_ERR_OVERFLOW;
+    if (span > (512ull * 1024ull * 1024ull)) return CM_ERR_OVERFLOW;
 
     cm_usize total_size = (cm_usize)CM_ALIGN_UP(span, CM_PAGE_SIZE);
     cm_u8 *base = (cm_u8 *)k->alloc_exec(k->mem_ctx, total_size);
@@ -1254,11 +1268,19 @@ static void *lookup_symbol_in_image(const coxnu_image_t *img, const char *sym_na
     if (img->export_trie && export_trie_lookup(img->export_trie, img->export_trie_sz, sym_name, &rva)) {
         if (rva < img->mapped_size) return (void *)(img->mapped_base + (cm_usize)rva);
     }
-    for (cm_u32 i = 0; i < img->sym_export_count; ++i) {
-        if (img->sym_exports[i].name && strcmp(img->sym_exports[i].name, sym_name) == 0) {
-            if (img->sym_exports[i].rva < img->mapped_size) {
-                return (void *)(img->mapped_base + (cm_usize)img->sym_exports[i].rva);
+    if (img->sym_export_count > 0 && img->sym_exports) {
+        cm_u32 lo = 0, hi = img->sym_export_count;
+        while (lo < hi) {
+            cm_u32 mid = lo + (hi - lo) / 2u;
+            int cmp = strcmp(img->sym_exports[mid].name, sym_name);
+            if (cmp == 0) {
+                if (img->sym_exports[mid].rva < img->mapped_size) {
+                    return (void *)(img->mapped_base + (cm_usize)img->sym_exports[mid].rva);
+                }
+                return NULL;
             }
+            if (cmp < 0) lo = mid + 1u;
+            else         hi = mid;
         }
     }
     return NULL;
@@ -1343,6 +1365,10 @@ static int resolve_dylib_host_path(coxnu_kernel_t *k, const char *spec, const ch
             if (file_exists_host(out)) return 1;
         }
         if (loader_dir[0]) {
+            snprintf(out, out_sz, "%s/Frameworks/%s", loader_dir, rest);
+            if (file_exists_host(out)) return 1;
+            snprintf(out, out_sz, "%s/../Frameworks/%s", loader_dir, rest);
+            if (file_exists_host(out)) return 1;
             snprintf(out, out_sz, "%s/%s", loader_dir, rest);
             if (file_exists_host(out)) return 1;
         }
@@ -1360,13 +1386,54 @@ static int resolve_dylib_host_path(coxnu_kernel_t *k, const char *spec, const ch
     return 0;
 }
 
+static void canonicalize_host_path(const char *in, char *out, cm_usize out_sz) {
+    char tmp[COMAC_MAX_PATH * 2];
+    cm_usize n = strlen(in);
+    if (n >= sizeof(tmp)) n = sizeof(tmp) - 1;
+    for (cm_usize i = 0; i < n; ++i) tmp[i] = (in[i] == '\\') ? '/' : in[i];
+    tmp[n] = '\0';
+
+    const char *segs[128];
+    cm_u32 sc = 0;
+    int abs_slash = (tmp[0] == '/');
+    char *p = tmp;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char *start = p;
+        while (*p && *p != '/') p++;
+        if (*p) *p++ = '\0';
+        if (strcmp(start, ".") == 0) continue;
+        if (strcmp(start, "..") == 0) {
+            if (sc > 0 && strcmp(segs[sc - 1], "..") != 0 &&
+                !(sc == 1 && segs[0][0] && segs[0][1] == ':')) {
+                sc--;
+            }
+            continue;
+        }
+        if (sc < 128) segs[sc++] = start;
+    }
+    cm_usize pos = 0;
+    if (abs_slash && pos + 1 < out_sz) out[pos++] = '/';
+    for (cm_u32 i = 0; i < sc; ++i) {
+        if (i > 0 && pos + 1 < out_sz) out[pos++] = '/';
+        cm_usize sl = strlen(segs[i]);
+        if (pos + sl >= out_sz) sl = (out_sz > pos + 1) ? (out_sz - pos - 1) : 0;
+        memcpy(out + pos, segs[i], sl);
+        pos += sl;
+    }
+    out[pos] = '\0';
+}
+
 coxnu_image_t *coxnu_dlopen(coxnu_kernel_t *k, const char *dylib_spec, const char *loader_path) {
     if (!k || !dylib_spec || !dylib_spec[0]) return NULL;
-    char host_path[COMAC_MAX_PATH * 2];
-    if (!resolve_dylib_host_path(k, dylib_spec, loader_path, host_path, sizeof(host_path))) {
+    char raw_path[COMAC_MAX_PATH * 2];
+    if (!resolve_dylib_host_path(k, dylib_spec, loader_path, raw_path, sizeof(raw_path))) {
         return NULL;
     }
-    /* Return already-loaded image if present (prevents duplicate loading & cycles) */
+    char host_path[COMAC_MAX_PATH * 2];
+    canonicalize_host_path(raw_path, host_path, sizeof(host_path));
+    /* Return already-loaded (or currently-loading) image to prevent duplicate loading & cycles */
     for (cm_u32 i = 0; i < k->loaded_image_count; ++i) {
         if (k->loaded_images[i] && strcmp(k->loaded_images[i]->exec_path, host_path) == 0) {
             return k->loaded_images[i];
@@ -1375,11 +1442,21 @@ coxnu_image_t *coxnu_dlopen(coxnu_kernel_t *k, const char *dylib_spec, const cha
     if (k->loaded_image_count >= COXNU_MAX_IMAGES) return NULL;
     coxnu_image_t *dep = (coxnu_image_t *)calloc(1, sizeof(coxnu_image_t));
     if (!dep) return NULL;
+    snprintf(dep->exec_path, sizeof(dep->exec_path), "%s", host_path);
+    k->loaded_images[k->loaded_image_count++] = dep;
     if (coxnu_macho_load_file(k, host_path, dep) != CM_OK) {
+        for (cm_u32 i = 0; i < k->loaded_image_count; ++i) {
+            if (k->loaded_images[i] == dep) {
+                for (cm_u32 j = i; j + 1u < k->loaded_image_count; ++j) {
+                    k->loaded_images[j] = k->loaded_images[j + 1u];
+                }
+                k->loaded_images[--k->loaded_image_count] = NULL;
+                break;
+            }
+        }
         free(dep);
         return NULL;
     }
-    k->loaded_images[k->loaded_image_count++] = dep;
     printf("[CoMac] Loaded guest dylib: %s (exports=%u, objc_classes=%u, bound=%u)\n",
            host_path, dep->sym_export_count, dep->objc_classes_loaded, dep->bound_symbols);
     return dep;
@@ -1653,14 +1730,111 @@ cm_i32 coxnu_macho_inspect(const cm_u8 *file_data, cm_usize file_size, const cha
 
 /* ==================== Recursive Real-Binary Dependency & Symbol Auditor ==================== */
 
-#define AUDIT_MAX_FILES   64
-#define AUDIT_MAX_SYMS    4096
-#define AUDIT_MAX_LIBS    128
+#define AUDIT_MAX_FILES   160
+#define AUDIT_MAX_LIBS    256
+
+typedef struct audit_strset {
+    char  **items;
+    cm_u32  count;
+    cm_u32  cap;
+    cm_i32 *ht;
+    cm_u32  ht_mask; /* power-of-two - 1 */
+} audit_strset_t;
+
+static cm_u32 audit_fnv1a(const char *s) {
+    cm_u32 h = 2166136261u;
+    while (*s) { h ^= (cm_u8)(*s++); h *= 16777619u; }
+    return h;
+}
+
+static int audit_set_init(audit_strset_t *set, cm_u32 max_items, cm_u32 ht_pow2) {
+    memset(set, 0, sizeof(*set));
+    set->items = (char **)calloc(max_items, sizeof(char *));
+    set->ht    = (cm_i32 *)malloc(ht_pow2 * sizeof(cm_i32));
+    if (!set->items || !set->ht) {
+        free(set->items); free(set->ht);
+        memset(set, 0, sizeof(*set));
+        return 0;
+    }
+    for (cm_u32 i = 0; i < ht_pow2; ++i) set->ht[i] = -1;
+    set->cap = max_items;
+    set->ht_mask = ht_pow2 - 1u;
+    return 1;
+}
+
+static void audit_set_free(audit_strset_t *set) {
+    if (!set) return;
+    for (cm_u32 i = 0; i < set->count; ++i) free(set->items[i]);
+    free(set->items);
+    free(set->ht);
+    memset(set, 0, sizeof(*set));
+}
+
+static int audit_set_contains(const audit_strset_t *set, const char *s) {
+    if (!set || !set->ht || !s || !s[0]) return 0;
+    cm_u32 slot = audit_fnv1a(s) & set->ht_mask;
+    for (;;) {
+        cm_i32 idx = set->ht[slot];
+        if (idx < 0) return 0;
+        if (strcmp(set->items[idx], s) == 0) return 1;
+        slot = (slot + 1u) & set->ht_mask;
+    }
+}
+
+static void audit_set_add(audit_strset_t *set, const char *s) {
+    if (!set || !set->ht || !s || !s[0] || set->count >= set->cap) return;
+    cm_u32 slot = audit_fnv1a(s) & set->ht_mask;
+    for (;;) {
+        cm_i32 idx = set->ht[slot];
+        if (idx < 0) {
+            cm_usize len = strlen(s);
+            char *dup = (char *)malloc(len + 1);
+            if (!dup) return;
+            memcpy(dup, s, len + 1);
+            cm_u32 ni = set->count++;
+            set->items[ni] = dup;
+            set->ht[slot] = (cm_i32)ni;
+            return;
+        }
+        if (strcmp(set->items[idx], s) == 0) return;
+        slot = (slot + 1u) & set->ht_mask;
+    }
+}
+
+static void audit_collect_trie(audit_strset_t *exports, const cm_u8 *trie, cm_usize trie_sz,
+                               cm_usize node_off, char *prefix, cm_usize plen, int depth) {
+    if (!trie || node_off >= trie_sz || depth > 128) return;
+    const cm_u8 *p = trie + node_off;
+    const cm_u8 *end = trie + trie_sz;
+    cm_u64 tsz = 0;
+    if (!read_uleb128(&p, end, &tsz)) return;
+    if (tsz > 0 && plen > 0) {
+        prefix[plen] = '\0';
+        audit_set_add(exports, prefix);
+    }
+    if ((cm_usize)(end - p) < (cm_usize)tsz) return;
+    p += (cm_usize)tsz;
+    if (p >= end) return;
+    cm_u8 nchild = *p++;
+    for (cm_u8 c = 0; c < nchild && p < end; ++c) {
+        const char *edge = (const char *)p;
+        while (p < end && *p != 0) p++;
+        if (p >= end) return;
+        cm_usize elen = (cm_usize)((const char *)p - edge);
+        p++;
+        cm_u64 child_off = 0;
+        if (!read_uleb128(&p, end, &child_off)) return;
+        if (plen + elen < 511 && child_off < trie_sz) {
+            memcpy(prefix + plen, edge, elen);
+            audit_collect_trie(exports, trie, trie_sz, (cm_usize)child_off, prefix, plen + elen, depth + 1);
+        }
+    }
+}
 
 typedef struct audit_state {
     coxnu_kernel_t *k;
     char exec_dir[COMAC_MAX_PATH];
-    char rpaths[32][256];
+    char rpaths[64][256];
     cm_u32 rpath_count;
 
     char visited[AUDIT_MAX_FILES][COMAC_MAX_PATH];
@@ -1669,11 +1843,8 @@ typedef struct audit_state {
     char sys_libs[AUDIT_MAX_LIBS][192];
     cm_u32 sys_lib_count;
 
-    char guest_exports[AUDIT_MAX_SYMS][256];
-    cm_u32 guest_export_count;
-
-    char imported_syms[AUDIT_MAX_SYMS][256];
-    cm_u32 imported_count;
+    audit_strset_t guest_exports;
+    audit_strset_t imported_syms;
 
     cm_u32 objc_classes;
     cm_u32 objc_cats;
@@ -1687,15 +1858,6 @@ typedef struct audit_state {
     cm_u32 minos;
     cm_u32 sdk;
 } audit_state_t;
-
-static void audit_add_unique(char arr[][256], cm_u32 *cnt, cm_u32 max_cnt, const char *s) {
-    if (!s || !s[0] || *cnt >= max_cnt) return;
-    for (cm_u32 i = 0; i < *cnt; ++i) {
-        if (strcmp(arr[i], s) == 0) return;
-    }
-    snprintf(arr[*cnt], 256, "%s", s);
-    (*cnt)++;
-}
 
 static void audit_add_syslib(audit_state_t *st, const char *s) {
     if (!s || !s[0] || st->sys_lib_count >= AUDIT_MAX_LIBS) return;
@@ -1754,10 +1916,13 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
     cm_u32 ncmds = is64 ? ((const mach_header_64_t *)slice)->ncmds : ((const mach_header_t *)slice)->ncmds;
     const symtab_command_t *symtab = NULL;
     const linkedit_data_command_t *chained = NULL;
+    const linkedit_data_command_t *exp_trie = NULL;
     const dyld_info_command_t *dyld_info = NULL;
 
     char local_deps[COXNU_MAX_DYLIBS][192];
     cm_u32 local_dep_cnt = 0;
+    char local_rpaths[16][256];
+    cm_u32 local_rpath_cnt = 0;
 
     cm_usize off = hdr_sz;
     for (cm_u32 i = 0; i < ncmds; ++i) {
@@ -1790,14 +1955,25 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
             symtab = (const symtab_command_t *)lc;
         } else if (lc->cmd == LC_DYLD_CHAINED_FIXUPS && lc->cmdsize >= sizeof(linkedit_data_command_t)) {
             chained = (const linkedit_data_command_t *)lc;
+        } else if (lc->cmd == LC_DYLD_EXPORTS_TRIE && lc->cmdsize >= sizeof(linkedit_data_command_t)) {
+            exp_trie = (const linkedit_data_command_t *)lc;
         } else if ((lc->cmd == LC_DYLD_INFO || lc->cmd == LC_DYLD_INFO_ONLY) &&
                    lc->cmdsize >= sizeof(dyld_info_command_t)) {
             dyld_info = (const dyld_info_command_t *)lc;
-        } else if (lc->cmd == LC_RPATH && lc->cmdsize >= sizeof(rpath_command_t) && st->rpath_count < 32) {
+        } else if (lc->cmd == LC_RPATH && lc->cmdsize >= sizeof(rpath_command_t)) {
             const rpath_command_t *rp = (const rpath_command_t *)lc;
             if (rp->path_offset < lc->cmdsize) {
-                snprintf(st->rpaths[st->rpath_count++], 256, "%.*s",
+                char rbuf[256];
+                snprintf(rbuf, sizeof(rbuf), "%.*s",
                          (int)(lc->cmdsize - rp->path_offset), (const char *)lc + rp->path_offset);
+                if (local_rpath_cnt < 16) snprintf(local_rpaths[local_rpath_cnt++], 256, "%s", rbuf);
+                if (st->rpath_count < 64) {
+                    int dup = 0;
+                    for (cm_u32 r = 0; r < st->rpath_count; ++r) {
+                        if (strcmp(st->rpaths[r], rbuf) == 0) { dup = 1; break; }
+                    }
+                    if (!dup) snprintf(st->rpaths[st->rpath_count++], 256, "%s", rbuf);
+                }
             }
         } else if (lc->cmd == LC_LOAD_DYLIB || lc->cmd == LC_LOAD_WEAK_DYLIB || lc->cmd == LC_REEXPORT_DYLIB) {
             const dylib_command_t *dc = (const dylib_command_t *)lc;
@@ -1828,12 +2004,22 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
                 if ((nt & 0xE0u) != 0 || !strtab_is_nul_terminated(strtab, symtab->strsize, sx)) continue;
                 const char *nm = strtab + sx;
                 if ((nt & N_EXT) && ((nt & N_TYPE) == N_SECT)) {
-                    audit_add_unique(st->guest_exports, &st->guest_export_count, AUDIT_MAX_SYMS, nm);
+                    audit_set_add(&st->guest_exports, nm);
                 } else if ((nt & N_EXT) && ((nt & N_TYPE) == N_UNDF)) {
-                    audit_add_unique(st->imported_syms, &st->imported_count, AUDIT_MAX_SYMS, nm);
+                    audit_set_add(&st->imported_syms, nm);
                 }
             }
         }
+    }
+
+    /* Also collect exports from LC_DYLD_EXPORTS_TRIE / LC_DYLD_INFO (handles stripped frameworks!) */
+    if (exp_trie && exp_trie->datasize > 0 && (cm_u64)exp_trie->dataoff + exp_trie->datasize <= slice_sz) {
+        char pbuf[512];
+        audit_collect_trie(&st->guest_exports, slice + exp_trie->dataoff, exp_trie->datasize, 0, pbuf, 0, 0);
+    } else if (dyld_info && dyld_info->export_size > 0 &&
+               (cm_u64)dyld_info->export_off + dyld_info->export_size <= slice_sz) {
+        char pbuf[512];
+        audit_collect_trie(&st->guest_exports, slice + dyld_info->export_off, dyld_info->export_size, 0, pbuf, 0, 0);
     }
 
     /* Also scan chained fixups import symbol table (works even on stripped binaries!) */
@@ -1844,7 +2030,7 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
         if (ch->symbols_offset < chained->datasize && ch->imports_offset < chained->datasize) {
             const char *sp = (const char *)(cb + ch->symbols_offset);
             cm_usize spsz = chained->datasize - ch->symbols_offset;
-            for (cm_u32 i = 0; i < ch->imports_count && i < 4096; ++i) {
+            for (cm_u32 i = 0; i < ch->imports_count && i < 32768; ++i) {
                 cm_u32 noff = 0;
                 if (ch->imports_format == DYLD_CHAINED_IMPORT &&
                     ch->imports_offset + (i + 1) * sizeof(dyld_chained_import_t) <= chained->datasize) {
@@ -1857,12 +2043,11 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
                     noff = (cm_u32)(((const dyld_chained_import_addend64_t *)(cb + ch->imports_offset))[i].packed >> 32);
                 } else break;
                 if (strtab_is_nul_terminated(sp, spsz, noff)) {
-                    audit_add_unique(st->imported_syms, &st->imported_count, AUDIT_MAX_SYMS, sp + noff);
+                    audit_set_add(&st->imported_syms, sp + noff);
                 }
             }
         }
     }
-    (void)dyld_info;
     free(fdata);
 
     /* Recursively scan bundled non-system dylibs / frameworks */
@@ -1873,10 +2058,20 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
         int found = 0;
         if (strncmp(local_deps[d], "@rpath/", 7) == 0) {
             const char *rest = local_deps[d] + 7;
+            for (cm_u32 r = 0; r < local_rpath_cnt && !found; ++r) {
+                char rdir[COMAC_MAX_PATH];
+                expand_token_path(local_rpaths[r], st->exec_dir, ldir, rdir, sizeof(rdir));
+                snprintf(cand, sizeof(cand), "%s/%s", rdir, rest);
+                if (file_exists_host(cand)) found = 1;
+            }
             for (cm_u32 r = 0; r < st->rpath_count && !found; ++r) {
                 char rdir[COMAC_MAX_PATH];
                 expand_token_path(st->rpaths[r], st->exec_dir, ldir, rdir, sizeof(rdir));
                 snprintf(cand, sizeof(cand), "%s/%s", rdir, rest);
+                if (file_exists_host(cand)) found = 1;
+            }
+            if (!found) {
+                snprintf(cand, sizeof(cand), "%s/Frameworks/%s", ldir, rest);
                 if (file_exists_host(cand)) found = 1;
             }
             if (!found) {
@@ -1896,11 +2091,23 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
     if (!k || !host_path) return CM_ERR_INVAL;
     audit_state_t *st = (audit_state_t *)calloc(1, sizeof(audit_state_t));
     if (!st) return CM_ERR_NOMEM;
+    if (!audit_set_init(&st->guest_exports, 200000u, 524288u) ||
+        !audit_set_init(&st->imported_syms, 65536u,  131072u)) {
+        audit_set_free(&st->guest_exports);
+        audit_set_free(&st->imported_syms);
+        free(st);
+        return CM_ERR_NOMEM;
+    }
     st->k = k;
     extract_dirname(host_path, st->exec_dir, sizeof(st->exec_dir));
 
     audit_scan_file(st, host_path);
-    if (st->visited_count == 0) { free(st); return CM_ERR_NOENT; }
+    if (st->visited_count == 0) {
+        audit_set_free(&st->guest_exports);
+        audit_set_free(&st->imported_syms);
+        free(st);
+        return CM_ERR_NOENT;
+    }
 
     cm_u32 by_shim = 0, by_guest = 0, missing = 0;
     printf("[CoMac Audit] %s\n", host_path);
@@ -1920,6 +2127,8 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
     }
     printf("  ObjC 2.0 metadata  : %u classes, %u categories, %u selrefs\n",
            st->objc_classes, st->objc_cats, st->objc_sels);
+    printf("  Bundled exports    : %u unique symbols across %u bundled frameworks\n",
+           st->guest_exports.count, st->visited_count > 0 ? st->visited_count - 1 : 0);
     printf("  System frameworks  : %u referenced\n", st->sys_lib_count);
     for (cm_u32 i = 0; i < st->sys_lib_count && i < 20; ++i) {
         printf("    - %s\n", st->sys_libs[i]);
@@ -1927,13 +2136,9 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
     if (st->sys_lib_count > 20) printf("    ... (+%u more)\n", st->sys_lib_count - 20);
 
     printf("  Missing symbols    :\n");
-    for (cm_u32 i = 0; i < st->imported_count; ++i) {
-        const char *sym = st->imported_syms[i];
-        int in_guest = 0;
-        for (cm_u32 g = 0; g < st->guest_export_count; ++g) {
-            if (strcmp(st->guest_exports[g], sym) == 0) { in_guest = 1; break; }
-        }
-        if (in_guest) { by_guest++; continue; }
+    for (cm_u32 i = 0; i < st->imported_syms.count; ++i) {
+        const char *sym = st->imported_syms.items[i];
+        if (audit_set_contains(&st->guest_exports, sym)) { by_guest++; continue; }
         if (k->resolve_sym && k->resolve_sym(k->dyld_ctx, NULL, sym) != NULL) {
             by_shim++;
             continue;
@@ -1960,6 +2165,8 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
                (st->has_x86_64 && st->has_arm64) ? " (Universal x86_64 slice active)" : "");
     }
 
+    audit_set_free(&st->guest_exports);
+    audit_set_free(&st->imported_syms);
     free(st);
     return CM_OK;
 }

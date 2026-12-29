@@ -874,10 +874,19 @@ static cm_id imp_nsuuid_make(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usi
     }
     return u;
 }
+static cm_id imp_nsuuid_initWithStr(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    const char *src = cm_objc_stringUTF8((cm_id)a0);
+    char *dst = (char *)cm_objc_instancePayload(s);
+    if (dst) {
+        snprintf(dst, 40, "%s", (src && src[0]) ? src : "00000000-0000-4000-8000-000000000000");
+    }
+    return s;
+}
 static cm_id imp_nsuuid_str(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
     const char *p = (const char *)cm_objc_instancePayload(s);
-    return ns_s(p ? p : "00000000-0000-4000-8000-000000000000");
+    return ns_s((p && p[0]) ? p : "00000000-0000-4000-8000-000000000000");
 }
 static cm_id imp_nsloc_cur(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
@@ -998,6 +1007,7 @@ void webkit_coredata_register_objc_classes(void) {
     cm_objc_registerSubclass("NSRegularExpression", "NSObject");
 
     cm_objc_registerMethod("NSUUID", "UUID", imp_nsuuid_make);
+    cm_objc_registerMethod("NSUUID", "initWithUUIDString:", imp_nsuuid_initWithStr);
     cm_objc_registerMethod("NSUUID", "UUIDString", imp_nsuuid_str);
     cm_objc_registerMethod("NSLocale", "currentLocale", imp_nsloc_cur);
     cm_objc_registerMethod("NSLocale", "autoupdatingCurrentLocale", imp_nsloc_cur);

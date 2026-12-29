@@ -960,7 +960,53 @@ static int run_selftest(comac_host_t *host) {
            cm_objc_stringUTF8(si_title), (unsigned long long)lse_cell,
            (unsigned long long)lse_res, (unsigned long long)fma_res, cls_after);
 
-    printf("[CoMac] All 17 subsystem self-tests passed!\n");
+    /* 18. ProApps / Final Cut Pro 11.2 Shims: vDSP math, Swift 5 FullMetadata (-8 VWT), NSString path/canonical, NSUUID */
+    int pa_is_data = 0;
+    const char *pa_cn = NULL;
+    typedef void (*vdsp_dot_fn)(const float *, cm_isize, const float *, cm_isize, float *, cm_usize);
+    vdsp_dot_fn fn_dot = (vdsp_dot_fn)proapps_media_shim_resolve_symbol("_vDSP_dotpr", &pa_is_data, &pa_cn);
+    float va[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+    float vb[4] = { 10.0f, 20.0f, 30.0f, 40.0f };
+    float vdot = 0.0f;
+    if (fn_dot && !pa_is_data) fn_dot(va, 1, vb, 1, &vdot, 4);
+
+    void *ak_ver_ptr = proapps_media_shim_resolve_symbol("_NSAppKitVersionNumber", &pa_is_data, &pa_cn);
+    double ak_ver = (ak_ver_ptr && pa_is_data) ? *(double *)ak_ver_ptr : 0.0;
+
+    typedef void *(*swift_meta_fn)(cm_usize);
+    int sw_is_data = 0;
+    swift_meta_fn fn_sw_ma = (swift_meta_fn)proapps_swift_cxx_shim_resolve_symbol(
+        "_$s7Combine10PublishersO0A6LatestVMa", &sw_is_data, &pa_cn);
+    void *sw_meta = (fn_sw_ma && !sw_is_data) ? fn_sw_ma(0) : NULL;
+    cm_usize sw_vwt_sz = 0;
+    if (sw_meta) {
+        const cm_usize *vwt = *((const cm_usize *const *)sw_meta - 1);
+        if (vwt) sw_vwt_sz = vwt[8]; /* offset +0x40 on x64 / +0x20 on x86 */
+    }
+
+    cm_id p_base = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"/Applications/FCP.app", 0, 0, 0);
+    cm_id p_full = cm_objc_msgSend(p_base, cm_sel_registerName("stringByAppendingPathComponent:"),
+                                   (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"),
+                                                             (cm_usize)"Contents/Info.plist", 0, 0, 0), 0, 0, 0);
+    cm_id p_norm = cm_objc_msgSend(p_full, cm_sel_registerName("precomposedStringWithCanonicalMapping"), 0, 0, 0, 0);
+    cm_id p_last = cm_objc_msgSend(p_norm, cm_sel_registerName("lastPathComponent"), 0, 0, 0, 0);
+    cm_id u_id = cm_objc_msgSend(cm_objc_getClass("NSUUID"), cm_sel_registerName("alloc"), 0, 0, 0, 0);
+    u_id = cm_objc_msgSend(u_id, cm_sel_registerName("initWithUUIDString:"),
+                           (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"),
+                                                     (cm_usize)"C8AFE9FB-EF4C-4036-95E1-B7FFAC353E37", 0, 0, 0), 0, 0, 0);
+    cm_id u_str = cm_objc_msgSend(u_id, cm_sel_registerName("UUIDString"), 0, 0, 0, 0);
+
+    if (vdot < 299.9f || vdot > 300.1f || ak_ver < 2500.0 || sw_vwt_sz != 32u ||
+        strcmp(cm_objc_stringUTF8(p_last), "Info.plist") != 0 ||
+        strcmp(cm_objc_stringUTF8(u_str), "C8AFE9FB-EF4C-4036-95E1-B7FFAC353E37") != 0) {
+        fprintf(stderr, "[FAIL] v1.2.0 ProApps/Swift5/NSBundle failed (dot=%.1f ak=%.1f vwt=%zu last='%s' uuid='%s')\n",
+                vdot, ak_ver, (size_t)sw_vwt_sz, cm_objc_stringUTF8(p_last), cm_objc_stringUTF8(u_str));
+        return 1;
+    }
+    printf("  [PASS] ProApps/FCP Shims (vDSP_dotpr=%.1f, AppKit=%.0f, Swift5 VWT=%zuB, '%s', NSUUID)\n",
+           vdot, ak_ver, (size_t)sw_vwt_sz, cm_objc_stringUTF8(p_last));
+
+    printf("[CoMac] All 18 subsystem self-tests passed!\n");
     return 0;
 }
 
@@ -982,6 +1028,76 @@ static double qpc_now_ms(void) {
     QueryPerformanceCounter(&cnt);
     if (freq.QuadPart == 0) return 0.0;
     return (double)cnt.QuadPart * 1000.0 / (double)freq.QuadPart;
+}
+
+static coxnu_kernel_t *g_veh_kernel = NULL;
+static const coxnu_image_t *g_veh_main_img = NULL;
+
+static void veh_describe_addr(cm_usize addr) {
+    if (!g_veh_kernel) return;
+    const coxnu_image_t *found = NULL;
+    if (g_veh_main_img && g_veh_main_img->mapped_base) {
+        cm_usize lo = (cm_usize)g_veh_main_img->mapped_base;
+        if (addr >= lo && addr < lo + g_veh_main_img->mapped_size) found = g_veh_main_img;
+    }
+    for (cm_u32 i = 0; !found && i < g_veh_kernel->loaded_image_count; ++i) {
+        const coxnu_image_t *im = g_veh_kernel->loaded_images[i];
+        if (!im || !im->mapped_base) continue;
+        cm_usize lo = (cm_usize)im->mapped_base;
+        if (addr >= lo && addr < lo + im->mapped_size) found = im;
+    }
+    if (!found) {
+        fprintf(stderr, "  location : host/trampoline 0x%llx\n", (unsigned long long)addr);
+        return;
+    }
+    cm_u64 rva = (cm_u64)(addr - (cm_usize)found->mapped_base);
+    const char *bname = strrchr(found->exec_path, '/');
+    if (!bname) bname = strrchr(found->exec_path, '\\');
+    bname = bname ? (bname + 1) : found->exec_path;
+    const char *best_sym = "(unknown)";
+    cm_u64 best_dist = ~0ull;
+    for (cm_u32 i = 0; i < found->sym_export_count; ++i) {
+        if (found->sym_exports[i].rva <= rva) {
+            cm_u64 d = rva - found->sym_exports[i].rva;
+            if (d < best_dist) { best_dist = d; best_sym = found->sym_exports[i].name; }
+        }
+    }
+    fprintf(stderr, "  location : %s + 0x%llx (nearest: %s + 0x%llx)\n",
+            bname, (unsigned long long)rva, best_sym,
+            (unsigned long long)(best_dist == ~0ull ? 0ull : best_dist));
+}
+
+static LONG CALLBACK comac_guest_veh(PEXCEPTION_POINTERS ep) {
+    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) return EXCEPTION_CONTINUE_SEARCH;
+    DWORD code = ep->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION &&
+        code != EXCEPTION_PRIV_INSTRUCTION && code != EXCEPTION_INT_DIVIDE_BY_ZERO &&
+        code != EXCEPTION_STACK_OVERFLOW) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    static int g_veh_fired = 0;
+    if (g_veh_fired) return EXCEPTION_CONTINUE_SEARCH;
+    g_veh_fired = 1;
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    cm_usize ip = (cm_usize)ep->ContextRecord->Rip;
+    cm_usize sp = (cm_usize)ep->ContextRecord->Rsp;
+    fprintf(stderr, "\n[CoMac Guest Fault] code=0x%08lX RIP=0x%llx RSP=0x%llx fault_addr=0x%llx\n",
+            (unsigned long)code, (unsigned long long)ip, (unsigned long long)sp,
+            (unsigned long long)(ep->ExceptionRecord->NumberParameters >= 2
+                                     ? ep->ExceptionRecord->ExceptionInformation[1] : 0));
+    fprintf(stderr, "  regs: RAX=0x%llx RDI=0x%llx RSI=0x%llx RDX=0x%llx RCX=0x%llx RBP=0x%llx\n",
+            (unsigned long long)ep->ContextRecord->Rax, (unsigned long long)ep->ContextRecord->Rdi,
+            (unsigned long long)ep->ContextRecord->Rsi, (unsigned long long)ep->ContextRecord->Rdx,
+            (unsigned long long)ep->ContextRecord->Rcx, (unsigned long long)ep->ContextRecord->Rbp);
+#else
+    cm_usize ip = (cm_usize)ep->ContextRecord->Eip;
+    fprintf(stderr, "\n[CoMac Guest Fault] code=0x%08lX EIP=0x%llx\n",
+            (unsigned long)code, (unsigned long long)ip);
+#endif
+    veh_describe_addr(ip);
+    if (getenv("COMAC_OBJC_TRACE") != NULL) cm_objc_dump_recent_calls();
+    fflush(stderr);
+    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 int main(int argc, char **argv) {
@@ -1134,10 +1250,16 @@ int main(int argc, char **argv) {
                     guest_env[ei] = NULL;
 
                     coxnu_arm64_reset_stats();
+                    g_veh_kernel = &host.kernel;
+                    g_veh_main_img = &img;
+                    PVOID veh = AddVectoredExceptionHandler(1, comac_guest_veh);
                     double t_exec0 = qpc_now_ms();
                     exit_code = coxnu_exec_image(&host.kernel, &img,
                                                  argc - argi, &argv[argi], guest_env);
                     double t_exec = qpc_now_ms() - t_exec0;
+                    if (veh) RemoveVectoredExceptionHandler(veh);
+                    g_veh_kernel = NULL;
+                    g_veh_main_img = NULL;
 
                     if (trace_mode) {
                         cm_u32 oc = 0, om = 0, os = 0;

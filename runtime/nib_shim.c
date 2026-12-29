@@ -580,10 +580,10 @@ typedef struct nib_data {
 } nib_data_t;
 
 static int resolve_nib_path(const char *nib_name, char *out, cm_usize out_sz) {
-    if (!nib_name || !out) return 0;
+    if (!nib_name || !out || !nib_name[0]) return 0;
     if (darwin_access(nib_name, 0) == 0) { snprintf(out, out_sz, "%s", nib_name); return 1; }
     if (g_coxnu && g_coxnu->active_image && g_coxnu->active_image->exec_path[0]) {
-        /* .../MyApp.app/Contents/MacOS/MyApp -> .../MyApp.app/Contents/Resources/<nib_name>.nib */
+        /* .../MyApp.app/Contents/MacOS/MyApp -> .../MyApp.app/Contents/Resources/[lproj/]<nib_name>.nib */
         char base[COMAC_MAX_PATH];
         snprintf(base, sizeof(base), "%s", g_coxnu->active_image->exec_path);
         for (int strip = 0; strip < 2; ++strip) {
@@ -592,13 +592,224 @@ static int resolve_nib_path(const char *nib_name, char *out, cm_usize out_sz) {
             if (sep2 > sep) sep = sep2;
             if (sep) *sep = '\0';
         }
-        snprintf(out, out_sz, "%s/Resources/%s.nib", base, nib_name);
-        if (darwin_access(out, 0) == 0) return 1;
-        snprintf(out, out_sz, "%s/Resources/%s", base, nib_name);
-        if (darwin_access(out, 0) == 0) return 1;
+        const char *lprojs[4] = { "", "Base.lproj/", "en.lproj/", "English.lproj/" };
+        for (int i = 0; i < 4; ++i) {
+            snprintf(out, out_sz, "%s/Resources/%s%s.nib", base, lprojs[i], nib_name);
+            if (darwin_access(out, 0) == 0) {
+                char ko[COMAC_MAX_PATH * 2];
+                snprintf(ko, sizeof(ko), "%s/keyedobjects.nib", out);
+                if (darwin_access(ko, 0) == 0) snprintf(out, out_sz, "%s", ko);
+                return 1;
+            }
+            snprintf(out, out_sz, "%s/Resources/%s%s", base, lprojs[i], nib_name);
+            if (darwin_access(out, 0) == 0) return 1;
+        }
     }
     snprintf(out, out_sz, "%s.nib", nib_name);
     return (darwin_access(out, 0) == 0);
+}
+
+/* ==================== Apple NIBArchive Clean-Room Parser ==================== */
+
+typedef struct na_obj {
+    cm_u32 cls_idx;
+    cm_u32 val_idx;
+    cm_u32 val_cnt;
+} na_obj_t;
+
+typedef struct na_val {
+    cm_u32  key_idx;
+    cm_u8   type;
+    cm_u64  uval;
+    const cm_u8 *bytes;
+    cm_usize blen;
+} na_val_t;
+
+static int na_read_varint(const cm_u8 *buf, cm_usize sz, cm_usize *pos, cm_u64 *out) {
+    cm_u64 v = 0;
+    unsigned sh = 0;
+    while (*pos < sz && sh < 64) {
+        cm_u8 b = buf[(*pos)++];
+        v |= ((cm_u64)(b & 0x7Fu)) << sh;
+        if (b & 0x80u) { *out = v; return 1; }
+        sh += 7;
+    }
+    return 0;
+}
+
+static const char *na_obj_string(const na_obj_t *objs, cm_u32 obj_cnt,
+                                 const na_val_t *vals, cm_u32 val_cnt,
+                                 char **keys, cm_u32 key_cnt, cm_u32 idx,
+                                 char *tmp, cm_usize tmp_sz) {
+    if (idx >= obj_cnt) return "";
+    const na_obj_t *o = &objs[idx];
+    for (cm_u32 k = 0; k < o->val_cnt && o->val_idx + k < val_cnt; ++k) {
+        const na_val_t *v = &vals[o->val_idx + k];
+        if (v->key_idx < key_cnt && strcmp(keys[v->key_idx], "NS.bytes") == 0 && v->type == 8 && v->bytes) {
+            cm_usize n = (v->blen < tmp_sz - 1) ? v->blen : (tmp_sz - 1);
+            memcpy(tmp, v->bytes, n);
+            tmp[n] = '\0';
+            return tmp;
+        }
+    }
+    return "";
+}
+
+static cm_id nibarchive_instantiate(const cm_u8 *buf, cm_usize sz, cm_id owner, cm_id *out_top_arr) {
+    if (!buf || sz < 50 || memcmp(buf, "NIBArchive", 10) != 0) return NULL;
+    cm_u32 hdr[10];
+    memcpy(hdr, buf + 10, 40);
+    cm_u32 obj_cnt = hdr[2], obj_off = hdr[3];
+    cm_u32 key_cnt = hdr[4], key_off = hdr[5];
+    cm_u32 val_cnt = hdr[6], val_off = hdr[7];
+    cm_u32 cls_cnt = hdr[8], cls_off = hdr[9];
+    if (obj_cnt == 0 || obj_cnt > 65536 || key_cnt > 8192 || val_cnt > 262144 || cls_cnt > 4096) return NULL;
+
+    char **classes = (char **)calloc(cls_cnt ? cls_cnt : 1, sizeof(char *));
+    char **keys    = (char **)calloc(key_cnt ? key_cnt : 1, sizeof(char *));
+    na_obj_t *objs = (na_obj_t *)calloc(obj_cnt, sizeof(na_obj_t));
+    na_val_t *vals = (na_val_t *)calloc(val_cnt ? val_cnt : 1, sizeof(na_val_t));
+    cm_id *insts   = (cm_id *)calloc(obj_cnt, sizeof(cm_id));
+    if (!classes || !keys || !objs || !vals || !insts) {
+        free(classes); free(keys); free(objs); free(vals); free(insts);
+        return NULL;
+    }
+
+    int ok = 1;
+    cm_usize pos = cls_off;
+    for (cm_u32 i = 0; i < cls_cnt && ok; ++i) {
+        cm_u64 nlen = 0, extras = 0;
+        if (!na_read_varint(buf, sz, &pos, &nlen) || !na_read_varint(buf, sz, &pos, &extras)) { ok = 0; break; }
+        if (pos + (cm_usize)extras * 4u + (cm_usize)nlen > sz || nlen > 1024) { ok = 0; break; }
+        pos += (cm_usize)extras * 4u;
+        classes[i] = (char *)malloc((cm_usize)nlen + 1);
+        if (classes[i]) { memcpy(classes[i], buf + pos, (cm_usize)nlen); classes[i][nlen] = '\0'; }
+        pos += (cm_usize)nlen;
+    }
+    pos = key_off;
+    for (cm_u32 i = 0; i < key_cnt && ok; ++i) {
+        cm_u64 klen = 0;
+        if (!na_read_varint(buf, sz, &pos, &klen) || pos + (cm_usize)klen > sz || klen > 1024) { ok = 0; break; }
+        keys[i] = (char *)malloc((cm_usize)klen + 1);
+        if (keys[i]) { memcpy(keys[i], buf + pos, (cm_usize)klen); keys[i][klen] = '\0'; }
+        pos += (cm_usize)klen;
+    }
+    pos = obj_off;
+    for (cm_u32 i = 0; i < obj_cnt && ok; ++i) {
+        cm_u64 ci = 0, vi = 0, vc = 0;
+        if (!na_read_varint(buf, sz, &pos, &ci) || !na_read_varint(buf, sz, &pos, &vi) || !na_read_varint(buf, sz, &pos, &vc)) {
+            ok = 0; break;
+        }
+        objs[i].cls_idx = (cm_u32)ci;
+        objs[i].val_idx = (cm_u32)vi;
+        objs[i].val_cnt = (cm_u32)vc;
+    }
+    pos = val_off;
+    for (cm_u32 i = 0; i < val_cnt && ok; ++i) {
+        cm_u64 ki = 0;
+        if (!na_read_varint(buf, sz, &pos, &ki) || pos >= sz) { ok = 0; break; }
+        cm_u8 vt = buf[pos++];
+        vals[i].key_idx = (cm_u32)ki;
+        vals[i].type = vt;
+        if (vt == 0 && pos + 1 <= sz) { vals[i].uval = buf[pos]; pos += 1; }
+        else if (vt == 1 && pos + 2 <= sz) { cm_u16 u; memcpy(&u, buf + pos, 2); vals[i].uval = u; pos += 2; }
+        else if (vt == 2 && pos + 4 <= sz) { cm_u32 u; memcpy(&u, buf + pos, 4); vals[i].uval = u; pos += 4; }
+        else if (vt == 3 && pos + 8 <= sz) { cm_u64 u; memcpy(&u, buf + pos, 8); vals[i].uval = u; pos += 8; }
+        else if (vt == 4) { vals[i].uval = 0; }
+        else if (vt == 5) { vals[i].uval = 1; }
+        else if (vt == 6 && pos + 4 <= sz) { pos += 4; }
+        else if (vt == 7 && pos + 8 <= sz) { pos += 8; }
+        else if (vt == 8) {
+            cm_u64 bl = 0;
+            if (!na_read_varint(buf, sz, &pos, &bl) || pos + (cm_usize)bl > sz) { ok = 0; break; }
+            vals[i].bytes = buf + pos;
+            vals[i].blen = (cm_usize)bl;
+            pos += (cm_usize)bl;
+        } else if (vt == 9) { vals[i].uval = 0; }
+        else if (vt == 10 && pos + 4 <= sz) { cm_u32 r; memcpy(&r, buf + pos, 4); vals[i].uval = r; pos += 4; }
+        else { ok = 0; break; }
+    }
+
+    cm_id top_arr = cm_objc_msgSend(cm_objc_getClass("NSMutableArray"), cm_sel_registerName("array"), 0, 0, 0, 0);
+    cm_id main_menu = NULL;
+
+    if (ok) {
+        /* Pass 1: Identify File's Owner & instantiate top-level NSCustomObject / NSMenu / NSMenuItem */
+        int owner_bound = 0;
+        for (cm_u32 i = 0; i < obj_cnt; ++i) {
+            const char *cn = (objs[i].cls_idx < cls_cnt && classes[objs[i].cls_idx]) ? classes[objs[i].cls_idx] : "";
+            if (strcmp(cn, "NSCustomObject") == 0) {
+                char cname[128] = "";
+                for (cm_u32 k = 0; k < objs[i].val_cnt && objs[i].val_idx + k < val_cnt; ++k) {
+                    const na_val_t *v = &vals[objs[i].val_idx + k];
+                    if (v->key_idx < key_cnt && strcmp(keys[v->key_idx], "NSClassName") == 0 && v->type == 10) {
+                        na_obj_string(objs, obj_cnt, vals, val_cnt, keys, key_cnt, (cm_u32)v->uval, cname, sizeof(cname));
+                    }
+                }
+                if (!owner_bound && owner) {
+                    insts[i] = owner;
+                    owner_bound = 1;
+                } else if (cname[0] && strcmp(cname, "NSApplication") != 0 && strcmp(cname, "NSFontManager") != 0) {
+                    cm_id cls = cm_objc_getClass(cname);
+                    if (cls) {
+                        cm_id obj = cm_objc_msgSend(cls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+                        obj = cm_objc_msgSend(obj, cm_sel_registerName("init"), 0, 0, 0, 0);
+                        insts[i] = obj;
+                        if (obj && top_arr) {
+                            cm_objc_msgSend(top_arr, cm_sel_registerName("addObject:"), (cm_usize)obj, 0, 0, 0);
+                        }
+                    }
+                }
+            } else if (strcmp(cn, "NSMenu") == 0) {
+                cm_id m = cm_objc_allocInstance("NSMenu", 32);
+                insts[i] = m;
+                if (!main_menu) main_menu = m;
+                if (m && top_arr && m == main_menu) {
+                    cm_objc_msgSend(top_arr, cm_sel_registerName("addObject:"), (cm_usize)m, 0, 0, 0);
+                }
+            } else if (strcmp(cn, "NSMenuItem") == 0) {
+                insts[i] = cm_objc_allocInstance("NSMenuItem", 32);
+            }
+        }
+
+        /* Pass 2: Wire NSNibOutletConnector (e.g. File's Owner .delegate -> PEAppController) */
+        for (cm_u32 i = 0; i < obj_cnt; ++i) {
+            const char *cn = (objs[i].cls_idx < cls_cnt && classes[objs[i].cls_idx]) ? classes[objs[i].cls_idx] : "";
+            if (strcmp(cn, "NSNibOutletConnector") != 0) continue;
+            cm_u32 src_idx = 0xFFFFFFFFu, dst_idx = 0xFFFFFFFFu;
+            char label[128] = "";
+            for (cm_u32 k = 0; k < objs[i].val_cnt && objs[i].val_idx + k < val_cnt; ++k) {
+                const na_val_t *v = &vals[objs[i].val_idx + k];
+                if (v->key_idx >= key_cnt) continue;
+                const char *kn = keys[v->key_idx];
+                if (strcmp(kn, "NSSource") == 0 && v->type == 10) src_idx = (cm_u32)v->uval;
+                else if (strcmp(kn, "NSDestination") == 0 && v->type == 10) dst_idx = (cm_u32)v->uval;
+                else if (strcmp(kn, "NSLabel") == 0 && v->type == 10) {
+                    na_obj_string(objs, obj_cnt, vals, val_cnt, keys, key_cnt, (cm_u32)v->uval, label, sizeof(label));
+                }
+            }
+            if (src_idx < obj_cnt && dst_idx < obj_cnt && insts[src_idx] && insts[dst_idx] && label[0]) {
+                if (strcmp(label, "delegate") == 0) {
+                    cm_objc_msgSend(insts[src_idx], cm_sel_registerName("setDelegate:"),
+                                    (cm_usize)insts[dst_idx], 0, 0, 0);
+                } else if (strcmp(label, "mainMenu") == 0) {
+                    cm_objc_msgSend(insts[src_idx], cm_sel_registerName("setMainMenu:"),
+                                    (cm_usize)insts[dst_idx], 0, 0, 0);
+                }
+            }
+        }
+        if (owner && main_menu) {
+            cm_objc_msgSend(owner, cm_sel_registerName("setMainMenu:"), (cm_usize)main_menu, 0, 0, 0);
+        }
+    }
+
+    for (cm_u32 i = 0; i < cls_cnt; ++i) free(classes[i]);
+    for (cm_u32 i = 0; i < key_cnt; ++i) free(keys[i]);
+    free(classes); free(keys); free(objs); free(vals); free(insts);
+
+    if (!ok) return NULL;
+    if (out_top_arr) *out_top_arr = top_arr;
+    return main_menu ? main_menu : (owner ? owner : top_arr);
 }
 
 static cm_id imp_nib_initNamed(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -629,6 +840,13 @@ static cm_id imp_nib_instantiate(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize 
     (void)_cmd; (void)a2; (void)a3;
     nib_data_t *nd = (nib_data_t *)cm_objc_instancePayload(self);
     if (!nd || !nd->bytes) return (cm_id)0;
+    if (nd->len >= 50 && memcmp(nd->bytes, "NIBArchive", 10) == 0) {
+        cm_id top_arr = NULL;
+        cm_id root = nibarchive_instantiate(nd->bytes, nd->len, (cm_id)a0, &top_arr);
+        if (!root) return (cm_id)0;
+        if (a1) *(cm_id *)a1 = top_arr;
+        return (cm_id)1;
+    }
     cm_id root_obj = unarchive_buffer(nd->bytes, nd->len, (cm_id)a0);
     if (!root_obj) return (cm_id)0;
     if (a1) {
@@ -645,6 +863,92 @@ static cm_id imp_bundle_loadNib(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a
     nib = cm_objc_msgSend(nib, cm_sel_registerName("initWithNibNamed:bundle:"), a0, (cm_usize)self, 0, 0);
     if (!nib) return (cm_id)0;
     return cm_objc_msgSend(nib, cm_sel_registerName("instantiateWithOwner:topLevelObjects:"), a1, a2, 0, 0);
+}
+
+static cm_id imp_bundle_loadNibLegacy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)a2; (void)a3;
+    return imp_bundle_loadNib(self, _cmd, a0, a1, 0, 0);
+}
+
+static cm_id parse_xml_plist_dict(const char *xml, cm_usize len) {
+    cm_id mdict = cm_objc_msgSend(cm_objc_getClass("NSMutableDictionary"),
+                                  cm_sel_registerName("dictionary"), 0, 0, 0, 0);
+    if (!mdict || !xml) return mdict;
+    const char *p = xml;
+    const char *end = xml + len;
+    while (p < end) {
+        const char *ks = strstr(p, "<key>");
+        if (!ks || ks >= end) break;
+        ks += 5;
+        const char *ke = strstr(ks, "</key>");
+        if (!ke || ke >= end) break;
+        cm_usize kl = (cm_usize)(ke - ks);
+        if (kl > 255) kl = 255;
+        char kbuf[256];
+        memcpy(kbuf, ks, kl);
+        kbuf[kl] = '\0';
+        p = ke + 6;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+        cm_id kobj = make_nsstr(kbuf);
+        cm_id vobj = NULL;
+        if (strncmp(p, "<string>", 8) == 0) {
+            const char *vs = p + 8;
+            const char *ve = strstr(vs, "</string>");
+            if (ve && ve < end) {
+                cm_usize vl = (cm_usize)(ve - vs);
+                char *vbuf = (char *)malloc(vl + 1);
+                if (vbuf) { memcpy(vbuf, vs, vl); vbuf[vl] = '\0'; vobj = make_nsstr(vbuf); free(vbuf); }
+                p = ve + 9;
+            }
+        } else if (strncmp(p, "<true/>", 7) == 0) {
+            vobj = cm_objc_msgSend(cm_objc_getClass("NSNumber"), cm_sel_registerName("numberWithBool:"), 1, 0, 0, 0);
+            p += 7;
+        } else if (strncmp(p, "<false/>", 8) == 0) {
+            vobj = cm_objc_msgSend(cm_objc_getClass("NSNumber"), cm_sel_registerName("numberWithBool:"), 0, 0, 0, 0);
+            p += 8;
+        } else if (strncmp(p, "<integer>", 9) == 0) {
+            const char *vs = p + 9;
+            const char *ve = strstr(vs, "</integer>");
+            if (ve && ve < end) {
+                long long iv = strtoll(vs, NULL, 10);
+                vobj = cm_objc_msgSend(cm_objc_getClass("NSNumber"),
+                                       cm_sel_registerName("numberWithLongLong:"), (cm_usize)iv, 0, 0, 0);
+                p = ve + 10;
+            }
+        }
+        if (kobj && vobj) {
+            cm_objc_msgSend(mdict, cm_sel_registerName("setObject:forKey:"), (cm_usize)vobj, (cm_usize)kobj, 0, 0);
+        }
+    }
+    return mdict;
+}
+
+cm_id cm_plist_parse_file(const char *host_path) {
+    if (!host_path || !host_path[0]) return NULL;
+    FILE *fp = fopen(host_path, "rb");
+    if (!fp) return NULL;
+    fseek(fp, 0, SEEK_END);
+    long fsz = ftell(fp);
+    fseek(fp, 0, SEEK_SET);
+    if (fsz <= 0 || fsz > (16 * 1024 * 1024)) { fclose(fp); return NULL; }
+    cm_u8 *buf = (cm_u8 *)malloc((cm_usize)fsz + 1);
+    if (!buf) { fclose(fp); return NULL; }
+    cm_usize rd = fread(buf, 1, (cm_usize)fsz, fp);
+    fclose(fp);
+    buf[rd] = 0;
+
+    cm_id res = NULL;
+    if (rd >= 40 && memcmp(buf, "bplist00", 8) == 0) {
+        bp_val_t *root = bp_parse_buffer(buf, rd);
+        if (root) {
+            res = ka_materialize(NULL, root, NULL, 0);
+            bp_free(root);
+        }
+    } else if (rd >= 16) {
+        res = parse_xml_plist_dict((const char *)buf, rd);
+    }
+    free(buf);
+    return res;
 }
 
 void nib_register_objc_classes(void) {
@@ -665,4 +969,5 @@ void nib_register_objc_classes(void) {
     cm_objc_registerMethod("NSNib", "instantiateWithOwner:topLevelObjects:", imp_nib_instantiate);
 
     cm_objc_registerMethod("NSBundle", "loadNibNamed:owner:topLevelObjects:", imp_bundle_loadNib);
+    cm_objc_registerMethod("NSBundle", "loadNibNamed:owner:", imp_bundle_loadNibLegacy);
 }

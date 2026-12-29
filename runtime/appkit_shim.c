@@ -602,9 +602,16 @@ static cm_id imp_procinfo_name(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1
     (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
     return make_nsstr("CoMacApp");
 }
+extern cm_id cm_NSApp_global;
+
 static cm_id imp_nsapp_shared(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
-    (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
-    if (!g_shared_app) g_shared_app = cm_objc_allocInstance("NSApplication", sizeof(cocoa_app_data_t));
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    if (!g_shared_app) {
+        const char *cname = cm_objc_className(self);
+        if (!cname || !cname[0]) cname = "NSApplication";
+        g_shared_app = cm_objc_allocInstance(cname, sizeof(cocoa_app_data_t));
+    }
+    cm_NSApp_global = g_shared_app;
     return g_shared_app;
 }
 static cm_id imp_nsapp_noop(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -617,11 +624,21 @@ static cm_id imp_nsapp_setDelegate(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usiz
     if (ad) ad->delegate = (cm_id)a0;
     return NULL;
 }
+static cm_id imp_nsapp_delegate(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cocoa_app_data_t *ad = (cocoa_app_data_t *)cm_objc_instancePayload(self);
+    return ad ? ad->delegate : NULL;
+}
 static cm_id imp_nsapp_setMainMenu(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)_cmd; (void)a1; (void)a2; (void)a3;
     cocoa_app_data_t *ad = (cocoa_app_data_t *)cm_objc_instancePayload(self);
     if (ad) ad->main_menu = (cm_id)a0;
     return NULL;
+}
+static cm_id imp_nsapp_mainMenu(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cocoa_app_data_t *ad = (cocoa_app_data_t *)cm_objc_instancePayload(self);
+    return ad ? ad->main_menu : NULL;
 }
 static cm_id imp_nsapp_finishLaunching(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
@@ -1176,7 +1193,9 @@ void appkit_register_objc_classes(void) {
     cm_objc_registerMethod("NSApplication", "sharedApplication", imp_nsapp_shared);
     cm_objc_registerMethod("NSApplication", "setActivationPolicy:", imp_nsapp_noop);
     cm_objc_registerMethod("NSApplication", "setDelegate:", imp_nsapp_setDelegate);
+    cm_objc_registerMethod("NSApplication", "delegate", imp_nsapp_delegate);
     cm_objc_registerMethod("NSApplication", "setMainMenu:", imp_nsapp_setMainMenu);
+    cm_objc_registerMethod("NSApplication", "mainMenu", imp_nsapp_mainMenu);
     cm_objc_registerMethod("NSApplication", "finishLaunching", imp_nsapp_finishLaunching);
     cm_objc_registerMethod("NSApplication", "activateIgnoringOtherApps:", imp_nsapp_noop);
     cm_objc_registerMethod("NSApplication", "run", imp_nsapp_run);

@@ -9,11 +9,11 @@
 
 #define COXNU_MAX_FDS          64
 #define COXNU_MAX_PORTS        64
-#define COXNU_MAX_DYLIBS       64
-#define COXNU_MAX_RPATHS       16
-#define COXNU_MAX_IMAGES       64
-#define COXNU_MAX_MMAPS        64
-#define COXNU_MAX_INIT_FUNCS   32
+#define COXNU_MAX_DYLIBS       128
+#define COXNU_MAX_RPATHS       32
+#define COXNU_MAX_IMAGES       160
+#define COXNU_MAX_MMAPS        128
+#define COXNU_MAX_INIT_FUNCS   256
 #define COXNU_PORT_MSG_MAX     256
 
 /* Executable memory allocator & protection callbacks */

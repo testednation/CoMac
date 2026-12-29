@@ -508,10 +508,14 @@ void cm_swift_arrayDestroy(void *begin, cm_usize count, void *type_meta) {
 /* ==================== 2. Swift 5 Type Metadata, Dynamic Cast & Concurrency ==================== */
 
 void *cm_swift_getObjCClassMetadata(void *objc_class) {
+    void *gp = cm_objc_guestClassPtr((cm_id)objc_class);
+    if (gp) return gp;
     return objc_class ? objc_class : (void *)&g_meta_ObjCObj;
 }
 
 void *cm_swift_getInitializedObjCClass(void *objc_class) {
+    void *gp = cm_objc_guestClassPtr((cm_id)objc_class);
+    if (gp) return gp;
     return objc_class ? objc_class : (void *)&g_meta_ObjCObj;
 }
 
@@ -523,8 +527,19 @@ void *cm_swift_getObjCClassFromMetadata(void *meta) {
 }
 
 void *cm_swift_getObjectType(void *object) {
-    if (!object) return (void *)&g_meta_AnyObject;
+    if ((cm_usize)object < 0x10000u) return (void *)&g_meta_AnyObject;
+    void *gp = cm_objc_guestClassPtr((cm_id)object);
+    if (gp) return gp;
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    if ((cm_usize)object >= 0x0000800000000000ull || ((cm_usize)object & 3u) != 0) return (void *)&g_meta_AnyObject;
+    void *m = ((swift_heap_object_t *)object)->metadata;
+    if ((cm_usize)m < 0x10000u || (cm_usize)m >= 0x0000800000000000ull || ((cm_usize)m & 3u) != 0) {
+        return (void *)&g_meta_AnyObject;
+    }
+    return m;
+#else
     return ((swift_heap_object_t *)object)->metadata;
+#endif
 }
 
 swift_metadata_response_t cm_swift_getForeignTypeMetadata(cm_usize req, void *non_unique) {

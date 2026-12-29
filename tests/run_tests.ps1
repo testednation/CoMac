@@ -58,5 +58,5 @@ foreach ($Arch in @("x64", "x86")) {
 }
 
 Remove-Item -Force $BadMacho -ErrorAction SilentlyContinue
-Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 1.1.0 builds passed full CLI, Chained Fixups (MULTI), 2048-class ObjC 2.0, ARM64 AArch64 (LSE/FMA/NEON) & ObjC GUI, NSStatusBar, --trace Profiler, Swift 5/SwiftUI, SQLite3/CoreData/WKWebView, CoreImage, D3D11 Metal Compute CS5.0 + Live DXGI SwapChain, Media Foundation/WinMM, Interactive Cocoa Tabs/Sidebar, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
+Write-Host "`n[ALL TESTS PASSED] Both x64 and x86 CoMac 1.2.0 builds passed full CLI, 18-subsystem Self-Test, Final Cut Pro 11.2 ProApps Shims (vDSP/Swift5 FullMetadata VWT/NIBArchive/NSBundle Info.plist/12K-class O(1) ObjC 2.0), Chained Fixups (MULTI), ARM64 AArch64 (LSE/FMA/NEON) & ObjC GUI, NSStatusBar, --trace Profiler, Swift 5/SwiftUI, SQLite3/CoreData/WKWebView, CoreImage, D3D11 Metal Compute CS5.0 + Live DXGI SwapChain, Media Foundation/WinMM, Interactive Cocoa Tabs/Sidebar, GUI, Screenshot, and negative Mach-O tests!" -ForegroundColor Green
 exit 0

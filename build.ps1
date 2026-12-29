@@ -54,6 +54,8 @@ $CoreSources = @(
     "runtime\avfoundation_shim.c",
     "runtime\webkit_coredata_shim.c",
     "runtime\cocoa_extended_shim.c",
+    "runtime\proapps_media_shim.c",
+    "runtime\proapps_swift_cxx_shim.c",
     "host\comac_backend.c",
     "host\comac_cofs.c",
     "host\comac_cowin.c",

@@ -25,7 +25,7 @@
  *                        NSProcessInfo, NSApplicationMain)
  */
 
-#define DYLD_MAX_TRAMPOLINES 4096
+#define DYLD_MAX_TRAMPOLINES 16384
 
 typedef struct dyld_cache_entry {
     const char *name;
@@ -749,5 +749,15 @@ cm_u32        cocoa_extended_status_item_count(void);
 void          appkit_render_status_bar_strip(cg_context_t *cg, cm_u32 win_w, cm_u32 bar_h);
 void          appkit_render_view_subtree(cg_context_t *cg, cm_id view_obj,
                                          cm_i32 parent_x, cm_i32 parent_y, cm_i32 parent_h);
+
+/* ==================== ProApps / Final Cut Pro macOS 15 Shims (proapps_*_shim.c) ==================== */
+void         *proapps_media_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
+void          proapps_register_objc_classes(void);
+void         *proapps_swift_cxx_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
+void          proapps_swift_cxx_init(void);
+cm_id         cm_plist_parse_file(const char *host_path);
+const char   *cm_objc_classImagePath(cm_id cls);
+void         *cm_objc_guestClassPtr(cm_id obj_or_cls);
+void          cm_objc_dump_recent_calls(void);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */

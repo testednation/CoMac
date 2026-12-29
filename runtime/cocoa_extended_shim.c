@@ -796,6 +796,9 @@ static void cx_chkstk_darwin(void) {}
 static void cx_assert_rtn(const char *fn, const char *file, int line, const char *expr) {
     fprintf(stderr, "[CoMac] Assertion failed: (%s), function %s, file %s, line %d\n",
             expr ? expr : "", fn ? fn : "", file ? file : "", line);
+    if (getenv("COMAC_OBJC_TRACE") != NULL) cm_objc_dump_recent_calls();
+    fflush(stderr);
+    exit(134);
 }
 static cm_i32 cx_availability_version_check(cm_u32 count, const void *versions) {
     (void)count; (void)versions;

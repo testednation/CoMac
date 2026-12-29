@@ -516,14 +516,31 @@ static const dyld_export_t g_exports[] = {
     { "_glGetString",                 (void *)cm_glGetString,              DYLD_KIND_FUNC },
 };
 
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+#define DYLD_TRAMP_HT_SIZE 32768u
+static cm_u32 g_tramp_ht[DYLD_TRAMP_HT_SIZE]; /* stores cache_index + 1, 0 = empty */
+
+static cm_u32 dyld_fnv1a(const char *s) {
+    cm_u32 h = 2166136261u;
+    while (*s) {
+        h ^= (cm_u8)(*s++);
+        h *= 16777619u;
+    }
+    return h;
+}
+#endif
+
 cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
                  coxnu_free_exec_fn free_exec, void *mem_ctx) {
     if (!ds || !alloc_exec || !free_exec) return CM_ERR_INVAL;
     memset(ds, 0, sizeof(*ds));
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    memset(g_tramp_ht, 0, sizeof(g_tramp_ht));
+#endif
     ds->alloc_exec = alloc_exec;
     ds->free_exec = free_exec;
     ds->mem_ctx = mem_ctx;
-    ds->trampoline_pool_size = CM_PAGE_SIZE * 128u; /* 512 KB = 4096 trampolines @ 128B */
+    ds->trampoline_pool_size = CM_PAGE_SIZE * 512u; /* 2 MB = 16384 trampolines @ 128B */
     ds->trampoline_pool = (cm_u8 *)alloc_exec(mem_ctx, ds->trampoline_pool_size);
     if (!ds->trampoline_pool) return CM_ERR_NOMEM;
 
@@ -543,10 +560,15 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     avfoundation_register_objc_classes();
     webkit_coredata_register_objc_classes();
     cocoa_extended_register_objc_classes();
+    proapps_register_objc_classes();
+    proapps_swift_cxx_init();
     return CM_OK;
 }
 
 void dyld_shutdown(dyld_state_t *ds) {
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    memset(g_tramp_ht, 0, sizeof(g_tramp_ht));
+#endif
     if (ds && ds->trampoline_pool) {
         ds->free_exec(ds->mem_ctx, ds->trampoline_pool, ds->trampoline_pool_size);
         memset(ds, 0, sizeof(*ds));
@@ -555,10 +577,13 @@ void dyld_shutdown(dyld_state_t *ds) {
 
 #if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
 static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win64_target, int kind) {
-    for (cm_u32 i = 0; i < ds->cache_count; ++i) {
-        if (strcmp(ds->cache[i].name, name) == 0) {
-            return ds->cache[i].trampoline;
+    cm_u32 slot = dyld_fnv1a(name) & (DYLD_TRAMP_HT_SIZE - 1u);
+    while (g_tramp_ht[slot] != 0) {
+        cm_u32 idx = g_tramp_ht[slot] - 1u;
+        if (idx < ds->cache_count && strcmp(ds->cache[idx].name, name) == 0) {
+            return ds->cache[idx].trampoline;
         }
+        slot = (slot + 1u) & (DYLD_TRAMP_HT_SIZE - 1u);
     }
 
     const cm_usize stub_size = 128;
@@ -685,9 +710,10 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
     FlushInstructionCache(GetCurrentProcess(), p, stub_size);
 
     if (ds->cache_count < DYLD_MAX_TRAMPOLINES) {
-        ds->cache[ds->cache_count].name = name;
-        ds->cache[ds->cache_count].trampoline = (void *)p;
-        ds->cache_count++;
+        cm_u32 idx = ds->cache_count++;
+        ds->cache[idx].name = name;
+        ds->cache[idx].trampoline = (void *)p;
+        g_tramp_ht[slot] = idx + 1u;
     }
     return (void *)p;
 }
@@ -725,7 +751,7 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
         }
     }
 
-    /* Modular subsystem symbol tables: Swift 5, SwiftUI/Combine, Network/Security/AX, AVFoundation */
+    /* Modular subsystem symbol tables: Swift 5, SwiftUI/Combine, Network/Security/AX, AVFoundation, ProApps */
     int sub_kind = 0;
     const char *canon_name = NULL;
     void *sub_ptr = swift_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
@@ -744,7 +770,13 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
     }
     if (!sub_ptr) {
         sub_ptr = avfoundation_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
-        from_av = 1;
+        if (sub_ptr) from_av = 1;
+    }
+    if (!sub_ptr) {
+        sub_ptr = proapps_media_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    }
+    if (!sub_ptr) {
+        sub_ptr = proapps_swift_cxx_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
     }
     if (sub_ptr) {
         (void)from_av;
@@ -803,6 +835,8 @@ void *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym
     if (!sub_ptr) sub_ptr = webkit_coredata_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
     if (!sub_ptr) sub_ptr = cocoa_extended_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
     if (!sub_ptr) sub_ptr = avfoundation_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    if (!sub_ptr) sub_ptr = proapps_media_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    if (!sub_ptr) sub_ptr = proapps_swift_cxx_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
     if (sub_ptr) {
         if (out_is_data) *out_is_data = (sub_kind == 1) ? 1 : 0;
         return sub_ptr;
