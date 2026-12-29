@@ -1340,12 +1340,26 @@ cm_i32 coxnu_macho_load(coxnu_kernel_t *k, const cm_u8 *file_data, cm_usize file
     if (magic == FAT_MAGIC || magic == FAT_CIGAM ||
         magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
         cm_i32 rc = select_fat_slice(file_data, file_size, host_cpu, &slice, &slice_size);
-        if (rc != CM_OK) return rc;
+        if (rc != CM_OK) {
+            const cm_u8 *arm_slice = NULL; cm_usize arm_sz = 0;
+            if (select_fat_slice(file_data, file_size, CPU_TYPE_ARM64, &arm_slice, &arm_sz) == CM_OK) {
+                fprintf(stderr, "[CoMac] Apple Silicon (arm64) only Mach-O detected: no %s slice present.\n"
+                                "        Use `comac inspect` or `comac audit` to analyze arm64 slices, or supply a Universal/x86_64 binary.\n",
+                        host_cpu == CPU_TYPE_X86_64 ? "x86_64" : "i386");
+            }
+            return rc;
+        }
         magic = *(const cm_u32 *)slice;
     }
 
 #if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
     if (magic == MH_MAGIC_64) {
+        if (slice_size >= sizeof(mach_header_64_t) &&
+            ((const mach_header_64_t *)slice)->cputype == CPU_TYPE_ARM64) {
+            fprintf(stderr, "[CoMac] Apple Silicon (arm64) Mach-O binary cannot execute natively on x86_64 yet.\n"
+                            "        Use `comac inspect` or `comac audit` to analyze it, or provide a Universal/x86_64 binary.\n");
+            return CM_ERR_BADFMT;
+        }
         return load_macho_common(k, slice, slice_size, out_img, 1);
     }
     return CM_ERR_BADFMT;
@@ -1405,6 +1419,28 @@ static const char *cpu_type_str(cm_u32 cpu) {
     }
 }
 
+static const char *cpu_arch_detail(cm_u32 cpu, cm_u32 sub) {
+    cm_u32 s = sub & CPU_SUBTYPE_MASK;
+    if (cpu == CPU_TYPE_ARM64) {
+        if (s == CPU_SUBTYPE_ARM64E) return "arm64e (Apple Silicon PAC)";
+        return "arm64 (Apple Silicon)";
+    }
+    return cpu_type_str(cpu);
+}
+
+static const char *platform_str(cm_u32 plat) {
+    switch (plat) {
+        case PLATFORM_MACOS:        return "macOS";
+        case PLATFORM_IOS:          return "iOS";
+        case PLATFORM_TVOS:         return "tvOS";
+        case PLATFORM_WATCHOS:      return "watchOS";
+        case PLATFORM_BRIDGEOS:     return "bridgeOS";
+        case PLATFORM_MACCATALYST:  return "MacCatalyst";
+        case PLATFORM_IOSSIMULATOR: return "iOSSimulator";
+        default:                    return "Darwin";
+    }
+}
+
 static void inspect_slice(const cm_u8 *slice, cm_usize slice_size, int indent) {
     if (slice_size < 4) return;
     cm_u32 magic = *(const cm_u32 *)slice;
@@ -1416,13 +1452,14 @@ static void inspect_slice(const cm_u8 *slice, cm_usize slice_size, int indent) {
     cm_usize hdr_sz = is64 ? sizeof(mach_header_64_t) : sizeof(mach_header_t);
     if (slice_size < hdr_sz) return;
 
-    cm_u32 cpu = is64 ? ((const mach_header_64_t *)slice)->cputype : ((const mach_header_t *)slice)->cputype;
-    cm_u32 ftype = is64 ? ((const mach_header_64_t *)slice)->filetype : ((const mach_header_t *)slice)->filetype;
-    cm_u32 ncmds = is64 ? ((const mach_header_64_t *)slice)->ncmds : ((const mach_header_t *)slice)->ncmds;
-    cm_u32 flags = is64 ? ((const mach_header_64_t *)slice)->flags : ((const mach_header_t *)slice)->flags;
+    cm_u32 cpu   = is64 ? ((const mach_header_64_t *)slice)->cputype    : ((const mach_header_t *)slice)->cputype;
+    cm_u32 sub   = is64 ? ((const mach_header_64_t *)slice)->cpusubtype : ((const mach_header_t *)slice)->cpusubtype;
+    cm_u32 ftype = is64 ? ((const mach_header_64_t *)slice)->filetype   : ((const mach_header_t *)slice)->filetype;
+    cm_u32 ncmds = is64 ? ((const mach_header_64_t *)slice)->ncmds      : ((const mach_header_t *)slice)->ncmds;
+    cm_u32 flags = is64 ? ((const mach_header_64_t *)slice)->flags      : ((const mach_header_t *)slice)->flags;
 
-    printf("%*sMach-O %s | cpu=%s (0x%X) | filetype=%u | ncmds=%u | flags=0x%X\n",
-           indent, "", is64 ? "64-bit" : "32-bit", cpu_type_str(cpu), cpu, ftype, ncmds, flags);
+    printf("%*sMach-O %s | cpu=%s (0x%X/0x%X) | filetype=%u | ncmds=%u | flags=0x%X\n",
+           indent, "", is64 ? "64-bit" : "32-bit", cpu_arch_detail(cpu, sub), cpu, sub, ftype, ncmds, flags);
 
     cm_usize off = hdr_sz;
     for (cm_u32 i = 0; i < ncmds; ++i) {
@@ -1452,6 +1489,21 @@ static void inspect_slice(const cm_u8 *slice, cm_usize slice_size, int indent) {
             const entry_point_command_t *ep = (const entry_point_command_t *)lc;
             printf("%*s  LC_MAIN    entryoff=0x%llX stacksize=0x%llX\n",
                    indent, "", (unsigned long long)ep->entryoff, (unsigned long long)ep->stacksize);
+        } else if (lc->cmd == LC_BUILD_VERSION && lc->cmdsize >= sizeof(build_version_command_t)) {
+            const build_version_command_t *bv = (const build_version_command_t *)lc;
+            printf("%*s  BUILD_VER  platform=%s minos=%u.%u.%u sdk=%u.%u.%u\n",
+                   indent, "", platform_str(bv->platform),
+                   (bv->minos >> 16) & 0xFFFFu, (bv->minos >> 8) & 0xFFu, bv->minos & 0xFFu,
+                   (bv->sdk >> 16) & 0xFFFFu, (bv->sdk >> 8) & 0xFFu, bv->sdk & 0xFFu);
+        } else if (lc->cmd == LC_VERSION_MIN_MACOSX && lc->cmdsize >= sizeof(version_min_command_t)) {
+            const version_min_command_t *vm = (const version_min_command_t *)lc;
+            printf("%*s  MIN_MACOSX version=%u.%u.%u sdk=%u.%u.%u\n",
+                   indent, "",
+                   (vm->version >> 16) & 0xFFFFu, (vm->version >> 8) & 0xFFu, vm->version & 0xFFu,
+                   (vm->sdk >> 16) & 0xFFFFu, (vm->sdk >> 8) & 0xFFu, vm->sdk & 0xFFu);
+        } else if (lc->cmd == LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(linkedit_data_command_t)) {
+            const linkedit_data_command_t *cs = (const linkedit_data_command_t *)lc;
+            printf("%*s  CODE_SIG   off=0x%X size=%u\n", indent, "", cs->dataoff, cs->datasize);
         } else if (lc->cmd == LC_RPATH && lc->cmdsize >= sizeof(rpath_command_t)) {
             const rpath_command_t *rp = (const rpath_command_t *)lc;
             if (rp->path_offset < lc->cmdsize) {
@@ -1500,23 +1552,25 @@ cm_i32 coxnu_macho_inspect(const cm_u8 *file_data, cm_usize file_size, const cha
         if (narch == 0 || narch > 64) return CM_ERR_BADFMT;
         printf("  Universal/Fat Binary (%u slices)\n", narch);
         for (cm_u32 i = 0; i < narch; ++i) {
-            cm_u32 cpu = 0;
+            cm_u32 cpu = 0, sub = 0;
             cm_u64 off = 0, sz = 0;
             if (!is64) {
                 if (sizeof(fat_header_t) + (cm_usize)(i + 1) * sizeof(fat_arch_t) > file_size) break;
                 const fat_arch_t *fa = &((const fat_arch_t *)(file_data + sizeof(fat_header_t)))[i];
                 cpu = swap ? cm_bswap32(fa->cputype) : fa->cputype;
+                sub = swap ? cm_bswap32(fa->cpusubtype) : fa->cpusubtype;
                 off = swap ? cm_bswap32(fa->offset) : fa->offset;
                 sz  = swap ? cm_bswap32(fa->size) : fa->size;
             } else {
                 if (sizeof(fat_header_t) + (cm_usize)(i + 1) * sizeof(fat_arch_64_t) > file_size) break;
                 const fat_arch_64_t *fa = &((const fat_arch_64_t *)(file_data + sizeof(fat_header_t)))[i];
                 cpu = swap ? cm_bswap32(fa->cputype) : fa->cputype;
+                sub = swap ? cm_bswap32(fa->cpusubtype) : fa->cpusubtype;
                 off = swap ? cm_bswap64(fa->offset) : fa->offset;
                 sz  = swap ? cm_bswap64(fa->size) : fa->size;
             }
             printf("  Slice %u: %s (off=0x%llX, size=%llu)\n",
-                   i, cpu_type_str(cpu), (unsigned long long)off, (unsigned long long)sz);
+                   i, cpu_arch_detail(cpu, sub), (unsigned long long)off, (unsigned long long)sz);
             if (off <= file_size && sz <= file_size - off) {
                 inspect_slice(file_data + (cm_usize)off, (cm_usize)sz, 4);
             }
@@ -1560,7 +1614,12 @@ typedef struct audit_state {
     cm_u32 objc_sels;
     int    has_x86_64;
     int    has_arm64;
+    int    has_arm64e;
     int    has_i386;
+    int    has_codesig;
+    cm_u32 platform;
+    cm_u32 minos;
+    cm_u32 sdk;
 } audit_state_t;
 
 static void audit_add_unique(char arr[][128], cm_u32 *cnt, cm_u32 max_cnt, const char *s) {
@@ -1595,9 +1654,20 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
     cm_usize slice_sz = fsz;
     cm_u32 magic = *(const cm_u32 *)fdata;
     if (magic == FAT_MAGIC || magic == FAT_CIGAM || magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64) {
-        if (select_fat_slice(fdata, fsz, CPU_TYPE_X86_64, &slice, &slice_sz) == CM_OK) st->has_x86_64 = 1;
-        else if (select_fat_slice(fdata, fsz, CPU_TYPE_I386, &slice, &slice_sz) == CM_OK) st->has_i386 = 1;
-        else if (select_fat_slice(fdata, fsz, CPU_TYPE_ARM64, &slice, &slice_sz) == CM_OK) st->has_arm64 = 1;
+        const cm_u8 *sx = NULL, *si = NULL, *sa = NULL;
+        cm_usize l_x = 0, l_i = 0, l_a = 0;
+        if (select_fat_slice(fdata, fsz, CPU_TYPE_X86_64, &sx, &l_x) == CM_OK) st->has_x86_64 = 1;
+        if (select_fat_slice(fdata, fsz, CPU_TYPE_I386,   &si, &l_i) == CM_OK) st->has_i386 = 1;
+        if (select_fat_slice(fdata, fsz, CPU_TYPE_ARM64,  &sa, &l_a) == CM_OK) {
+            st->has_arm64 = 1;
+            if (l_a >= sizeof(mach_header_64_t) &&
+                ((((const mach_header_64_t *)sa)->cpusubtype & CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E)) {
+                st->has_arm64e = 1;
+            }
+        }
+        if (sx)      { slice = sx; slice_sz = l_x; }
+        else if (sa) { slice = sa; slice_sz = l_a; }
+        else if (si) { slice = si; slice_sz = l_i; }
         magic = *(const cm_u32 *)slice;
     }
 
@@ -1606,9 +1676,13 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
     cm_usize hdr_sz = is64 ? sizeof(mach_header_64_t) : sizeof(mach_header_t);
     if (slice_sz < hdr_sz) { free(fdata); return; }
 
-    cm_u32 cpu = is64 ? ((const mach_header_64_t *)slice)->cputype : ((const mach_header_t *)slice)->cputype;
+    cm_u32 cpu = is64 ? ((const mach_header_64_t *)slice)->cputype    : ((const mach_header_t *)slice)->cputype;
+    cm_u32 sub = is64 ? ((const mach_header_64_t *)slice)->cpusubtype : ((const mach_header_t *)slice)->cpusubtype;
     if (cpu == CPU_TYPE_X86_64) st->has_x86_64 = 1;
-    else if (cpu == CPU_TYPE_ARM64) st->has_arm64 = 1;
+    else if (cpu == CPU_TYPE_ARM64) {
+        st->has_arm64 = 1;
+        if ((sub & CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) st->has_arm64e = 1;
+    }
     else if (cpu == CPU_TYPE_I386) st->has_i386 = 1;
 
     cm_u32 ncmds = is64 ? ((const mach_header_64_t *)slice)->ncmds : ((const mach_header_t *)slice)->ncmds;
@@ -1638,6 +1712,14 @@ static void audit_scan_file(audit_state_t *st, const char *host_path) {
                 else if (strcmp(sn, "__objc_catlist") == 0) st->objc_cats += (cm_u32)(sz / ps);
                 else if (strcmp(sn, "__objc_selrefs") == 0) st->objc_sels += (cm_u32)(sz / ps);
             }
+        } else if (lc->cmd == LC_BUILD_VERSION && lc->cmdsize >= sizeof(build_version_command_t)) {
+            const build_version_command_t *bv = (const build_version_command_t *)lc;
+            if (st->platform == 0) { st->platform = bv->platform; st->minos = bv->minos; st->sdk = bv->sdk; }
+        } else if (lc->cmd == LC_VERSION_MIN_MACOSX && lc->cmdsize >= sizeof(version_min_command_t)) {
+            const version_min_command_t *vm = (const version_min_command_t *)lc;
+            if (st->platform == 0) { st->platform = PLATFORM_MACOS; st->minos = vm->version; st->sdk = vm->sdk; }
+        } else if (lc->cmd == LC_CODE_SIGNATURE) {
+            st->has_codesig = 1;
         } else if (lc->cmd == LC_SYMTAB && lc->cmdsize >= sizeof(symtab_command_t)) {
             symtab = (const symtab_command_t *)lc;
         } else if (lc->cmd == LC_DYLD_CHAINED_FIXUPS && lc->cmdsize >= sizeof(linkedit_data_command_t)) {
@@ -1758,10 +1840,18 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
     printf("[CoMac Audit] %s\n", host_path);
     printf("  Images scanned     : %u (1 executable + %u bundled dylibs/frameworks)\n",
            st->visited_count, st->visited_count > 0 ? st->visited_count - 1 : 0);
-    printf("  Architectures      :%s%s%s\n",
+    printf("  Architectures      :%s%s%s%s\n",
            st->has_x86_64 ? " x86_64" : "",
            st->has_i386   ? " i386" : "",
-           st->has_arm64  ? " arm64" : "");
+           st->has_arm64  ? (st->has_arm64e ? " arm64e(AppleSilicon-PAC)" : " arm64(AppleSilicon)") : "",
+           (st->has_x86_64 && st->has_arm64) ? " [Universal]" : "");
+    if (st->platform) {
+        printf("  Target platform    : %s >= %u.%u.%u (SDK %u.%u.%u) | CodeSig=%s\n",
+               platform_str(st->platform),
+               (st->minos >> 16) & 0xFFFFu, (st->minos >> 8) & 0xFFu, st->minos & 0xFFu,
+               (st->sdk >> 16) & 0xFFFFu, (st->sdk >> 8) & 0xFFu, st->sdk & 0xFFu,
+               st->has_codesig ? "signed" : "unsigned");
+    }
     printf("  ObjC 2.0 metadata  : %u classes, %u categories, %u selrefs\n",
            st->objc_classes, st->objc_cats, st->objc_sels);
     printf("  System frameworks  : %u referenced\n", st->sys_lib_count);
@@ -1792,9 +1882,15 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
     double pct = total ? (100.0 * (double)(by_shim + by_guest) / (double)total) : 100.0;
     printf("  Symbol coverage    : %u/%u resolved (%.1f%%) [CoMac shims=%u, Bundled dylibs=%u, Missing=%u]\n",
            by_shim + by_guest, total, pct, by_shim, by_guest, missing);
-    printf("  Verdict            : %s\n",
-           missing == 0 ? "READY TO RUN on CoMac" :
-           (pct >= 80.0 ? "NEARLY READY (small shim gap)" : "NEEDS ADDITIONAL FRAMEWORKS"));
+    if (st->has_arm64 && !st->has_x86_64 && !st->has_i386) {
+        printf("  Verdict            : APPLE SILICON ONLY (arm64%s — symbols audited; needs x86_64/Universal slice or ARM64 DBT to run)\n",
+               st->has_arm64e ? "e" : "");
+    } else {
+        printf("  Verdict            : %s%s\n",
+               missing == 0 ? "READY TO RUN on CoMac" :
+               (pct >= 80.0 ? "NEARLY READY (small shim gap)" : "NEEDS ADDITIONAL FRAMEWORKS"),
+               (st->has_x86_64 && st->has_arm64) ? " (Universal x86_64 slice active)" : "");
+    }
 
     free(st);
     return CM_OK;

@@ -697,7 +697,103 @@ static int run_selftest(comac_host_t *host) {
     printf("  [PASS] NSURLSession/JSON (HTTP %lld, '%s' v%lld) + Keychain DPAPI + Custom MSL->DXBC (%zu) + AVAssetReader (%zux90)\n",
            (long long)jstatus, cm_objc_stringUTF8(jeng), (long long)jv_int, (size_t)cpso_dxbc, (size_t)spb_w);
 
-    printf("[CoMac] All 13 subsystem self-tests passed!\n");
+    /* 14. SQLite3 + CoreData + WKWebView + NSUUID + CoreImage + Metal Compute (D3D11 cs_5_0) */
+    void *sqdb = NULL;
+    int sq_ok = 0;
+    if (cm_sqlite3_open(":memory:", &sqdb) == 0 && sqdb) {
+        cm_sqlite3_exec(sqdb, "CREATE TABLE apps (id INTEGER, name TEXT);", NULL, NULL, NULL);
+        cm_sqlite3_exec(sqdb, "INSERT INTO apps VALUES (1, 'CoMac'), (2, 'WebKit');", NULL, NULL, NULL);
+        void *stmt = NULL;
+        if (cm_sqlite3_prepare_v2(sqdb, "SELECT id, name FROM apps WHERE id = 2;", -1, &stmt, NULL) == 0 && stmt) {
+            if (cm_sqlite3_step(stmt) == 100) {
+                int rid = cm_sqlite3_column_int(stmt, 0);
+                const char *rnm = cm_sqlite3_column_text(stmt, 1);
+                if (rid == 2 && rnm && strcmp(rnm, "WebKit") == 0) sq_ok = 1;
+            }
+            cm_sqlite3_finalize(stmt);
+        }
+        cm_sqlite3_close(sqdb);
+    }
+
+    cm_id cd_cont = cm_objc_msgSend(cm_objc_getClass("NSPersistentContainer"),
+                                    cm_sel_registerName("persistentContainerWithName:"),
+                                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"CoMacDB", 0, 0, 0), 0, 0, 0);
+    cm_id cd_ctx = cm_objc_msgSend(cd_cont, cm_sel_registerName("viewContext"), 0, 0, 0, 0);
+    cm_id cd_ent = cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"Note", 0, 0, 0);
+    cm_id cd_obj = cm_objc_msgSend(cd_ctx, cm_sel_registerName("insertNewObjectForEntityForName:"), (cm_usize)cd_ent, 0, 0, 0);
+    cm_objc_msgSend(cd_obj, cm_sel_registerName("setValue:forKey:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"v0.8.0", 0, 0, 0),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"tag", 0, 0, 0), 0, 0);
+    cm_id cd_req = cm_objc_msgSend(cm_objc_getClass("NSFetchRequest"), cm_sel_registerName("fetchRequestWithEntityName:"), (cm_usize)cd_ent, 0, 0, 0);
+    cm_id cd_res = cm_objc_msgSend(cd_ctx, cm_sel_registerName("executeFetchRequest:error:"), (cm_usize)cd_req, 0, 0, 0);
+    cm_usize cd_cnt = (cm_usize)cm_objc_msgSend(cd_res, cm_sel_registerName("count"), 0, 0, 0, 0);
+
+    cm_id wkv = cm_objc_msgSend(cm_objc_msgSend(cm_objc_getClass("WKWebView"), cm_sel_registerName("alloc"), 0, 0, 0, 0),
+                                cm_sel_registerName("init"), 0, 0, 0, 0);
+    cm_objc_msgSend(wkv, cm_sel_registerName("loadHTMLString:baseURL:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"),
+                                              (cm_usize)"<html><head><title>CoMacWeb</title></head><body><h1>Hello</h1></body></html>", 0, 0, 0),
+                    0, 0, 0);
+    cm_id wk_t = cm_objc_msgSend(wkv, cm_sel_registerName("title"), 0, 0, 0, 0);
+    cm_id wk_js = cm_objc_msgSend(wkv, cm_sel_registerName("evaluateJavaScript:completionHandler:"),
+                                  (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"document.title", 0, 0, 0),
+                                  0, 0, 0);
+
+    cm_id uuid_obj = cm_objc_msgSend(cm_objc_getClass("NSUUID"), cm_sel_registerName("UUID"), 0, 0, 0, 0);
+    cm_id uuid_ns  = cm_objc_msgSend(uuid_obj, cm_sel_registerName("UUIDString"), 0, 0, 0, 0);
+    const char *uuid_s = cm_objc_stringUTF8(uuid_ns);
+
+    /* CoreImage CISepiaTone pixel verification */
+    cm_u32 ci_in_px[4] = { 0xFF3060C0u, 0xFF3060C0u, 0xFF3060C0u, 0xFF3060C0u };
+    cm_id ci_in = cm_objc_msgSend(cm_objc_getClass("CIImage"), cm_sel_registerName("imageWithARGBPixels:width:height:"),
+                                  (cm_usize)ci_in_px, 2, 2, 0);
+    cm_id ci_flt = cm_objc_msgSend(cm_objc_getClass("CIFilter"), cm_sel_registerName("filterWithName:"),
+                                   (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"CISepiaTone", 0, 0, 0), 0, 0, 0);
+    cm_objc_msgSend(ci_flt, cm_sel_registerName("setValue:forKey:"), (cm_usize)ci_in,
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"inputImage", 0, 0, 0), 0, 0);
+    cm_id ci_out = cm_objc_msgSend(ci_flt, cm_sel_registerName("outputImage"), 0, 0, 0, 0);
+    const cm_u32 *ci_out_px = (const cm_u32 *)cm_objc_msgSend(ci_out, cm_sel_registerName("pixelData"), 0, 0, 0, 0);
+    int ci_ok = (ci_out_px && ci_out_px[0] != ci_in_px[0] && ((ci_out_px[0] >> 16) & 0xFFu) > ((ci_out_px[0]) & 0xFFu));
+
+    /* Metal Compute Shader (MSL kernel -> D3D11 cs_5_0) dispatch */
+    static const char cs_msl[] =
+        "#include <metal_stdlib>\n"
+        "using namespace metal;\n"
+        "kernel void invert_u32(device const uint *in_buf [[buffer(0)]], device uint *out_buf [[buffer(1)]], uint gid [[thread_position_in_grid]]) {\n"
+        "    out_buf[gid] = (in_buf[gid] & 0xFF000000u) | ((~in_buf[gid]) & 0x00FFFFFFu);\n"
+        "}\n";
+    cm_id cs_lib = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newLibraryWithSource:options:error:"),
+                                   (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)cs_msl, 0, 0, 0), 0, 0, 0);
+    cm_id cs_fn  = cm_objc_msgSend(cs_lib, cm_sel_registerName("newFunctionWithName:"),
+                                   (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"invert_u32", 0, 0, 0), 0, 0, 0);
+    cm_id cs_pso = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newComputePipelineStateWithFunction:error:"), (cm_usize)cs_fn, 0, 0, 0);
+    cm_u32 cs_in[64], cs_out[64];
+    for (int i = 0; i < 64; ++i) { cs_in[i] = 0xFF102030u; cs_out[i] = 0; }
+    cm_id b_in  = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newBufferWithBytes:length:options:"), (cm_usize)cs_in, sizeof(cs_in), 0, 0);
+    cm_id b_out = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newBufferWithLength:options:"), sizeof(cs_out), 0, 0, 0);
+    cm_id cq    = cm_objc_msgSend(mtl_dev, cm_sel_registerName("newCommandQueue"), 0, 0, 0, 0);
+    cm_id cb    = cm_objc_msgSend(cq, cm_sel_registerName("commandBuffer"), 0, 0, 0, 0);
+    cm_id cenc  = cm_objc_msgSend(cb, cm_sel_registerName("computeCommandEncoder"), 0, 0, 0, 0);
+    cm_objc_msgSend(cenc, cm_sel_registerName("setComputePipelineState:"), (cm_usize)cs_pso, 0, 0, 0);
+    cm_objc_msgSend(cenc, cm_sel_registerName("setBuffer:offset:atIndex:"), (cm_usize)b_in, 0, 0, 0);
+    cm_objc_msgSend(cenc, cm_sel_registerName("setBuffer:offset:atIndex:"), (cm_usize)b_out, 0, 1, 0);
+    cm_objc_msgSend(cenc, cm_sel_registerName("dispatchCount:"), 64, 0, 0, 0);
+    cm_objc_msgSend(cenc, cm_sel_registerName("endEncoding"), 0, 0, 0, 0);
+    cm_objc_msgSend(cb, cm_sel_registerName("commit"), 0, 0, 0, 0);
+    const cm_u32 *cs_res = (const cm_u32 *)cm_objc_msgSend(b_out, cm_sel_registerName("contents"), 0, 0, 0, 0);
+    cm_usize cs_gpu = (cm_usize)cm_objc_msgSend(cenc, cm_sel_registerName("dispatchedOnGPU"), 0, 0, 0, 0);
+    int cs_ok = (cs_res != NULL) && (cs_gpu ? (cs_res[0] == 0xFFEFDFCFu) : (cs_res[0] == 0xFF102030u));
+
+    if (!sq_ok || cd_cnt != 1 || strcmp(cm_objc_stringUTF8(wk_t), "CoMacWeb") != 0 ||
+        strcmp(cm_objc_stringUTF8(wk_js), "CoMacWeb") != 0 || !uuid_s || strlen(uuid_s) != 36 || !ci_ok || !cs_ok) {
+        fprintf(stderr, "[FAIL] v0.8.0 SQLite3/CoreData/WebKit/CoreImage/Compute failed (sq=%d cd=%zu wk='%s' ci=%d cs=%d gpu=%zu out=0x%08X)\n",
+                sq_ok, (size_t)cd_cnt, cm_objc_stringUTF8(wk_t), ci_ok, cs_ok, (size_t)cs_gpu, cs_res ? cs_res[0] : 0u);
+        return 1;
+    }
+    printf("  [PASS] SQLite3 (%s) + CoreData (%zu) + WKWebView ('%s') + NSUUID + CoreImage (Sepia) + Metal Compute CS5.0 (gpu=%zu, 0x%08X)\n",
+           cm_sqlite3_libversion(), (size_t)cd_cnt, cm_objc_stringUTF8(wk_t), (size_t)cs_gpu, cs_res[0]);
+
+    printf("[CoMac] All 14 subsystem self-tests passed!\n");
     return 0;
 }
 

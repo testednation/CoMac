@@ -29,6 +29,7 @@ CORE_SRCS := \
 	runtime/media_gpu_shim.c \
 	runtime/d3d11_metal_shim.c \
 	runtime/avfoundation_shim.c \
+	runtime/webkit_coredata_shim.c \
 	host/comac_backend.c \
 	host/comac_cofs.c \
 	host/comac_cowin.c \

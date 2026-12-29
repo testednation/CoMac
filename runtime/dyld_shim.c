@@ -138,6 +138,8 @@ static const dyld_export_t g_exports[] = {
     { "_memcpy",                      (void *)darwin_memcpy,               DYLD_KIND_FUNC },
     { "_memmove",                     (void *)darwin_memmove,              DYLD_KIND_FUNC },
     { "_memset",                      (void *)darwin_memset,               DYLD_KIND_FUNC },
+    { "_bzero",                       (void *)darwin_bzero,                DYLD_KIND_FUNC },
+    { "___bzero",                     (void *)darwin_bzero,                DYLD_KIND_FUNC },
     { "_memcmp",                      (void *)darwin_memcmp,               DYLD_KIND_FUNC },
     { "_memchr",                      (void *)darwin_memchr,               DYLD_KIND_FUNC },
     { "_strlen",                      (void *)darwin_strlen,               DYLD_KIND_FUNC },
@@ -539,6 +541,7 @@ cm_i32 dyld_init(dyld_state_t *ds, coxnu_alloc_exec_fn alloc_exec,
     appkit_drawing_register_objc_classes();
     media_gpu_register_objc_classes();
     avfoundation_register_objc_classes();
+    webkit_coredata_register_objc_classes();
     return CM_OK;
 }
 
@@ -731,6 +734,9 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
     }
     if (!sub_ptr) {
         sub_ptr = network_security_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
+    }
+    if (!sub_ptr) {
+        sub_ptr = webkit_coredata_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);
     }
     if (!sub_ptr) {
         sub_ptr = avfoundation_shim_resolve_symbol(sym_name, &sub_kind, &canon_name);

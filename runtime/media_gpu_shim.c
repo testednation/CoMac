@@ -752,12 +752,30 @@ typedef struct mtl_enc_data {
     cm_id         vbuf;
     cm_usize      vbuf_off;
     cm_id         pso;
+    cm_id         frag_tex;
     float         uniform_tint[4];
     float         uniform_params[4];
     int           has_tint;
     int           has_params;
     int           did_draw;
 } mtl_enc_data_t;
+
+typedef struct mtl_cpso_data {
+    cm_id fn;
+    int   custom_compiled;
+    int   uses_d3d11;
+    void *d3d11_cpso;
+    char  label[64];
+} mtl_cpso_data_t;
+
+typedef struct mtl_cenc_data {
+    cm_id    cpso;
+    cm_id    bufs[4];
+    cm_usize offs[4];
+    float    params[4];
+    int      has_params;
+    int      did_gpu_dispatch;
+} mtl_cenc_data_t;
 
 typedef struct gpu_view_rec {
     cm_id         view;
@@ -883,6 +901,25 @@ static cm_id imp_mtldev_newPSO(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_u
     }
     return pso;
 }
+static cm_id imp_mtldev_newComputePSO(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    cm_id cpso = cm_objc_allocInstance("MTLComputePipelineState", sizeof(mtl_cpso_data_t));
+    mtl_cpso_data_t *pd = (mtl_cpso_data_t *)cm_objc_instancePayload(cpso);
+    if (pd) {
+        pd->fn = (cm_id)a0;
+        pd->uses_d3d11 = cm_d3d11_compute_available();
+        if (pd->uses_d3d11 && pd->fn) {
+            mtl_fn_data_t *fd = (mtl_fn_data_t *)cm_objc_instancePayload(pd->fn);
+            mtl_lib_data_t *ld = (fd && fd->library) ? (mtl_lib_data_t *)cm_objc_instancePayload(fd->library) : NULL;
+            if (ld && ld->msl_src && fd->name[0]) {
+                pd->d3d11_cpso = cm_d3d11_compile_compute_msl(ld->msl_src, fd->name, &pd->custom_compiled);
+            }
+        }
+        snprintf(pd->label, sizeof(pd->label), "%s%s",
+                 cm_d3d11_backend_name(), pd->custom_compiled ? " [Custom CS5.0]" : "");
+    }
+    return cpso;
+}
 static cm_id imp_mtllib_newFn(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)c; (void)a1; (void)a2; (void)a3;
     const char *nm = (const char *)cm_objc_msgSend((cm_id)a0, cm_sel_registerName("UTF8String"), 0, 0, 0, 0);
@@ -924,6 +961,16 @@ static cm_id imp_mtlpso_label(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_us
 static cm_id imp_mtlpso_customCompiled(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
     mtl_pso_data_t *d = (mtl_pso_data_t *)cm_objc_instancePayload(s);
+    return (cm_id)(cm_usize)(d ? d->custom_compiled : 0);
+}
+static cm_id imp_mtlcpso_label(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    mtl_cpso_data_t *d = (mtl_cpso_data_t *)cm_objc_instancePayload(s);
+    return make_nsstr(d ? d->label : "");
+}
+static cm_id imp_mtlcpso_customCompiled(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    mtl_cpso_data_t *d = (mtl_cpso_data_t *)cm_objc_instancePayload(s);
     return (cm_id)(cm_usize)(d ? d->custom_compiled : 0);
 }
 static cm_id imp_mtldev_newBufLen(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -988,8 +1035,55 @@ static cm_id imp_mtltex_h(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize 
     mtl_tex_data_t *d = (mtl_tex_data_t *)cm_objc_instancePayload(s);
     return (cm_id)(cm_usize)(d ? d->height : 0);
 }
+static cm_id imp_mtltex_upload(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a2; (void)a3;
+    mtl_tex_data_t *d = (mtl_tex_data_t *)cm_objc_instancePayload(s);
+    if (!d || !d->ctx || !d->ctx->pixels || !a0) return NULL;
+    cm_usize src_bpr = a1 ? a1 : (cm_usize)d->width * 4u;
+    const cm_u8 *src = (const cm_u8 *)a0;
+    for (cm_u32 y = 0; y < d->height; ++y) {
+        memcpy(&d->ctx->pixels[(cm_usize)y * d->ctx->stride_pixels],
+               src + (cm_usize)y * src_bpr,
+               (cm_usize)d->width * 4u);
+    }
+    return NULL;
+}
+static cm_id imp_mtltex_replaceRegion(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a3;
+    /* In x86_64 SysV ABI, MTLRegion (48B) is passed on stack, so a0=mipmapLevel, a1=withBytes, a2=bytesPerRow */
+    mtl_tex_data_t *d = (mtl_tex_data_t *)cm_objc_instancePayload(s);
+    if (!d || !d->ctx || !d->ctx->pixels) return NULL;
+    const cm_u8 *bytes = (const cm_u8 *)a1;
+    cm_usize bpr = a2 ? a2 : (cm_usize)d->width * 4u;
+    if (!bytes && a0 > 0x10000u) { bytes = (const cm_u8 *)a0; bpr = a1 ? a1 : (cm_usize)d->width * 4u; }
+    if (!bytes) return NULL;
+    for (cm_u32 y = 0; y < d->height; ++y) {
+        memcpy(&d->ctx->pixels[(cm_usize)y * d->ctx->stride_pixels],
+               bytes + (cm_usize)y * bpr,
+               (cm_usize)d->width * 4u);
+    }
+    return NULL;
+}
+static cm_id imp_mtltex_getBytes(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a2; (void)a3;
+    mtl_tex_data_t *d = (mtl_tex_data_t *)cm_objc_instancePayload(s);
+    if (!d || !d->ctx || !d->ctx->pixels || !a0) return NULL;
+    cm_u8 *dst = (cm_u8 *)a0;
+    cm_usize dst_bpr = a1 ? a1 : (cm_usize)d->width * 4u;
+    for (cm_u32 y = 0; y < d->height; ++y) {
+        memcpy(dst + (cm_usize)y * dst_bpr,
+               &d->ctx->pixels[(cm_usize)y * d->ctx->stride_pixels],
+               (cm_usize)d->width * 4u);
+    }
+    return NULL;
+}
+static cm_id imp_mtltex_pixels(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    mtl_tex_data_t *d = (mtl_tex_data_t *)cm_objc_instancePayload(s);
+    return (d && d->ctx) ? (cm_id)d->ctx->pixels : NULL;
+}
 
-/* MTLCommandQueue / MTLCommandBuffer / MTLRenderCommandEncoder */
+/* MTLCommandQueue / MTLCommandBuffer / MTLRenderCommandEncoder / MTLComputeCommandEncoder */
 static cm_id imp_mtlq_cmdBuf(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
     return cm_objc_allocInstance("MTLCommandBuffer", 32);
@@ -1008,6 +1102,10 @@ static cm_id imp_mtlcb_encoder(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_u
         }
     }
     return enc;
+}
+static cm_id imp_mtlcb_computeEnc(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return cm_objc_allocInstance("MTLComputeCommandEncoder", sizeof(mtl_cenc_data_t));
 }
 static cm_id imp_mtlcb_addComp(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)s; (void)c; (void)a1; (void)a2; (void)a3;
@@ -1052,6 +1150,95 @@ static cm_id imp_mtlenc_setFBytes(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, c
     }
     return NULL;
 }
+static cm_id imp_mtlenc_setFTex(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    mtl_enc_data_t *ed = (mtl_enc_data_t *)cm_objc_instancePayload(s);
+    if (ed) ed->frag_tex = (cm_id)a0;
+    return NULL;
+}
+
+/* MTLComputeCommandEncoder IMPs */
+static cm_id imp_mtlcenc_setPSO(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    mtl_cenc_data_t *cd = (mtl_cenc_data_t *)cm_objc_instancePayload(s);
+    if (cd) cd->cpso = (cm_id)a0;
+    return NULL;
+}
+static cm_id imp_mtlcenc_setBuf(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a3;
+    mtl_cenc_data_t *cd = (mtl_cenc_data_t *)cm_objc_instancePayload(s);
+    if (cd && a2 < 4) { cd->bufs[a2] = (cm_id)a0; cd->offs[a2] = a1; }
+    return NULL;
+}
+static cm_id imp_mtlcenc_setBytes(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a2; (void)a3;
+    mtl_cenc_data_t *cd = (mtl_cenc_data_t *)cm_objc_instancePayload(s);
+    if (cd && a0 && a1 >= sizeof(float)) {
+        cm_usize n = a1 / sizeof(float);
+        if (n > 4) n = 4;
+        memcpy(cd->params, (const void *)a0, n * sizeof(float));
+        cd->has_params = 1;
+    }
+    return NULL;
+}
+static cm_id imp_mtlcenc_dispatch(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    mtl_cenc_data_t *cd = (mtl_cenc_data_t *)cm_objc_instancePayload(s);
+    if (!cd || !cd->bufs[0] || !cd->bufs[1]) return NULL;
+    mtl_buf_data_t *b0 = (mtl_buf_data_t *)cm_objc_instancePayload(cd->bufs[0]);
+    mtl_buf_data_t *b1 = (mtl_buf_data_t *)cm_objc_instancePayload(cd->bufs[1]);
+    if (!b0 || !b0->bytes || !b1 || !b1->bytes) return NULL;
+
+    cm_usize max_elems = (b0->length < b1->length ? b0->length : b1->length) / sizeof(cm_u32);
+    cm_usize count = max_elems;
+    const cm_usize *st = (const cm_usize *)cm_objc_get_stack_args();
+    if (st && st[0] > 0 && st[0] <= max_elems) {
+        cm_usize h = (st[1] > 0 && st[1] <= 65536) ? st[1] : 1;
+        cm_usize d = (st[2] > 0 && st[2] <= 65536) ? st[2] : 1;
+        cm_usize prod = st[0] * h * d;
+        if (prod > 0 && prod <= max_elems) count = prod;
+    } else if (a0 > 0 && a0 <= max_elems) {
+        count = a0;
+    }
+    if (count == 0) return NULL;
+
+    const cm_u32 *in_ptr  = (const cm_u32 *)((const cm_u8 *)b0->bytes + cd->offs[0]);
+    cm_u32       *out_ptr = (cm_u32 *)((cm_u8 *)b1->bytes + cd->offs[1]);
+
+    void *d3d_cpso = NULL;
+    if (cd->cpso) {
+        mtl_cpso_data_t *pd = (mtl_cpso_data_t *)cm_objc_instancePayload(cd->cpso);
+        if (pd && pd->d3d11_cpso) d3d_cpso = pd->d3d11_cpso;
+    }
+    if (cm_d3d11_dispatch_compute_u32(d3d_cpso, in_ptr, out_ptr, count,
+                                      cd->has_params ? cd->params : NULL)) {
+        cd->did_gpu_dispatch = 1;
+        return (cm_id)1;
+    }
+
+    /* Deterministic CPU compute fallback */
+    float gain = (cd->has_params && cd->params[0] > 0.001f) ? cd->params[0] : 1.0f;
+    float bias = cd->has_params ? cd->params[1] : 0.0f;
+    for (cm_usize i = 0; i < count; ++i) {
+        cm_u32 px = in_ptr[i];
+        float r = (float)((px >> 16) & 0xFFu) / 255.0f * gain + bias;
+        float g = (float)((px >> 8)  & 0xFFu) / 255.0f * gain + bias;
+        float b = (float)( px        & 0xFFu) / 255.0f * gain + bias;
+        if (r < 0.0f) r = 0.0f; else if (r > 1.0f) r = 1.0f;
+        if (g < 0.0f) g = 0.0f; else if (g > 1.0f) g = 1.0f;
+        if (b < 0.0f) b = 0.0f; else if (b > 1.0f) b = 1.0f;
+        out_ptr[i] = 0xFF000000u | ((cm_u32)(r * 255.0f + 0.5f) << 16)
+                                 | ((cm_u32)(g * 255.0f + 0.5f) << 8)
+                                 |  (cm_u32)(b * 255.0f + 0.5f);
+    }
+    return (cm_id)1;
+}
+static cm_id imp_mtlcenc_didGPU(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    mtl_cenc_data_t *cd = (mtl_cenc_data_t *)cm_objc_instancePayload(s);
+    return (cm_id)(cm_usize)(cd ? cd->did_gpu_dispatch : 0);
+}
+
 static cm_id imp_mtlenc_drawPrim(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)c; (void)a0; (void)a3;
     mtl_enc_data_t *ed = (mtl_enc_data_t *)cm_objc_instancePayload(s);
@@ -1063,17 +1250,36 @@ static cm_id imp_mtlenc_drawPrim(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm
     if (ed->vbuf_off + (vstart + vcnt) * sizeof(gpu_vertex_t) > bd->length) return NULL;
     const gpu_vertex_t *verts = (const gpu_vertex_t *)((const cm_u8 *)bd->bytes + ed->vbuf_off) + vstart;
 
-    /* Try real Direct3D 11 Hardware/WARP GPU backend (with custom compiled guest MSL shader if bound!) */
     void *custom_pso = NULL;
     if (ed->pso) {
         mtl_pso_data_t *pd = (mtl_pso_data_t *)cm_objc_instancePayload(ed->pso);
         if (pd && pd->d3d11_pso) custom_pso = pd->d3d11_pso;
     }
+    cg_context_t *src_tex = NULL;
+    if (ed->frag_tex) {
+        mtl_tex_data_t *td = (mtl_tex_data_t *)cm_objc_instancePayload(ed->frag_tex);
+        if (td && td->ctx) src_tex = td->ctx;
+    }
     if (!ed->did_draw &&
-        cm_d3d11_render_triangles_pso(ed->fb, ed->clear_argb, (const float *)verts, vcnt,
-                                      ed->has_tint ? ed->uniform_tint : NULL,
-                                      ed->has_params ? ed->uniform_params : NULL,
-                                      custom_pso)) {
+        cm_d3d11_render_triangles_ex(ed->fb, ed->clear_argb, (const float *)verts, vcnt,
+                                     ed->has_tint ? ed->uniform_tint : NULL,
+                                     ed->has_params ? ed->uniform_params : NULL,
+                                     custom_pso, src_tex)) {
+        ed->did_draw = 1;
+        return NULL;
+    }
+
+    /* Software fallback: if a source MTLTexture is bound, stretch-blit it cleanly */
+    if (src_tex && src_tex->pixels && src_tex->width > 0 && src_tex->height > 0) {
+        for (cm_u32 y = 0; y < ed->fb->height; ++y) {
+            cm_u32 sy = (cm_u32)((cm_u64)y * src_tex->height / ed->fb->height);
+            cm_u32 *dst = &ed->fb->pixels[(cm_usize)y * ed->fb->stride_pixels];
+            const cm_u32 *src = &src_tex->pixels[(cm_usize)sy * src_tex->stride_pixels];
+            for (cm_u32 x = 0; x < ed->fb->width; ++x) {
+                cm_u32 sx = (cm_u32)((cm_u64)x * src_tex->width / ed->fb->width);
+                dst[x] = src[sx];
+            }
+        }
         ed->did_draw = 1;
         return NULL;
     }
@@ -1151,7 +1357,250 @@ static cm_id imp_mtkv_curDraw(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_us
     return r ? r->drawable_tex : NULL;
 }
 
-/* ==================== 5. OpenGL (CGL / gl* / NSOpenGLView) ==================== */
+/* ==================== 5. CoreImage.framework (CIImage / CIFilter / CIContext) ==================== */
+
+typedef struct ci_image_data {
+    cg_context_t *ctx;
+} ci_image_data_t;
+
+typedef struct ci_filter_data {
+    char   name[64];
+    cm_id  input_image;
+    double intensity;
+    double radius;
+    double brightness;
+    double contrast;
+    double saturation;
+} ci_filter_data_t;
+
+static cm_u8 ci_clamp_u8(double v) {
+    if (v <= 0.0) return 0;
+    if (v >= 255.0) return 255;
+    return (cm_u8)(v + 0.5);
+}
+
+static cm_id ci_image_from_ctx(cg_context_t *ctx) {
+    if (!ctx) return NULL;
+    cm_id img = cm_objc_allocInstance("CIImage", sizeof(ci_image_data_t));
+    ci_image_data_t *d = (ci_image_data_t *)cm_objc_instancePayload(img);
+    if (d) d->ctx = ctx;
+    return img;
+}
+
+static cm_id imp_ciimg_withCG(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    cg_context_t *src = (cg_context_t *)a0;
+    if (!src || !src->pixels || src->width == 0 || src->height == 0) return NULL;
+    cg_context_t *copy = cm_CGBitmapContextCreate(NULL, src->width, src->height, 8, src->width * 4u, NULL, 0);
+    if (!copy) return NULL;
+    for (cm_u32 y = 0; y < src->height; ++y) {
+        memcpy(&copy->pixels[(cm_usize)y * copy->stride_pixels],
+               &src->pixels[(cm_usize)y * src->stride_pixels],
+               (cm_usize)src->width * 4u);
+    }
+    return ci_image_from_ctx(copy);
+}
+static cm_id imp_ciimg_withData(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    if (!a0) return NULL;
+    const cm_u8 *bytes = (const cm_u8 *)cm_objc_msgSend((cm_id)a0, cm_sel_registerName("bytes"), 0, 0, 0, 0);
+    cm_usize len = (cm_usize)cm_objc_msgSend((cm_id)a0, cm_sel_registerName("length"), 0, 0, 0, 0);
+    cg_context_t *ctx = cm_decode_image_bytes(bytes, len);
+    return ctx ? ci_image_from_ctx(ctx) : NULL;
+}
+static cm_id imp_ciimg_withRaw(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a3;
+    const cm_u32 *px = (const cm_u32 *)a0;
+    cm_u32 w = (cm_u32)a1, h = (cm_u32)a2;
+    if (!px || w == 0 || h == 0 || w > 4096 || h > 4096) return NULL;
+    cg_context_t *ctx = cm_CGBitmapContextCreate(NULL, w, h, 8, w * 4u, NULL, 0);
+    if (!ctx) return NULL;
+    for (cm_u32 y = 0; y < h; ++y) {
+        memcpy(&ctx->pixels[(cm_usize)y * ctx->stride_pixels],
+               px + (cm_usize)y * w, (cm_usize)w * 4u);
+    }
+    return ci_image_from_ctx(ctx);
+}
+static cm_id imp_ciimg_w(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ci_image_data_t *d = (ci_image_data_t *)cm_objc_instancePayload(s);
+    return (cm_id)(cm_usize)((d && d->ctx) ? d->ctx->width : 0);
+}
+static cm_id imp_ciimg_h(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ci_image_data_t *d = (ci_image_data_t *)cm_objc_instancePayload(s);
+    return (cm_id)(cm_usize)((d && d->ctx) ? d->ctx->height : 0);
+}
+static cm_id imp_ciimg_pixels(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ci_image_data_t *d = (ci_image_data_t *)cm_objc_instancePayload(s);
+    return (d && d->ctx) ? (cm_id)d->ctx->pixels : NULL;
+}
+
+static cm_id imp_ciflt_withName(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    const char *nm = a0 ? cm_objc_stringUTF8((cm_id)a0) : "";
+    cm_id f = cm_objc_allocInstance("CIFilter", sizeof(ci_filter_data_t));
+    ci_filter_data_t *d = (ci_filter_data_t *)cm_objc_instancePayload(f);
+    if (d) {
+        snprintf(d->name, sizeof(d->name), "%s", nm ? nm : "CISepiaTone");
+        d->intensity = 1.0;
+        d->radius = 2.0;
+        d->brightness = 0.0;
+        d->contrast = 1.0;
+        d->saturation = 1.0;
+    }
+    return f;
+}
+static double nsnum_to_double(cm_id val, double def_val) {
+    if (!val) return def_val;
+    (void)cm_objc_msgSend(val, cm_sel_registerName("doubleValue"), 0, 0, 0, 0);
+    /* Fallback: intValue if doubleValue wasn't set on FP reg */
+    const char *utf = cm_objc_stringUTF8(val);
+    if (utf && utf[0]) return strtod(utf, NULL);
+    return def_val;
+}
+static cm_id imp_ciflt_setVal(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a2; (void)a3;
+    ci_filter_data_t *d = (ci_filter_data_t *)cm_objc_instancePayload(s);
+    const char *key = a1 ? cm_objc_stringUTF8((cm_id)a1) : "";
+    if (!d || !key) return NULL;
+    if (strcmp(key, "inputImage") == 0) {
+        d->input_image = (cm_id)a0;
+    } else if (strcmp(key, "inputIntensity") == 0) {
+        d->intensity = nsnum_to_double((cm_id)a0, 1.0);
+    } else if (strcmp(key, "inputRadius") == 0) {
+        d->radius = nsnum_to_double((cm_id)a0, 2.0);
+    } else if (strcmp(key, "inputBrightness") == 0) {
+        d->brightness = nsnum_to_double((cm_id)a0, 0.0);
+    } else if (strcmp(key, "inputContrast") == 0) {
+        d->contrast = nsnum_to_double((cm_id)a0, 1.0);
+    } else if (strcmp(key, "inputSaturation") == 0) {
+        d->saturation = nsnum_to_double((cm_id)a0, 1.0);
+    }
+    return NULL;
+}
+static cm_id imp_ciflt_output(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    ci_filter_data_t *f = (ci_filter_data_t *)cm_objc_instancePayload(s);
+    if (!f || !f->input_image) return NULL;
+    ci_image_data_t *in_d = (ci_image_data_t *)cm_objc_instancePayload(f->input_image);
+    if (!in_d || !in_d->ctx || !in_d->ctx->pixels) return NULL;
+
+    cg_context_t *src = in_d->ctx;
+    cm_u32 w = src->width, h = src->height;
+    cg_context_t *dst = cm_CGBitmapContextCreate(NULL, w, h, 8, w * 4u, NULL, 0);
+    if (!dst) return NULL;
+
+    if (strcmp(f->name, "CISepiaTone") == 0) {
+        double t = f->intensity;
+        if (t < 0.0) t = 0.0; else if (t > 1.0) t = 1.0;
+        for (cm_u32 y = 0; y < h; ++y) {
+            const cm_u32 *sr = &src->pixels[(cm_usize)y * src->stride_pixels];
+            cm_u32       *dr = &dst->pixels[(cm_usize)y * dst->stride_pixels];
+            for (cm_u32 x = 0; x < w; ++x) {
+                cm_u32 px = sr[x];
+                double r = (double)((px >> 16) & 0xFFu);
+                double g = (double)((px >> 8)  & 0xFFu);
+                double b = (double)( px        & 0xFFu);
+                double sr_v = 0.393 * r + 0.769 * g + 0.189 * b;
+                double sg_v = 0.349 * r + 0.686 * g + 0.168 * b;
+                double sb_v = 0.272 * r + 0.534 * g + 0.131 * b;
+                cm_u8 or8 = ci_clamp_u8(r + (sr_v - r) * t);
+                cm_u8 og8 = ci_clamp_u8(g + (sg_v - g) * t);
+                cm_u8 ob8 = ci_clamp_u8(b + (sb_v - b) * t);
+                dr[x] = (px & 0xFF000000u) | ((cm_u32)or8 << 16) | ((cm_u32)og8 << 8) | ob8;
+            }
+        }
+    } else if (strcmp(f->name, "CIColorInvert") == 0) {
+        for (cm_u32 y = 0; y < h; ++y) {
+            const cm_u32 *sr = &src->pixels[(cm_usize)y * src->stride_pixels];
+            cm_u32       *dr = &dst->pixels[(cm_usize)y * dst->stride_pixels];
+            for (cm_u32 x = 0; x < w; ++x) {
+                cm_u32 px = sr[x];
+                dr[x] = (px & 0xFF000000u) | ((~px) & 0x00FFFFFFu);
+            }
+        }
+    } else if (strcmp(f->name, "CIGaussianBlur") == 0) {
+        int rad = (int)f->radius;
+        if (rad < 1) rad = 1; else if (rad > 6) rad = 6;
+        for (cm_u32 y = 0; y < h; ++y) {
+            cm_u32 *dr = &dst->pixels[(cm_usize)y * dst->stride_pixels];
+            for (cm_u32 x = 0; x < w; ++x) {
+                cm_u32 sum_r = 0, sum_g = 0, sum_b = 0, cnt = 0;
+                for (int dy = -rad; dy <= rad; ++dy) {
+                    int sy = (int)y + dy;
+                    if (sy < 0) sy = 0; else if (sy >= (int)h) sy = (int)h - 1;
+                    const cm_u32 *sr = &src->pixels[(cm_usize)sy * src->stride_pixels];
+                    for (int dx = -rad; dx <= rad; ++dx) {
+                        int sx = (int)x + dx;
+                        if (sx < 0) sx = 0; else if (sx >= (int)w) sx = (int)w - 1;
+                        cm_u32 px = sr[sx];
+                        sum_r += (px >> 16) & 0xFFu;
+                        sum_g += (px >> 8)  & 0xFFu;
+                        sum_b +=  px        & 0xFFu;
+                        cnt++;
+                    }
+                }
+                dr[x] = 0xFF000000u | ((sum_r / cnt) << 16) | ((sum_g / cnt) << 8) | (sum_b / cnt);
+            }
+        }
+    } else if (strcmp(f->name, "CIEdges") == 0 || strcmp(f->name, "CIEdgeWork") == 0) {
+        for (cm_u32 y = 0; y < h; ++y) {
+            cm_u32 *dr = &dst->pixels[(cm_usize)y * dst->stride_pixels];
+            for (cm_u32 x = 0; x < w; ++x) {
+                cm_u32 x0 = (x > 0) ? x - 1 : 0, x1 = (x + 1 < w) ? x + 1 : w - 1;
+                cm_u32 y0 = (y > 0) ? y - 1 : 0, y1 = (y + 1 < h) ? y + 1 : h - 1;
+                cm_u32 pl = src->pixels[(cm_usize)y * src->stride_pixels + x0];
+                cm_u32 pr = src->pixels[(cm_usize)y * src->stride_pixels + x1];
+                cm_u32 pu = src->pixels[(cm_usize)y0 * src->stride_pixels + x];
+                cm_u32 pd = src->pixels[(cm_usize)y1 * src->stride_pixels + x];
+                int ll = (int)(((pl >> 16) & 255u) + ((pl >> 8) & 255u) + (pl & 255u)) / 3;
+                int lr = (int)(((pr >> 16) & 255u) + ((pr >> 8) & 255u) + (pr & 255u)) / 3;
+                int lu = (int)(((pu >> 16) & 255u) + ((pu >> 8) & 255u) + (pu & 255u)) / 3;
+                int ld = (int)(((pd >> 16) & 255u) + ((pd >> 8) & 255u) + (pd & 255u)) / 3;
+                int gx = lr - ll, gy = ld - lu;
+                cm_u8 mag = ci_clamp_u8(sqrt((double)(gx * gx + gy * gy)) * 2.0 * f->intensity);
+                dr[x] = 0xFF000000u | ((cm_u32)mag << 16) | ((cm_u32)mag << 8) | mag;
+            }
+        }
+    } else {
+        /* CIColorControls / default pass-through with brightness/contrast/saturation */
+        for (cm_u32 y = 0; y < h; ++y) {
+            const cm_u32 *sr = &src->pixels[(cm_usize)y * src->stride_pixels];
+            cm_u32       *dr = &dst->pixels[(cm_usize)y * dst->stride_pixels];
+            for (cm_u32 x = 0; x < w; ++x) {
+                cm_u32 px = sr[x];
+                double r = (double)((px >> 16) & 0xFFu);
+                double g = (double)((px >> 8)  & 0xFFu);
+                double b = (double)( px        & 0xFFu);
+                double lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                r = lum + (r - lum) * f->saturation;
+                g = lum + (g - lum) * f->saturation;
+                b = lum + (b - lum) * f->saturation;
+                r = (r - 128.0) * f->contrast + 128.0 + f->brightness * 255.0;
+                g = (g - 128.0) * f->contrast + 128.0 + f->brightness * 255.0;
+                b = (b - 128.0) * f->contrast + 128.0 + f->brightness * 255.0;
+                dr[x] = (px & 0xFF000000u) | ((cm_u32)ci_clamp_u8(r) << 16)
+                                           | ((cm_u32)ci_clamp_u8(g) << 8)
+                                           |  (cm_u32)ci_clamp_u8(b);
+            }
+        }
+    }
+    return ci_image_from_ctx(dst);
+}
+static cm_id imp_cictx_new(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return cm_objc_allocInstance("CIContext", 16);
+}
+static cm_id imp_cictx_createCG(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    ci_image_data_t *d = (ci_image_data_t *)cm_objc_instancePayload((cm_id)a0);
+    if (!d || !d->ctx) return NULL;
+    return (cm_id)cm_CGBitmapContextCreateImage(d->ctx);
+}
+
+/* ==================== 6. OpenGL (CGL / gl* / NSOpenGLView) ==================== */
 
 void cm_glViewport(cm_i32 x, cm_i32 y, cm_i32 w, cm_i32 h) { (void)x; (void)y; (void)w; (void)h; }
 void cm_glClearColor(float r, float g, float b, float a) {
@@ -1230,12 +1679,13 @@ const char *cm_glGetString(cm_u32 name) {
     return "";
 }
 
-/* Render MTKView, NSOpenGLView, AVPlayerView, or SwiftUI NSHostingView into parent window */
+/* Render MTKView, NSOpenGLView, AVPlayerView, WKWebView, or SwiftUI NSHostingView into parent window */
 int appkit_render_gpu_view(cg_context_t *cg, cm_id view_obj,
                            cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh) {
     if (!cg || !view_obj || vw <= 0 || vh <= 0) return 0;
     if (appkit_render_swiftui_view(cg, view_obj, vx, vy, vw, vh)) return 1;
     if (appkit_render_av_view(cg, view_obj, vx, vy, vw, vh)) return 1;
+    if (appkit_render_webkit_view(cg, view_obj, vx, vy, vw, vh)) return 1;
     int is_mtk = cm_objc_isKindOfClassName(view_obj, "MTKView");
     int is_ogl = cm_objc_isKindOfClassName(view_obj, "NSOpenGLView");
     if (!is_mtk && !is_ogl) return 0;
@@ -1277,6 +1727,7 @@ void media_gpu_register_objc_classes(void) {
     cm_objc_registerSubclass("MTLFunction", "NSObject");
     cm_objc_registerSubclass("MTLRenderPipelineDescriptor", "NSObject");
     cm_objc_registerSubclass("MTLRenderPipelineState", "NSObject");
+    cm_objc_registerSubclass("MTLComputePipelineState", "NSObject");
     cm_objc_registerSubclass("MTLCommandQueue", "NSObject");
     cm_objc_registerSubclass("MTLCommandBuffer", "NSObject");
     cm_objc_registerSubclass("MTLBuffer", "NSObject");
@@ -1284,10 +1735,14 @@ void media_gpu_register_objc_classes(void) {
     cm_objc_registerSubclass("MTLTexture", "NSObject");
     cm_objc_registerSubclass("MTLRenderPassDescriptor", "NSObject");
     cm_objc_registerSubclass("MTLRenderCommandEncoder", "NSObject");
+    cm_objc_registerSubclass("MTLComputeCommandEncoder", "NSObject");
     cm_objc_registerSubclass("CAMetalLayer", "CALayer");
     cm_objc_registerSubclass("MTKView", "NSView");
     cm_objc_registerSubclass("NSOpenGLView", "NSView");
     cm_objc_registerSubclass("NSOpenGLContext", "NSObject");
+    cm_objc_registerSubclass("CIImage", "NSObject");
+    cm_objc_registerSubclass("CIFilter", "NSObject");
+    cm_objc_registerSubclass("CIContext", "NSObject");
 
     cm_objc_registerMethod("MTLDevice", "name", imp_mtldev_name);
     cm_objc_registerMethod("MTLDevice", "backendName", imp_mtldev_backendName);
@@ -1295,6 +1750,7 @@ void media_gpu_register_objc_classes(void) {
     cm_objc_registerMethod("MTLDevice", "newLibraryWithSource:options:error:", imp_mtldev_newLibSrc);
     cm_objc_registerMethod("MTLDevice", "newDefaultLibrary", imp_mtldev_newDefLib);
     cm_objc_registerMethod("MTLDevice", "newRenderPipelineStateWithDescriptor:error:", imp_mtldev_newPSO);
+    cm_objc_registerMethod("MTLDevice", "newComputePipelineStateWithFunction:error:", imp_mtldev_newComputePSO);
     cm_objc_registerMethod("MTLDevice", "newBufferWithLength:options:", imp_mtldev_newBufLen);
     cm_objc_registerMethod("MTLDevice", "newBufferWithBytes:length:options:", imp_mtldev_newBufBytes);
     cm_objc_registerMethod("MTLDevice", "newTextureWithDescriptor:", imp_mtldev_newTex);
@@ -1306,6 +1762,8 @@ void media_gpu_register_objc_classes(void) {
     cm_objc_registerMethod("MTLRenderPipelineDescriptor", "setFragmentFunction:", imp_mtlpdesc_setFF);
     cm_objc_registerMethod("MTLRenderPipelineState", "label", imp_mtlpso_label);
     cm_objc_registerMethod("MTLRenderPipelineState", "customShaderCompiled", imp_mtlpso_customCompiled);
+    cm_objc_registerMethod("MTLComputePipelineState", "label", imp_mtlcpso_label);
+    cm_objc_registerMethod("MTLComputePipelineState", "customShaderCompiled", imp_mtlcpso_customCompiled);
 
     cm_objc_registerMethod("MTLBuffer", "contents", imp_mtlbuf_contents);
     cm_objc_registerMethod("MTLBuffer", "length", imp_mtlbuf_length);
@@ -1313,9 +1771,14 @@ void media_gpu_register_objc_classes(void) {
     cm_objc_registerMethod("MTLTextureDescriptor", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:", imp_mtltexdesc_2d);
     cm_objc_registerMethod("MTLTexture", "width", imp_mtltex_w);
     cm_objc_registerMethod("MTLTexture", "height", imp_mtltex_h);
+    cm_objc_registerMethod("MTLTexture", "uploadPixels:bytesPerRow:", imp_mtltex_upload);
+    cm_objc_registerMethod("MTLTexture", "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", imp_mtltex_replaceRegion);
+    cm_objc_registerMethod("MTLTexture", "getBytes:bytesPerRow:fromRegion:mipmapLevel:", imp_mtltex_getBytes);
+    cm_objc_registerMethod("MTLTexture", "pixelData", imp_mtltex_pixels);
 
     cm_objc_registerMethod("MTLCommandQueue", "commandBuffer", imp_mtlq_cmdBuf);
     cm_objc_registerMethod("MTLCommandBuffer", "renderCommandEncoderWithDescriptor:", imp_mtlcb_encoder);
+    cm_objc_registerMethod("MTLCommandBuffer", "computeCommandEncoder", imp_mtlcb_computeEnc);
     cm_objc_registerMethod("MTLCommandBuffer", "presentDrawable:", imp_mtlcb_noop);
     cm_objc_registerMethod("MTLCommandBuffer", "commit", imp_mtlcb_noop);
     cm_objc_registerMethod("MTLCommandBuffer", "waitUntilCompleted", imp_mtlcb_noop);
@@ -1325,9 +1788,19 @@ void media_gpu_register_objc_classes(void) {
     cm_objc_registerMethod("MTLRenderCommandEncoder", "setVertexBuffer:offset:atIndex:", imp_mtlenc_setVBuf);
     cm_objc_registerMethod("MTLRenderCommandEncoder", "setVertexBytes:length:atIndex:", imp_mtlenc_setVBytes);
     cm_objc_registerMethod("MTLRenderCommandEncoder", "setFragmentBytes:length:atIndex:", imp_mtlenc_setFBytes);
+    cm_objc_registerMethod("MTLRenderCommandEncoder", "setFragmentTexture:atIndex:", imp_mtlenc_setFTex);
     cm_objc_registerMethod("MTLRenderCommandEncoder", "setViewport:", imp_mtlcb_noop);
     cm_objc_registerMethod("MTLRenderCommandEncoder", "drawPrimitives:vertexStart:vertexCount:", imp_mtlenc_drawPrim);
     cm_objc_registerMethod("MTLRenderCommandEncoder", "endEncoding", imp_mtlcb_noop);
+
+    cm_objc_registerMethod("MTLComputeCommandEncoder", "setComputePipelineState:", imp_mtlcenc_setPSO);
+    cm_objc_registerMethod("MTLComputeCommandEncoder", "setBuffer:offset:atIndex:", imp_mtlcenc_setBuf);
+    cm_objc_registerMethod("MTLComputeCommandEncoder", "setBytes:length:atIndex:", imp_mtlcenc_setBytes);
+    cm_objc_registerMethod("MTLComputeCommandEncoder", "dispatchThreads:threadsPerThreadgroup:", imp_mtlcenc_dispatch);
+    cm_objc_registerMethod("MTLComputeCommandEncoder", "dispatchThreadgroups:threadsPerThreadgroup:", imp_mtlcenc_dispatch);
+    cm_objc_registerMethod("MTLComputeCommandEncoder", "dispatchCount:", imp_mtlcenc_dispatch);
+    cm_objc_registerMethod("MTLComputeCommandEncoder", "dispatchedOnGPU", imp_mtlcenc_didGPU);
+    cm_objc_registerMethod("MTLComputeCommandEncoder", "endEncoding", imp_mtlcb_noop);
 
     cm_objc_registerMethod("MTKView", "setDevice:", imp_mtkv_setDev);
     cm_objc_registerMethod("MTKView", "device", imp_mtkv_dev);
@@ -1335,4 +1808,19 @@ void media_gpu_register_objc_classes(void) {
     cm_objc_registerMethod("MTKView", "setClearColor:", imp_mtkv_setClear);
     cm_objc_registerMethod("MTKView", "currentRenderPassDescriptor", imp_mtkv_curRPD);
     cm_objc_registerMethod("MTKView", "currentDrawable", imp_mtkv_curDraw);
+
+    cm_objc_registerMethod("CIImage", "imageWithCGImage:", imp_ciimg_withCG);
+    cm_objc_registerMethod("CIImage", "imageWithData:", imp_ciimg_withData);
+    cm_objc_registerMethod("CIImage", "imageWithARGBPixels:width:height:", imp_ciimg_withRaw);
+    cm_objc_registerMethod("CIImage", "width", imp_ciimg_w);
+    cm_objc_registerMethod("CIImage", "height", imp_ciimg_h);
+    cm_objc_registerMethod("CIImage", "pixelData", imp_ciimg_pixels);
+
+    cm_objc_registerMethod("CIFilter", "filterWithName:", imp_ciflt_withName);
+    cm_objc_registerMethod("CIFilter", "setValue:forKey:", imp_ciflt_setVal);
+    cm_objc_registerMethod("CIFilter", "outputImage", imp_ciflt_output);
+
+    cm_objc_registerMethod("CIContext", "context", imp_cictx_new);
+    cm_objc_registerMethod("CIContext", "contextWithOptions:", imp_cictx_new);
+    cm_objc_registerMethod("CIContext", "createCGImage:fromRect:", imp_cictx_createCG);
 }

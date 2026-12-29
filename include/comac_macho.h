@@ -25,8 +25,12 @@
 #define CPU_TYPE_X86_64 (CPU_TYPE_I386 | CPU_ARCH_ABI64)
 #define CPU_TYPE_ARM64  (12u | CPU_ARCH_ABI64)
 
+#define CPU_SUBTYPE_MASK       0x00FFFFFFu
 #define CPU_SUBTYPE_I386_ALL   3u
 #define CPU_SUBTYPE_X86_64_ALL 3u
+#define CPU_SUBTYPE_ARM64_ALL  0u
+#define CPU_SUBTYPE_ARM64_V8   1u
+#define CPU_SUBTYPE_ARM64E     2u
 
 /* File types */
 #define MH_OBJECT       0x1u
@@ -54,12 +58,24 @@
 #define LC_SEGMENT_64           0x19u
 #define LC_UUID                 0x1Bu
 #define LC_RPATH                (0x1Cu | LC_REQ_DYLD)
+#define LC_CODE_SIGNATURE       0x1Du
 #define LC_REEXPORT_DYLIB       (0x1Fu | LC_REQ_DYLD)
 #define LC_DYLD_INFO            0x22u
 #define LC_DYLD_INFO_ONLY       (0x22u | LC_REQ_DYLD)
+#define LC_VERSION_MIN_MACOSX   0x24u
 #define LC_MAIN                 (0x28u | LC_REQ_DYLD)
+#define LC_BUILD_VERSION        0x32u
 #define LC_DYLD_EXPORTS_TRIE    (0x33u | LC_REQ_DYLD)
 #define LC_DYLD_CHAINED_FIXUPS  (0x34u | LC_REQ_DYLD)
+
+/* LC_BUILD_VERSION platforms */
+#define PLATFORM_MACOS          1u
+#define PLATFORM_IOS            2u
+#define PLATFORM_TVOS           3u
+#define PLATFORM_WATCHOS        4u
+#define PLATFORM_BRIDGEOS       5u
+#define PLATFORM_MACCATALYST    6u
+#define PLATFORM_IOSSIMULATOR   7u
 
 /* VM protection flags */
 #define VM_PROT_NONE    0x00u
@@ -273,6 +289,22 @@ typedef struct rpath_command {
     cm_u32 cmdsize;
     cm_u32 path_offset;
 } rpath_command_t;
+
+typedef struct version_min_command {
+    cm_u32 cmd;        /* LC_VERSION_MIN_MACOSX */
+    cm_u32 cmdsize;
+    cm_u32 version;    /* X.Y.Z packed as (X<<16)|(Y<<8)|Z */
+    cm_u32 sdk;
+} version_min_command_t;
+
+typedef struct build_version_command {
+    cm_u32 cmd;        /* LC_BUILD_VERSION */
+    cm_u32 cmdsize;
+    cm_u32 platform;   /* PLATFORM_MACOS, PLATFORM_IOS, ... */
+    cm_u32 minos;      /* X.Y.Z packed as (X<<16)|(Y<<8)|Z */
+    cm_u32 sdk;        /* X.Y.Z packed as (X<<16)|(Y<<8)|Z */
+    cm_u32 ntools;
+} build_version_command_t;
 
 #define EXPORT_SYMBOL_FLAGS_KIND_MASK         0x03u
 #define EXPORT_SYMBOL_FLAGS_KIND_REGULAR      0x00u

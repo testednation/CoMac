@@ -596,6 +596,7 @@ void  darwin_free(void *ptr) { free(ptr); }
 void *darwin_memcpy(void *dst, const void *src, cm_usize n) { return memcpy(dst, src, n); }
 void *darwin_memmove(void *dst, const void *src, cm_usize n) { return memmove(dst, src, n); }
 void *darwin_memset(void *dst, cm_i32 c, cm_usize n) { return memset(dst, c, n); }
+void  darwin_bzero(void *dst, cm_usize n) { if (dst && n) memset(dst, 0, n); }
 cm_i32 darwin_memcmp(const void *a, const void *b, cm_usize n) { return memcmp(a, b, n); }
 void *darwin_memchr(const void *s, cm_i32 c, cm_usize n) { return memchr(s, c, n); }
 

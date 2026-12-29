@@ -154,6 +154,7 @@ void   darwin_free(void *ptr);
 void  *darwin_memcpy(void *dst, const void *src, cm_usize n);
 void  *darwin_memmove(void *dst, const void *src, cm_usize n);
 void  *darwin_memset(void *dst, cm_i32 c, cm_usize n);
+void   darwin_bzero(void *dst, cm_usize n);
 cm_i32 darwin_memcmp(const void *a, const void *b, cm_usize n);
 void  *darwin_memchr(const void *s, cm_i32 c, cm_usize n);
 cm_usize darwin_strlen(const char *s);
@@ -673,9 +674,18 @@ int           cm_av_media_foundation_available(void);
 cm_usize      cm_msl_to_hlsl(const char *msl_src, char *out_hlsl, cm_usize out_cap);
 int           cm_d3d11_init(void);
 int           cm_d3d11_is_available(void);
+int           cm_d3d11_compute_available(void);
 const char   *cm_d3d11_backend_name(void);
 void         *cm_d3d11_compile_msl_pipeline(const char *msl_src, const char *vs_name, const char *ps_name,
                                             int *out_custom_compiled);
+void         *cm_d3d11_compile_compute_msl(const char *msl_src, const char *fn_name,
+                                           int *out_custom_compiled);
+int           cm_d3d11_dispatch_compute_u32(void *cs_pso_ptr, const cm_u32 *in_buf, cm_u32 *out_buf,
+                                            cm_usize count, const float params[4]);
+int           cm_d3d11_render_triangles_ex(cg_context_t *fb, cm_u32 clear_argb,
+                                           const float *verts, cm_usize vert_count,
+                                           const float uniform_tint[4], const float uniform_params[4],
+                                           void *custom_pso_ptr, cg_context_t *src_tex);
 int           cm_d3d11_render_triangles_pso(cg_context_t *fb, cm_u32 clear_argb,
                                             const float *verts, cm_usize vert_count,
                                             const float uniform_tint[4], const float uniform_params[4],
@@ -703,5 +713,20 @@ cm_i32        cm_SecItemCopyMatching(void *query_dict, void **result);
 cm_i32        cm_SecItemDelete(void *query_dict);
 cm_i32        cm_SecRandomCopyBytes(void *rnd, cm_usize count, void *bytes);
 void         *cm_CMSampleBufferGetImageBuffer(void *sbuf);
+
+/* ==================== WebKit, CoreData, SQLite3 & Foundation Extras (webkit_coredata_shim.c) ==================== */
+void         *webkit_coredata_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
+void          webkit_coredata_register_objc_classes(void);
+int           appkit_render_webkit_view(cg_context_t *cg, cm_id view_obj,
+                                        cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
+int           cm_sqlite3_open(const char *filename, void **ppDb);
+int           cm_sqlite3_close(void *db);
+int           cm_sqlite3_exec(void *db, const char *sql, void *cb, void *arg, char **errmsg);
+int           cm_sqlite3_prepare_v2(void *db, const char *zSql, int nByte, void **ppStmt, const char **pzTail);
+int           cm_sqlite3_step(void *stmt);
+int           cm_sqlite3_finalize(void *stmt);
+const char   *cm_sqlite3_column_text(void *stmt, int iCol);
+int           cm_sqlite3_column_int(void *stmt, int iCol);
+const char   *cm_sqlite3_libversion(void);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */
