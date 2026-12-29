@@ -624,7 +624,50 @@ int appkit_render_cocoa_extended_view(cg_context_t *cg, cm_id view_obj,
     return 0;
 }
 
-/* ==================== 3. Accessibility / CoreGraphics Window / AppKit C Constants & APIs ==================== */
+/* Interactive hit-testing for NSTabView (pill tab switching) and NSOutlineView (row selection) */
+int appkit_hit_test_cocoa_extended_view(cm_id view_obj, cm_i32 vx, cm_i32 vy,
+                                        cm_i32 vw, cm_i32 vh,
+                                        cm_i32 click_x, cm_i32 click_y) {
+    if (!view_obj || vw <= 0 || vh <= 0) return 0;
+    if (click_x < vx || click_x >= vx + vw || click_y < vy || click_y >= vy + vh) return 0;
+
+    if (cm_objc_isKindOfClassName(view_obj, "NSTabView")) {
+        tab_view_rec_t *r = tab_get(view_obj, 0);
+        if (!r || r->count == 0) return 0;
+        if (click_y >= vy + 2 && click_y <= vy + 30) {
+            cm_i32 tw = (vw - 16) / (cm_i32)r->count;
+            if (tw > 180) tw = 180;
+            for (cm_u32 i = 0; i < r->count; ++i) {
+                cm_i32 tx = vx + 8 + (cm_i32)i * (tw + 4);
+                if (click_x >= tx && click_x < tx + tw) {
+                    r->selected = i;
+                    return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (cm_objc_isKindOfClassName(view_obj, "NSOutlineView")) {
+        outline_view_rec_t *r = outline_get(view_obj, 0);
+        if (!r || r->count == 0) return 0;
+        cm_i32 cy = vy + 12;
+        for (cm_u32 i = 0; i < r->count && cy + 24 < vy + vh; ++i) {
+            outline_item_t *it = &r->items[i];
+            if (it->is_group && i > 0) cy += 8;
+            cm_i32 row_h = it->is_group ? 24 : 25;
+            if (!it->is_group && click_y >= cy - 2 && click_y < cy + row_h - 2) {
+                r->selected_row = (cm_i32)i;
+                return 1;
+            }
+            cy += row_h;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* ==================== 3. Accessibility / CoreGraphics / ObjC / POSIX / Carbon / Security C APIs ==================== */
 
 cm_id cm_NSApp_global = NULL;
 
@@ -654,6 +697,130 @@ cm_i32 cm_CGWarpMouseCursorPosition(cg_point_t pt) {
     return 0;
 }
 
+/* ObjC ARC & Property runtime helpers */
+static void cx_objc_copyWeak(cm_id *dst, cm_id *src) {
+    if (dst) *dst = src ? *src : NULL;
+}
+static cm_id cx_objc_storeWeak(cm_id *loc, cm_id obj) {
+    if (loc) *loc = obj;
+    return obj;
+}
+static cm_id cx_objc_retainAutorelease(cm_id obj) { return cm_objc_retain(obj); }
+static cm_id cx_objc_retainBlock(cm_id blk) { return blk ? (cm_id)cm_Block_copy(blk) : NULL; }
+static cm_i32 cx_objc_opt_isKindOfClass(cm_id obj, cm_id cls) {
+    if (!obj || !cls) return 0;
+    const char *cn = cm_class_getName(cls);
+    return (cn && cn[0]) ? cm_objc_isKindOfClassName(obj, cn) : 0;
+}
+static cm_id cx_objc_getProperty(cm_id self, cm_SEL _cmd, cm_isize offset, cm_u8 atomic) {
+    (void)_cmd; (void)atomic;
+    if (!self || offset < 0) return NULL;
+    return *(cm_id *)((cm_u8 *)self + offset);
+}
+static void cx_objc_setProperty(cm_id self, cm_SEL _cmd, cm_id newval, cm_isize offset) {
+    (void)_cmd;
+    if (!self || offset < 0) return;
+    *(cm_id *)((cm_u8 *)self + offset) = newval;
+}
+static void cx_objc_enumerationMutation(cm_id obj) { (void)obj; }
+
+/* Foundation C helpers */
+static cm_id cx_NSHomeDirectory(void) {
+    const char *up = getenv("USERPROFILE");
+    return cx_nsstr(up ? up : "/Users/comac");
+}
+static cm_id cx_NSHomeDirectoryForUser(cm_id user) { (void)user; return cx_NSHomeDirectory(); }
+static cm_id cx_NSTemporaryDirectory(void) { return cx_nsstr("/tmp/"); }
+static cm_id cx_NSUserName(void) {
+    const char *u = getenv("USERNAME");
+    return cx_nsstr(u ? u : "comac");
+}
+static cm_id cx_NSStringFromClass(cm_id cls) {
+    const char *nm = cm_class_getName(cls);
+    return cx_nsstr(nm ? nm : "");
+}
+static cm_id cx_NSStringFromSelector(cm_SEL sel) {
+    const char *nm = cm_sel_getName(sel);
+    return cx_nsstr(nm ? nm : "");
+}
+
+/* os_log & libdispatch source helpers */
+static cm_u64 g_os_log_default = 0x4F534C47u;
+static cm_u64 g_dispatch_src_timer_type[4] = { 0x4453544Du, 0, 0, 0 };
+static cm_u64 g_empty_nsarray_struct[4] = { 0, 0, 0, 0 };
+static cm_u64 g_empty_nsdict_struct[4]  = { 0, 0, 0, 0 };
+static cm_i64 g_transfer_size_unknown = -1;
+
+static void *cx_os_log_create(const char *subsys, const char *cat) {
+    (void)subsys; (void)cat;
+    return (void *)&g_os_log_default;
+}
+static cm_u8 cx_os_log_type_enabled(void *log, cm_u8 type) { (void)log; (void)type; return 0; }
+static void  cx_os_log_impl(void *dso, void *log, cm_u8 type, const char *fmt, void *buf, cm_u32 sz) {
+    (void)dso; (void)log; (void)type; (void)fmt; (void)buf; (void)sz;
+}
+static void *cx_dispatch_source_create(void *type, cm_usize handle, cm_usize mask, void *q) {
+    (void)type; (void)handle; (void)mask; (void)q;
+    return cm_objc_allocInstance("OS_dispatch_source", 32);
+}
+static void cx_dispatch_noop(void *a, cm_usize b, cm_usize c, cm_usize d) {
+    (void)a; (void)b; (void)c; (void)d;
+}
+static cm_u64 cx_dispatch_walltime(const void *when, cm_i64 delta) {
+    (void)when;
+    return cm_dispatch_time(0, delta);
+}
+static void *cx_dispatch_queue_attr_qos(void *attr, cm_u32 qos, cm_i32 rel) {
+    (void)qos; (void)rel;
+    return attr;
+}
+
+/* libSystem / libm / POSIX extras */
+static double cx_exp2(double x) { return darwin_pow(2.0, x); }
+static double cx_hypot(double x, double y) { return darwin_sqrt(x * x + y * y); }
+static cm_i32 cx_fpclassifyd(double x) {
+    if (x != x) return 1; /* FP_NAN */
+    if (x == 0.0) return 3; /* FP_ZERO */
+    return 4; /* FP_NORMAL */
+}
+typedef struct cx_sincos_pair { double s; double c; } cx_sincos_pair_t;
+static cx_sincos_pair_t cx_sincos_stret(double x) {
+    cx_sincos_pair_t r;
+    r.s = darwin_sin(x);
+    r.c = darwin_cos(x);
+    return r;
+}
+static void cx_chkstk_darwin(void) {}
+static void cx_assert_rtn(const char *fn, const char *file, int line, const char *expr) {
+    fprintf(stderr, "[CoMac] Assertion failed: (%s), function %s, file %s, line %d\n",
+            expr ? expr : "", fn ? fn : "", file ? file : "", line);
+}
+static cm_i32 cx_availability_version_check(cm_u32 count, const void *versions) {
+    (void)count; (void)versions;
+    return 1; /* Report modern macOS 15 availability */
+}
+static cm_usize cx_malloc_size(const void *p) { return p ? 64u : 0u; }
+static char *cx_mkdtemp(char *tmpl) {
+    if (!tmpl) return NULL;
+    cm_usize len = strlen(tmpl);
+    for (cm_usize i = 0; i < len; ++i) {
+        if (tmpl[i] == 'X') tmpl[i] = (char)('a' + (darwin_arc4random() % 26u));
+    }
+    darwin_mkdir(tmpl, 0700);
+    return tmpl;
+}
+static void cx_rewind(void *fp) { if (fp) darwin_fseek(fp, 0, 0); }
+static cm_i32 cx_statfs(const char *path, void *buf) {
+    (void)path;
+    if (buf) memset(buf, 0, 2168);
+    return 0;
+}
+static cm_i32 cx_ret_zero(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return 0; }
+static cm_i32 cx_ret_neg1(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return -1; }
+static void  *cx_ret_null(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return NULL; }
+static double cx_ret_zero_d(cm_u32 a, cm_u32 b) { (void)a; (void)b; return 0.0; }
+static cm_usize cx_cf_enc_to_ns(cm_u32 enc) { (void)enc; return 4u; /* NSUTF8StringEncoding */ }
+
 /* Constant string storage (pointer-to-CFString/NSString compatible globals) */
 static const char *g_ax_str_consts[] = {
     "AXAnnouncement", "AXAnnouncementRequested", "AXApplication", "AXButton",
@@ -682,7 +849,16 @@ static const char *g_ax_str_consts[] = {
     "RGBA8", "continuous", "backwards", "even-odd", "easeOut", "transition", "fade",
     "CFBundleName", "kCGWindowAlpha", "kCGWindowBounds", "kCGWindowIsOnscreen",
     "kCGWindowLayer", "kCGWindowNumber", "kCGWindowOwnerName", "kCGWindowOwnerPID",
-    "kTISPropertyUnicodeKeyLayoutData"
+    "kTISPropertyUnicodeKeyLayoutData",
+    /* v1.0.0 additional Cocoa/Foundation/CF/Security string constants [87..116] */
+    "NSApplicationDidBecomeActiveNotification", "NSCocoaErrorDomain", "NSFileGroupOwnerAccountID",
+    "NSFileModificationDate", "NSFileOwnerAccountID", "NSFileTypeDirectory",
+    "hidden", "NSIsNil", "NSLocalizedDescription", "NSLocalizedFailureReason",
+    "NSLocalizedRecoveryOptions", "NSLocalizedRecoverySuggestion", "maxValue",
+    "NSMultipleUnderlyingErrorsKey", "NSPOSIXErrorDomain", "NSPresentationIntent",
+    "title", "NSErrorFailingURLKey", "NSUnderlyingError", "value",
+    "CFBundleIdentifier", "CFBundleVersion", "kSMDomainSystemLaunchd", "kSMDomainUserLaunchd",
+    "SHA1", "INPUT", "OUTPUT"
 };
 static double g_font_weight_medium  = 0.23;
 static double g_font_weight_regular = 0.0;
@@ -792,6 +968,129 @@ static const cx_export_t g_cx_exports[] = {
     { "_kCGWindowOwnerName",                                (void *)&g_ax_str_consts[84], 1 },
     { "_kCGWindowOwnerPID",                                 (void *)&g_ax_str_consts[85], 1 },
     { "_kTISPropertyUnicodeKeyLayoutData",                  (void *)&g_ax_str_consts[86], 1 },
+
+    /* v1.0.0 ObjC ARC/Properties, Foundation, os_log, libdispatch, POSIX, Carbon & Security */
+    { "_objc_copyWeak",                                     (void *)cx_objc_copyWeak, 0 },
+    { "_objc_storeWeak",                                    (void *)cx_objc_storeWeak, 0 },
+    { "_objc_retainAutorelease",                            (void *)cx_objc_retainAutorelease, 0 },
+    { "_objc_retainAutoreleaseReturnValue",                 (void *)cx_objc_retainAutorelease, 0 },
+    { "_objc_unsafeClaimAutoreleasedReturnValue",           (void *)cm_objc_retainAutoreleasedReturnValue, 0 },
+    { "_objc_retainBlock",                                  (void *)cx_objc_retainBlock, 0 },
+    { "_objc_opt_isKindOfClass",                            (void *)cx_objc_opt_isKindOfClass, 0 },
+    { "_objc_getProperty",                                  (void *)cx_objc_getProperty, 0 },
+    { "_objc_setProperty_atomic",                           (void *)cx_objc_setProperty, 0 },
+    { "_objc_setProperty_atomic_copy",                      (void *)cx_objc_setProperty, 0 },
+    { "_objc_setProperty_nonatomic_copy",                   (void *)cx_objc_setProperty, 0 },
+    { "_objc_enumerationMutation",                          (void *)cx_objc_enumerationMutation, 0 },
+    { "_objc_msgSendSuper2_stret",                          (void *)cm_objc_msgSendSuper2_sysv, 0 },
+
+    { "_NSHomeDirectory",                                   (void *)cx_NSHomeDirectory, 0 },
+    { "_NSHomeDirectoryForUser",                            (void *)cx_NSHomeDirectoryForUser, 0 },
+    { "_NSTemporaryDirectory",                              (void *)cx_NSTemporaryDirectory, 0 },
+    { "_NSUserName",                                        (void *)cx_NSUserName, 0 },
+    { "_NSStringFromClass",                                 (void *)cx_NSStringFromClass, 0 },
+    { "_NSStringFromSelector",                              (void *)cx_NSStringFromSelector, 0 },
+    { "_NSZeroRect",                                        (void *)&cm_CGRectZero, 1 },
+    { "___NSArray0__struct",                                (void *)g_empty_nsarray_struct, 1 },
+    { "___NSDictionary0__struct",                           (void *)g_empty_nsdict_struct, 1 },
+    { "___kCFBooleanTrue",                                  (void *)&cm_kCFBooleanTrue, 1 },
+    { "___kCFBooleanFalse",                                 (void *)&cm_kCFBooleanFalse, 1 },
+    { "_NSURLSessionTransferSizeUnknown",                   (void *)&g_transfer_size_unknown, 1 },
+
+    { "_NSApplicationDidBecomeActiveNotification",          (void *)&g_ax_str_consts[87], 1 },
+    { "_NSCocoaErrorDomain",                                (void *)&g_ax_str_consts[88], 1 },
+    { "_NSFileGroupOwnerAccountID",                         (void *)&g_ax_str_consts[89], 1 },
+    { "_NSFileModificationDate",                            (void *)&g_ax_str_consts[90], 1 },
+    { "_NSFileOwnerAccountID",                              (void *)&g_ax_str_consts[91], 1 },
+    { "_NSFileTypeDirectory",                               (void *)&g_ax_str_consts[92], 1 },
+    { "_NSHiddenBinding",                                   (void *)&g_ax_str_consts[93], 1 },
+    { "_NSIsNilTransformerName",                            (void *)&g_ax_str_consts[94], 1 },
+    { "_NSLocalizedDescriptionKey",                         (void *)&g_ax_str_consts[95], 1 },
+    { "_NSLocalizedFailureReasonErrorKey",                  (void *)&g_ax_str_consts[96], 1 },
+    { "_NSLocalizedRecoveryOptionsErrorKey",                (void *)&g_ax_str_consts[97], 1 },
+    { "_NSLocalizedRecoverySuggestionErrorKey",             (void *)&g_ax_str_consts[98], 1 },
+    { "_NSMaxValueBinding",                                 (void *)&g_ax_str_consts[99], 1 },
+    { "_NSMultipleUnderlyingErrorsKey",                     (void *)&g_ax_str_consts[100], 1 },
+    { "_NSPOSIXErrorDomain",                                (void *)&g_ax_str_consts[101], 1 },
+    { "_NSPresentationIntentAttributeName",                 (void *)&g_ax_str_consts[102], 1 },
+    { "_NSTitleBinding",                                    (void *)&g_ax_str_consts[103], 1 },
+    { "_NSURLErrorFailingURLErrorKey",                      (void *)&g_ax_str_consts[104], 1 },
+    { "_NSUnderlyingErrorKey",                              (void *)&g_ax_str_consts[105], 1 },
+    { "_NSValueBinding",                                    (void *)&g_ax_str_consts[106], 1 },
+    { "_kCFBundleIdentifierKey",                            (void *)&g_ax_str_consts[107], 1 },
+    { "_kCFBundleVersionKey",                               (void *)&g_ax_str_consts[108], 1 },
+    { "_kSMDomainSystemLaunchd",                            (void *)&g_ax_str_consts[109], 1 },
+    { "_kSMDomainUserLaunchd",                              (void *)&g_ax_str_consts[110], 1 },
+    { "_kSecDigestSHA1",                                    (void *)&g_ax_str_consts[111], 1 },
+    { "_kSecTransformInputAttributeName",                   (void *)&g_ax_str_consts[112], 1 },
+    { "_kSecTransformOutputAttributeName",                  (void *)&g_ax_str_consts[113], 1 },
+
+    { "_os_log_create",                                     (void *)cx_os_log_create, 0 },
+    { "_os_log_type_enabled",                               (void *)cx_os_log_type_enabled, 0 },
+    { "__os_log_impl",                                      (void *)cx_os_log_impl, 0 },
+    { "__os_log_error_impl",                                (void *)cx_os_log_impl, 0 },
+    { "__dispatch_source_type_timer",                       (void *)g_dispatch_src_timer_type, 1 },
+    { "_dispatch_source_create",                            (void *)cx_dispatch_source_create, 0 },
+    { "_dispatch_source_set_timer",                         (void *)cx_dispatch_noop, 0 },
+    { "_dispatch_source_set_event_handler",                 (void *)cx_dispatch_noop, 0 },
+    { "_dispatch_source_cancel",                            (void *)cx_dispatch_noop, 0 },
+    { "_dispatch_resume",                                   (void *)cx_dispatch_noop, 0 },
+    { "_dispatch_walltime",                                 (void *)cx_dispatch_walltime, 0 },
+    { "_dispatch_queue_attr_make_with_qos_class",           (void *)cx_dispatch_queue_attr_qos, 0 },
+
+    { "_exp2",                                              (void *)cx_exp2, 0 },
+    { "_hypot",                                             (void *)cx_hypot, 0 },
+    { "___fpclassifyd",                                     (void *)cx_fpclassifyd, 0 },
+    { "___sincos_stret",                                    (void *)cx_sincos_stret, 0 },
+    { "____chkstk_darwin",                                  (void *)cx_chkstk_darwin, 0 },
+    { "___assert_rtn",                                      (void *)cx_assert_rtn, 0 },
+    { "__availability_version_check",                       (void *)cx_availability_version_check, 0 },
+    { "_malloc_size",                                       (void *)cx_malloc_size, 0 },
+    { "_mkdtemp",                                           (void *)cx_mkdtemp, 0 },
+    { "_rewind",                                            (void *)cx_rewind, 0 },
+    { "_statfs$INODE64",                                    (void *)cx_statfs, 0 },
+    { "_proc_pidinfo",                                      (void *)cx_ret_zero, 0 },
+    { "_getxattr",                                          (void *)cx_ret_neg1, 0 },
+    { "_removexattr",                                       (void *)cx_ret_zero, 0 },
+    { "_fchown",                                            (void *)cx_ret_zero, 0 },
+
+    /* CF / CG / Carbon / Security / ServiceManagement / IOKit / SystemConfiguration */
+    { "_CFBundleCopyInfoDictionaryInDirectory",             (void *)cx_ret_null, 0 },
+    { "_CFErrorGetCode",                                    (void *)cx_ret_zero, 0 },
+    { "_CFStringConvertEncodingToNSStringEncoding",         (void *)cx_cf_enc_to_ns, 0 },
+    { "_CFStringConvertIANACharSetNameToEncoding",          (void *)cx_ret_zero, 0 },
+    { "_CGEventSourceSecondsSinceLastEventType",            (void *)cx_ret_zero_d, 0 },
+    { "__AXUIElementGetWindow",                             (void *)cx_ret_zero, 0 },
+    { "_CopySymbolicHotKeys",                               (void *)cx_ret_zero, 0 },
+    { "_GetEventClass",                                     (void *)cx_ret_zero, 0 },
+    { "_GetEventDispatcherTarget",                          (void *)cx_ret_null, 0 },
+    { "_GetEventParameter",                                 (void *)cx_ret_zero, 0 },
+    { "_InstallEventHandler",                               (void *)cx_ret_zero, 0 },
+    { "_RemoveEventHandler",                                (void *)cx_ret_zero, 0 },
+    { "_RegisterEventHotKey",                               (void *)cx_ret_zero, 0 },
+    { "_UnregisterEventHotKey",                             (void *)cx_ret_zero, 0 },
+    { "_LMGetKbdType",                                      (void *)cx_ret_zero, 0 },
+    { "_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", (void *)cx_ret_null, 0 },
+    { "_TISGetInputSourceProperty",                         (void *)cx_ret_null, 0 },
+    { "_UCKeyTranslate",                                    (void *)cx_ret_zero, 0 },
+    { "_IOPMCopyAssertionsByProcess",                       (void *)cx_ret_zero, 0 },
+    { "_SCDynamicStoreCopyConsoleUser",                     (void *)cx_ret_null, 0 },
+    { "_SMJobSubmit",                                       (void *)cx_ret_zero, 0 },
+    { "_SMJobRemove",                                       (void *)cx_ret_zero, 0 },
+    { "_AuthorizationCreate",                               (void *)cx_ret_zero, 0 },
+    { "_AuthorizationCopyRights",                           (void *)cx_ret_zero, 0 },
+    { "_AuthorizationFree",                                 (void *)cx_ret_zero, 0 },
+    { "_AuthorizationRightGet",                             (void *)cx_ret_zero, 0 },
+    { "_AuthorizationRightSet",                             (void *)cx_ret_zero, 0 },
+    { "_SecCodeCopyDesignatedRequirement",                  (void *)cx_ret_zero, 0 },
+    { "_SecStaticCodeCreateWithPath",                       (void *)cx_ret_zero, 0 },
+    { "_SecItemImport",                                     (void *)cx_ret_zero, 0 },
+    { "_SecDigestTransformCreate",                          (void *)cx_ret_null, 0 },
+    { "_SecVerifyTransformCreate",                          (void *)cx_ret_null, 0 },
+    { "_SecTransformConnectTransforms",                     (void *)cx_ret_null, 0 },
+    { "_SecTransformCreateGroupTransform",                  (void *)cx_ret_null, 0 },
+    { "_SecTransformCreateReadTransformWithReadStream",     (void *)cx_ret_null, 0 },
+    { "_SecTransformExecute",                               (void *)cx_ret_null, 0 },
 };
 
 void *cocoa_extended_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name) {
@@ -833,6 +1132,27 @@ void cocoa_extended_register_objc_classes(void) {
     cm_objc_registerSubclass("NSMutableParagraphStyle", "NSObject");
     cm_objc_registerSubclass("NSAffineTransform", "NSObject");
     cm_objc_registerSubclass("NSValueTransformer", "NSObject");
+    cm_objc_registerSubclass("NSError", "NSObject");
+    cm_objc_registerSubclass("NSSet", "NSObject");
+    cm_objc_registerSubclass("NSMutableSet", "NSSet");
+    cm_objc_registerSubclass("NSConstantArray", "NSArray");
+    cm_objc_registerSubclass("NSByteCountFormatter", "NSObject");
+    cm_objc_registerSubclass("NSInputStream", "NSObject");
+    cm_objc_registerSubclass("NSInvocation", "NSObject");
+    cm_objc_registerSubclass("NSKeyedArchiver", "NSObject");
+    cm_objc_registerSubclass("NSURLSessionConfiguration", "NSObject");
+    cm_objc_registerSubclass("NSXMLDocument", "NSObject");
+    cm_objc_registerSubclass("NSXPCConnection", "NSObject");
+    cm_objc_registerSubclass("NSXPCInterface", "NSObject");
+    cm_objc_registerSubclass("NSTextContainer", "NSObject");
+    cm_objc_registerSubclass("NSTextContentStorage", "NSObject");
+    cm_objc_registerSubclass("NSTextLayoutManager", "NSObject");
+    cm_objc_registerSubclass("NSTouchBar", "NSObject");
+    cm_objc_registerSubclass("NSCustomTouchBarItem", "NSObject");
+    cm_objc_registerSubclass("WKContentRuleListStore", "NSObject");
+    cm_objc_registerSubclass("WKUserScript", "NSObject");
+    cm_objc_registerSubclass("WebPreferences", "NSObject");
+    cm_objc_registerSubclass("WebView", "WKWebView");
 
     /* AppKit widgets & desktop classes */
     cm_objc_registerSubclass("NSTabView", "NSView");

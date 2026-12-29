@@ -376,42 +376,82 @@ static void arm64_dispatch_import(arm64_cpu_t *cpu, const coxnu_arm64_import_t *
         return;
     }
 
-    /* 3. Objective-C messaging bridge (preserves FP args d0..d3 + stack args) */
+    /* 3. Objective-C messaging bridge (preserves FP args d0..d3 + Apple ARM64 HFA CGRect/NSRect) */
     if (strcmp(nm, "_objc_msgSend") == 0 || strcmp(nm, "_objc_msgSend_stret") == 0 ||
-        strcmp(nm, "_objc_msgSend_fpret") == 0) {
+        strcmp(nm, "_objc_msgSend_fpret") == 0 || strncmp(nm, "_objc_msgSend$", 14) == 0) {
+        int is_stub = (strncmp(nm, "_objc_msgSend$", 14) == 0);
+        cm_SEL sel = is_stub ? cm_sel_registerName(nm + 14) : (cm_SEL)guest_ptr(cpu->x[1]);
+        cm_usize a0 = is_stub ? (cm_usize)cpu->x[1] : (cm_usize)cpu->x[2];
+        cm_usize a1 = is_stub ? (cm_usize)cpu->x[2] : (cm_usize)cpu->x[3];
+        cm_usize a2 = is_stub ? (cm_usize)cpu->x[3] : (cm_usize)cpu->x[4];
+
         objc_call_extra_t extra;
         memset(&extra, 0, sizeof(extra));
-        extra.fp[0] = cpu->vreg[0].d[0];
-        extra.fp[1] = cpu->vreg[1].d[0];
-        extra.fp[2] = cpu->vreg[2].d[0];
-        extra.fp[3] = cpu->vreg[3].d[0];
-        extra.stack_args = guest_ptr(cpu->sp);
-        cm_id r = cm_objc_msgSend_sysv((cm_id)guest_ptr(cpu->x[0]),
-                                       (cm_SEL)guest_ptr(cpu->x[1]),
-                                       (cm_usize)cpu->x[2],
-                                       (cm_usize)cpu->x[3],
-                                       (cm_usize)cpu->x[4],
-                                       &extra);
+        double hfa_rect[4] = {
+            cpu->vreg[0].d[0], cpu->vreg[1].d[0],
+            cpu->vreg[2].d[0], cpu->vreg[3].d[0]
+        };
+        extra.fp[0] = hfa_rect[0];
+        extra.fp[1] = hfa_rect[1];
+        extra.fp[2] = hfa_rect[2];
+        extra.fp[3] = hfa_rect[3];
+        /* On ARM64, 4-double CGRect/NSRect and 2-double CGSize/CGPoint are passed as HFAs in d0..d3 */
+        if (sel && (strstr(sel, "Frame:") || strstr(sel, "Rect:") || strstr(sel, "Size:") ||
+                    strstr(sel, "Point:") || strstr(sel, "Bounds:") || strstr(sel, "Color:"))) {
+            extra.stack_args = hfa_rect;
+        } else {
+            extra.stack_args = guest_ptr(cpu->sp);
+        }
+        cm_id r = cm_objc_msgSend_sysv((cm_id)guest_ptr(cpu->x[0]), sel, a0, a1, a2, &extra);
         cpu->x[0] = (cm_u64)(cm_usize)r;
         cpu->vreg[0].d[0] = extra.ret_fp;
         return;
     }
     if (strcmp(nm, "_objc_msgSendSuper2") == 0) {
+        cm_SEL sel = (cm_SEL)guest_ptr(cpu->x[1]);
         objc_call_extra_t extra;
         memset(&extra, 0, sizeof(extra));
-        extra.fp[0] = cpu->vreg[0].d[0];
-        extra.fp[1] = cpu->vreg[1].d[0];
-        extra.fp[2] = cpu->vreg[2].d[0];
-        extra.fp[3] = cpu->vreg[3].d[0];
-        extra.stack_args = guest_ptr(cpu->sp);
+        double hfa_rect[4] = {
+            cpu->vreg[0].d[0], cpu->vreg[1].d[0],
+            cpu->vreg[2].d[0], cpu->vreg[3].d[0]
+        };
+        extra.fp[0] = hfa_rect[0];
+        extra.fp[1] = hfa_rect[1];
+        extra.fp[2] = hfa_rect[2];
+        extra.fp[3] = hfa_rect[3];
+        if (sel && (strstr(sel, "Frame:") || strstr(sel, "Rect:") || strstr(sel, "Size:") ||
+                    strstr(sel, "Point:") || strstr(sel, "Bounds:") || strstr(sel, "Color:"))) {
+            extra.stack_args = hfa_rect;
+        } else {
+            extra.stack_args = guest_ptr(cpu->sp);
+        }
         cm_id r = cm_objc_msgSendSuper2_sysv((objc_super_t *)guest_ptr(cpu->x[0]),
-                                             (cm_SEL)guest_ptr(cpu->x[1]),
+                                             sel,
                                              (cm_usize)cpu->x[2],
                                              (cm_usize)cpu->x[3],
                                              (cm_usize)cpu->x[4],
                                              &extra);
         cpu->x[0] = (cm_u64)(cm_usize)r;
         cpu->vreg[0].d[0] = extra.ret_fp;
+        return;
+    }
+    if (strcmp(nm, "_NSRectFill") == 0) {
+        cg_rect_t r;
+        r.origin.x = cpu->vreg[0].d[0];
+        r.origin.y = cpu->vreg[1].d[0];
+        r.size.width  = cpu->vreg[2].d[0];
+        r.size.height = cpu->vreg[3].d[0];
+        cm_NSRectFill(r);
+        cpu->x[0] = 0;
+        return;
+    }
+    if (strcmp(nm, "_NSLog") == 0) {
+        const char *fmt = cm_objc_stringUTF8((cm_id)guest_ptr(cpu->x[0]));
+        const cm_u64 *vargs = (const cm_u64 *)guest_ptr(cpu->sp);
+        char buf[1024];
+        arm64_vformat(buf, sizeof(buf), fmt ? fmt : "", vargs, 8);
+        fprintf(stderr, "[NSLog] %s\n", buf);
+        cpu->x[0] = 0;
         return;
     }
 
@@ -1399,6 +1439,39 @@ static cm_i32 arm64_call_entry(coxnu_kernel_t *k, const coxnu_image_t *img, void
         if (!arm64_step(&cpu)) break;
     }
     return cpu.exit_code;
+}
+
+cm_u64 coxnu_arm64_call_fn(coxnu_kernel_t *k, const coxnu_image_t *img, void *fn,
+                           cm_u64 x0, cm_u64 x1, cm_u64 x2, cm_u64 x3, cm_u64 x4, cm_u64 x5,
+                           const double *fp_args, int nfp) {
+    if (!fn) return 0;
+    cm_u8 *stack = (cm_u8 *)calloc(1, 65536u);
+    if (!stack) return 0;
+
+    arm64_cpu_t cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.k = k;
+    cpu.img = img ? img : (k ? k->active_image : NULL);
+    cpu.pc = (cm_u64)(cm_usize)fn;
+    cpu.sp = ((cm_u64)(cm_usize)(stack + 65536u - 32u)) & ~0xFull;
+    cpu.x[0] = x0; cpu.x[1] = x1; cpu.x[2] = x2;
+    cpu.x[3] = x3; cpu.x[4] = x4; cpu.x[5] = x5;
+    if (fp_args && nfp > 0) {
+        if (nfp > 8) nfp = 8;
+        for (int i = 0; i < nfp; ++i) {
+            cpu.vreg[i].d[0] = fp_args[i];
+        }
+    }
+    cpu.x[30] = COXNU_ARM64_EXIT_SENTINEL;
+
+    while (!cpu.halted && cpu.steps < ARM64_MAX_STEPS) {
+        cpu.steps++;
+        if (!arm64_step(&cpu)) break;
+    }
+
+    cm_u64 ret = cpu.x[0];
+    free(stack);
+    return ret;
 }
 
 cm_i32 coxnu_arm64_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,

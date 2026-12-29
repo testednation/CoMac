@@ -780,6 +780,9 @@ void *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym
         if (out_is_data) *out_is_data = 1;
         return cm_objc_getClass(sym_name + 18);
     }
+    if (strncmp(sym_name, "_objc_msgSend$", 14) == 0) {
+        return (void *)cm_objc_msgSend_sysv;
+    }
 
     for (cm_usize i = 0; i < CM_ARRAY_LEN(g_exports); ++i) {
         if (strcmp(g_exports[i].name, sym_name) == 0) {

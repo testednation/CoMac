@@ -36,10 +36,12 @@ typedef struct objc_class_rec {
 } objc_class_rec_t;
 
 typedef struct objc_method_rec {
-    cm_u32 class_idx;
-    cm_SEL sel;
-    cm_IMP imp;
-    int    is_guest_imp;
+    cm_u32               class_idx;
+    cm_SEL               sel;
+    cm_IMP               imp;
+    int                  is_guest_imp;
+    int                  is_arm64_imp;
+    const coxnu_image_t *guest_img;
 } objc_method_rec_t;
 
 /*
@@ -196,7 +198,13 @@ void cm_objc_sendRect(cm_id obj, const char *sel_name, const double rect[4]) {
     const objc_method_rec_t *rec = lookup_method_rec((cm_i32)(cls - &g_classes[0]), sel);
     if (!rec || !rec->imp) return;
     if (rec->is_guest_imp) {
-        comac_call_sysv_imp_rect((void *)rec->imp, obj, sel, rect);
+        if (rec->is_arm64_imp) {
+            coxnu_arm64_call_fn(g_coxnu, rec->guest_img, (void *)rec->imp,
+                                (cm_u64)(cm_usize)obj, (cm_u64)(cm_usize)sel,
+                                0, 0, 0, 0, rect, 4);
+        } else {
+            comac_call_sysv_imp_rect((void *)rec->imp, obj, sel, rect);
+        }
     } else {
         cm_objc_msgSend_ex(obj, sel, 0, 0, 0, rect);
     }
@@ -464,12 +472,15 @@ const char *cm_class_getName(cm_id cls) {
     return c ? c->name : "";
 }
 
-static cm_i32 register_method_internal(cm_u32 cls_idx, const char *sel_name, cm_IMP imp, int is_guest) {
+static cm_i32 register_method_internal(cm_u32 cls_idx, const char *sel_name, cm_IMP imp,
+                                       int is_guest, int is_arm64, const coxnu_image_t *guest_img) {
     cm_SEL sel = cm_sel_registerName(sel_name);
     for (cm_u32 i = 0; i < g_method_count; ++i) {
         if (g_methods[i].class_idx == cls_idx && g_methods[i].sel == sel) {
             g_methods[i].imp = imp;
             g_methods[i].is_guest_imp = is_guest;
+            g_methods[i].is_arm64_imp = is_arm64;
+            g_methods[i].guest_img = guest_img;
             return CM_OK;
         }
     }
@@ -478,6 +489,8 @@ static cm_i32 register_method_internal(cm_u32 cls_idx, const char *sel_name, cm_
     g_methods[g_method_count].sel = sel;
     g_methods[g_method_count].imp = imp;
     g_methods[g_method_count].is_guest_imp = is_guest;
+    g_methods[g_method_count].is_arm64_imp = is_arm64;
+    g_methods[g_method_count].guest_img = guest_img;
     g_method_count++;
     return CM_OK;
 }
@@ -487,14 +500,16 @@ cm_i32 cm_class_addMethod(cm_id cls, cm_SEL sel, void *guest_imp, const char *ty
     const objc_class_rec_t *c = is_class_ptr(cls) ? (const objc_class_rec_t *)cls : find_by_guest_class_ptr(cls);
     if (!c || !sel || !guest_imp) return 0;
     cm_u32 idx = (cm_u32)(c - &g_classes[0]);
-    return (register_method_internal(idx, sel, (cm_IMP)guest_imp, 1) == CM_OK) ? 1 : 0;
+    const coxnu_image_t *aimg = (g_coxnu && g_coxnu->active_image && g_coxnu->active_image->is_arm64)
+                                    ? g_coxnu->active_image : NULL;
+    return (register_method_internal(idx, sel, (cm_IMP)guest_imp, 1, aimg ? 1 : 0, aimg) == CM_OK) ? 1 : 0;
 }
 
 cm_i32 cm_objc_registerMethod(const char *class_name, const char *sel_name, cm_IMP imp) {
     if (!class_name || !sel_name || !imp) return CM_ERR_INVAL;
     cm_i32 cls_idx = cm_objc_registerClass(class_name);
     if (cls_idx < 0) return cls_idx;
-    return register_method_internal((cm_u32)cls_idx, sel_name, imp, 0);
+    return register_method_internal((cm_u32)cls_idx, sel_name, imp, 0, 0, NULL);
 }
 
 cm_id cm_objc_allocInstance(const char *class_name, cm_usize payload_size) {
@@ -632,7 +647,7 @@ static void register_objc2_method_list(const coxnu_image_t *img, cm_u32 cls_idx,
             if (ptr_in_image(img, iva, 1)) imp_ptr = (void *)(cm_usize)iva;
         }
         if (sel_str && sel_str[0] && imp_ptr) {
-            register_method_internal(cls_idx, sel_str, (cm_IMP)imp_ptr, 1);
+            register_method_internal(cls_idx, sel_str, (cm_IMP)imp_ptr, 1, img->is_arm64 ? 1 : 0, img);
         }
     }
 }
@@ -834,6 +849,13 @@ static cm_id dispatch_on_class(cm_id self, const objc_class_rec_t *cls, cm_SEL s
 
     if (rec->is_guest_imp) {
         if (extra) extra->ret_fp = 0.0;
+        if (rec->is_arm64_imp) {
+            return (cm_id)(cm_usize)coxnu_arm64_call_fn(
+                g_coxnu, rec->guest_img, (void *)rec->imp,
+                (cm_u64)(cm_usize)self, (cm_u64)(cm_usize)sel,
+                (cm_u64)a0, (cm_u64)a1, (cm_u64)a2, 0,
+                extra ? extra->fp : NULL, extra ? 4 : 0);
+        }
         return (cm_id)comac_call_sysv_imp3((void *)rec->imp, self, sel, a0, a1, a2);
     }
 

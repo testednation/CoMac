@@ -1653,10 +1653,10 @@ typedef struct audit_state {
     char sys_libs[AUDIT_MAX_LIBS][192];
     cm_u32 sys_lib_count;
 
-    char guest_exports[AUDIT_MAX_SYMS][128];
+    char guest_exports[AUDIT_MAX_SYMS][256];
     cm_u32 guest_export_count;
 
-    char imported_syms[AUDIT_MAX_SYMS][128];
+    char imported_syms[AUDIT_MAX_SYMS][256];
     cm_u32 imported_count;
 
     cm_u32 objc_classes;
@@ -1672,12 +1672,12 @@ typedef struct audit_state {
     cm_u32 sdk;
 } audit_state_t;
 
-static void audit_add_unique(char arr[][128], cm_u32 *cnt, cm_u32 max_cnt, const char *s) {
+static void audit_add_unique(char arr[][256], cm_u32 *cnt, cm_u32 max_cnt, const char *s) {
     if (!s || !s[0] || *cnt >= max_cnt) return;
     for (cm_u32 i = 0; i < *cnt; ++i) {
         if (strcmp(arr[i], s) == 0) return;
     }
-    snprintf(arr[*cnt], 128, "%s", s);
+    snprintf(arr[*cnt], 256, "%s", s);
     (*cnt)++;
 }
 

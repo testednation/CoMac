@@ -535,7 +535,8 @@ static int cocoa_hit_test_tree(cm_id win_obj, cocoa_window_data_t *wd, cm_id vie
         cocoa_render_window(win_obj);
         return 1;
     } else if (appkit_hit_test_extended_view(view_obj, vx, vy, click_x, click_y) ||
-               appkit_hit_test_swiftui_view(view_obj, click_x, click_y)) {
+               appkit_hit_test_swiftui_view(view_obj, click_x, click_y) ||
+               appkit_hit_test_cocoa_extended_view(view_obj, vx, vy, vw, vh, click_x, click_y)) {
         cocoa_render_window(win_obj);
         return 1;
     }

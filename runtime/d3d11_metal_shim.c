@@ -1133,3 +1133,130 @@ int cm_d3d11_render_triangles(cg_context_t *fb, cm_u32 clear_argb,
     return cm_d3d11_render_triangles_ex(fb, clear_argb, verts, vert_count,
                                         uniform_tint, uniform_params, NULL, NULL);
 }
+
+/* ==================== 5. Dynamic DXGI IDXGISwapChain Presentation (v1.0.0) ==================== */
+
+typedef struct cm_dxgi_rational {
+    UINT Numerator;
+    UINT Denominator;
+} cm_dxgi_rational_t;
+
+typedef struct cm_dxgi_mode_desc {
+    UINT               Width;
+    UINT               Height;
+    cm_dxgi_rational_t RefreshRate;
+    UINT               Format;           /* 87 = DXGI_FORMAT_B8G8R8A8_UNORM */
+    UINT               ScanlineOrdering;
+    UINT               Scaling;
+} cm_dxgi_mode_desc_t;
+
+typedef struct cm_dxgi_sample_desc {
+    UINT Count;
+    UINT Quality;
+} cm_dxgi_sample_desc_t;
+
+typedef struct cm_dxgi_swapchain_desc {
+    cm_dxgi_mode_desc_t   BufferDesc;
+    cm_dxgi_sample_desc_t SampleDesc;
+    UINT                  BufferUsage;   /* 0x20 = DXGI_USAGE_RENDER_TARGET_OUTPUT */
+    UINT                  BufferCount;
+    HWND                  OutputWindow;
+    BOOL                  Windowed;
+    UINT                  SwapEffect;    /* 0 = DXGI_SWAP_EFFECT_DISCARD */
+    UINT                  Flags;
+} cm_dxgi_swapchain_desc_t;
+
+typedef struct cm_d3d11_swapchain {
+    HWND   hwnd;
+    void  *swapchain;
+    cm_u32 width;
+    cm_u32 height;
+} cm_d3d11_swapchain_t;
+
+static HMODULE g_dxgi_mod = NULL;
+static void   *g_dxgi_factory = NULL;
+static int     g_dxgi_probed = 0;
+
+static const GUID CM_IID_IDXGIFactory =
+    { 0x7b7166ec, 0x21c7, 0x44ae, { 0xb2, 0x1a, 0xc9, 0xae, 0x32, 0x1a, 0xe3, 0x69 } };
+static const GUID CM_IID_ID3D11Texture2D =
+    { 0x6f15aaf2, 0xd208, 0x4e89, { 0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c } };
+
+int cm_d3d11_swapchain_available(void) {
+    if (!cm_d3d11_is_available()) return 0;
+    if (!g_dxgi_probed) {
+        g_dxgi_probed = 1;
+        g_dxgi_mod = LoadLibraryA("dxgi.dll");
+        if (g_dxgi_mod) {
+            typedef HRESULT (WINAPI *pfn_CreateDXGIFactory)(const GUID *, void **);
+            pfn_CreateDXGIFactory fn = (pfn_CreateDXGIFactory)(void *)GetProcAddress(g_dxgi_mod, "CreateDXGIFactory");
+            if (fn) {
+                fn(&CM_IID_IDXGIFactory, &g_dxgi_factory);
+            }
+        }
+    }
+    return g_dxgi_factory != NULL ? 1 : 0;
+}
+
+void *cm_d3d11_swapchain_create(void *hwnd_ptr, cm_u32 width, cm_u32 height) {
+    HWND hwnd = (HWND)hwnd_ptr;
+    if (!hwnd || width == 0 || height == 0 || !cm_d3d11_swapchain_available()) return NULL;
+
+    cm_dxgi_swapchain_desc_t sd;
+    memset(&sd, 0, sizeof(sd));
+    sd.BufferDesc.Width = width;
+    sd.BufferDesc.Height = height;
+    sd.BufferDesc.RefreshRate.Numerator = 60;
+    sd.BufferDesc.RefreshRate.Denominator = 1;
+    sd.BufferDesc.Format = 87; /* DXGI_FORMAT_B8G8R8A8_UNORM */
+    sd.SampleDesc.Count = 1;
+    sd.BufferUsage = 0x20u;    /* DXGI_USAGE_RENDER_TARGET_OUTPUT */
+    sd.BufferCount = 2;
+    sd.OutputWindow = hwnd;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = 0;         /* DXGI_SWAP_EFFECT_DISCARD */
+
+    void **fvt = *(void ***)g_dxgi_factory;
+    typedef HRESULT (WINAPI *pfn_CreateSC)(void *, void *, const cm_dxgi_swapchain_desc_t *, void **);
+    void *sc = NULL;
+    if (FAILED(((pfn_CreateSC)fvt[10])(g_dxgi_factory, g_d3d11.device, &sd, &sc)) || !sc) {
+        return NULL;
+    }
+
+    cm_d3d11_swapchain_t *wrap = (cm_d3d11_swapchain_t *)calloc(1, sizeof(cm_d3d11_swapchain_t));
+    if (!wrap) { com_release(sc); return NULL; }
+    wrap->hwnd = hwnd;
+    wrap->swapchain = sc;
+    wrap->width = width;
+    wrap->height = height;
+    return wrap;
+}
+
+int cm_d3d11_swapchain_present_pixels(void *sc_wrap, const cm_u32 *pixels,
+                                      cm_u32 width, cm_u32 height, cm_u32 stride_bytes) {
+    cm_d3d11_swapchain_t *w = (cm_d3d11_swapchain_t *)sc_wrap;
+    if (!w || !w->swapchain || !pixels || width == 0 || height == 0 || !g_d3d11.ctx) return 0;
+
+    void **svt = *(void ***)w->swapchain;
+    void **cvt = *(void ***)g_d3d11.ctx;
+    typedef HRESULT (WINAPI *pfn_GetBuffer)(void *, UINT, const GUID *, void **);
+    typedef HRESULT (WINAPI *pfn_Present)(void *, UINT, UINT);
+    typedef void    (WINAPI *pfn_UpdateSubres)(void *, void *, UINT, const void *, const void *, UINT, UINT);
+
+    void *backbuf = NULL;
+    if (FAILED(((pfn_GetBuffer)svt[9])(w->swapchain, 0, &CM_IID_ID3D11Texture2D, &backbuf)) || !backbuf) {
+        return 0;
+    }
+    ((pfn_UpdateSubres)cvt[48])(g_d3d11.ctx, backbuf, 0, NULL, pixels, stride_bytes, 0);
+    com_release(backbuf);
+    HRESULT hr = ((pfn_Present)svt[8])(w->swapchain, 1, 0);
+    return SUCCEEDED(hr) ? 1 : 0;
+}
+
+void cm_d3d11_swapchain_destroy(void *sc_wrap) {
+    cm_d3d11_swapchain_t *w = (cm_d3d11_swapchain_t *)sc_wrap;
+    if (!w) return;
+    if (w->swapchain) com_release(w->swapchain);
+    free(w);
+}
+

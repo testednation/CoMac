@@ -3,7 +3,7 @@
 
 #define MyAppName      "CoMac"
 #ifndef MyAppVersion
-#define MyAppVersion   "0.9.0"
+#define MyAppVersion   "1.0.0"
 #endif
 #define MyAppPublisher "CoMac Project"
 #define MyAppURL       "https://github.com/testednation/CoMac"

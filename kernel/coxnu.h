@@ -183,6 +183,9 @@ cm_i32 coxnu_arm64_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,
                               int argc, char **argv, char **envp, char **apple);
 cm_u64 coxnu_arm64_exec_code(coxnu_kernel_t *k, const cm_u32 *code, cm_usize insn_count,
                              cm_u64 x0, cm_u64 x1, cm_u64 x2, cm_u64 x3);
+cm_u64 coxnu_arm64_call_fn(coxnu_kernel_t *k, const coxnu_image_t *img, void *fn,
+                           cm_u64 x0, cm_u64 x1, cm_u64 x2, cm_u64 x3, cm_u64 x4, cm_u64 x5,
+                           const double *fp_args, int nfp);
 
 /* Execute a loaded Mach-O image (runs dependency & app __mod_init_func + LC_MAIN) */
 cm_i32 coxnu_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,

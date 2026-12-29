@@ -871,7 +871,40 @@ static int run_selftest(comac_host_t *host) {
     printf("  [PASS] Extended Cocoa (NSTask, NSFileHandle, NSIndexSet=%zu, NSLock, NSTabView=%zu) + ARM64 Engine (sum=%llu, SVC pid=%llu)\n",
            (size_t)iset_cnt, (size_t)tv_cnt, (unsigned long long)arm_sum, (unsigned long long)arm_pid);
 
-    printf("[CoMac] All 15 subsystem self-tests passed!\n");
+    /* 16. Interactive NSTabView/NSOutlineView hit-testing + ARM64 FP callback + DXGI SwapChain probe */
+    int ht_tab = appkit_hit_test_cocoa_extended_view(tabv, 0, 0, 400, 200, 220, 14);
+    cm_id sel_ti = cm_objc_msgSend(tabv, cm_sel_registerName("selectedTabViewItem"), 0, 0, 0, 0);
+
+    cm_id ov = cm_objc_msgSend(cm_objc_msgSend(cm_objc_getClass("NSOutlineView"), cm_sel_registerName("alloc"), 0, 0, 0, 0),
+                               cm_sel_registerName("init"), 0, 0, 0, 0);
+    cm_objc_msgSend(ov, cm_sel_registerName("addItem:level:isGroup:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"GROUP", 0, 0, 0), 0, 1, 0);
+    cm_objc_msgSend(ov, cm_sel_registerName("addItem:level:isGroup:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"Row1", 0, 0, 0), 1, 0, 0);
+    cm_objc_msgSend(ov, cm_sel_registerName("addItem:level:isGroup:"),
+                    (cm_usize)cm_objc_msgSend(nsstr_cls, cm_sel_registerName("stringWithUTF8String:"), (cm_usize)"Row2", 0, 0, 0), 1, 0, 0);
+    int ht_ov = appkit_hit_test_cocoa_extended_view(ov, 0, 0, 200, 200, 40, 68);
+    cm_isize ov_sel = (cm_isize)cm_objc_msgSend(ov, cm_sel_registerName("selectedRow"), 0, 0, 0, 0);
+
+    static const cm_u32 arm64_fp_add[3] = {
+        0x1E612800u, /* FADD   d0, d0, d1 */
+        0x9E780000u, /* FCVTZS x0, d0 */
+        0xD65F03C0u  /* RET */
+    };
+    double arm_fp_args[2] = { 37.5, 62.5 };
+    cm_u64 arm_fp_res = coxnu_arm64_call_fn(&host->kernel, NULL, (void *)arm64_fp_add,
+                                            0, 0, 0, 0, 0, 0, arm_fp_args, 2);
+    int dxgi_avail = cm_d3d11_swapchain_available();
+
+    if (!ht_tab || sel_ti != ti2 || !ht_ov || ov_sel != 2 || arm_fp_res != 100ull) {
+        fprintf(stderr, "[FAIL] v1.0.0 Interactive/ARM64-FP/DXGI failed (ht_tab=%d sel=%d ht_ov=%d ov_sel=%lld fp=%llu dxgi=%d)\n",
+                ht_tab, sel_ti == ti2, ht_ov, (long long)ov_sel, (unsigned long long)arm_fp_res, dxgi_avail);
+        return 1;
+    }
+    printf("  [PASS] Interactive NSTabView/NSOutlineView (row=%lld) + ARM64 FP Callback (37.5+62.5=%llu) + DXGI SwapChain (%d)\n",
+           (long long)ov_sel, (unsigned long long)arm_fp_res, dxgi_avail);
+
+    printf("[CoMac] All 16 subsystem self-tests passed!\n");
     return 0;
 }
 

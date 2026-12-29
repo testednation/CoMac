@@ -694,6 +694,11 @@ int           cm_d3d11_render_triangles_pso(cg_context_t *fb, cm_u32 clear_argb,
 int           cm_d3d11_render_triangles(cg_context_t *fb, cm_u32 clear_argb,
                                         const float *verts, cm_usize vert_count,
                                         const float uniform_tint[4], const float uniform_params[4]);
+int           cm_d3d11_swapchain_available(void);
+void         *cm_d3d11_swapchain_create(void *hwnd_ptr, cm_u32 width, cm_u32 height);
+int           cm_d3d11_swapchain_present_pixels(void *sc_wrap, const cm_u32 *pixels,
+                                                cm_u32 width, cm_u32 height, cm_u32 stride_bytes);
+void          cm_d3d11_swapchain_destroy(void *sc_wrap);
 int           cm_av_source_reader_available(void);
 
 /* ==================== SwiftUI, Combine & Swift Foundation (swiftui_shim.c) ==================== */
@@ -735,5 +740,8 @@ void         *cocoa_extended_shim_resolve_symbol(const char *sym_name, int *out_
 void          cocoa_extended_register_objc_classes(void);
 int           appkit_render_cocoa_extended_view(cg_context_t *cg, cm_id view_obj,
                                                 cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
+int           appkit_hit_test_cocoa_extended_view(cm_id view_obj, cm_i32 vx, cm_i32 vy,
+                                                  cm_i32 vw, cm_i32 vh,
+                                                  cm_i32 click_x, cm_i32 click_y);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */
