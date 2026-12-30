@@ -722,12 +722,14 @@ int appkit_render_webkit_view(cg_context_t *cg, cm_id view_obj,
     cm_i32 max_y = vy + vh - 10;
     const char *p = (r && r->html) ? r->html : "<p>Empty WKWebView</p>";
 
-    int font_sz = 13, bold = 0, is_code = 0, is_link = 0, is_li = 0, is_btn = 0, is_quote = 0, in_head = 0;
+    int font_sz = 13, bold = 0, is_code = 0, is_link = 0, is_li = 0, is_btn = 0, is_quote = 0;
+    int in_head = 0, in_style = 0, in_title = 0, in_script = 0;
     cm_u32 text_col = 0xFFE2EAF6u;
     char line[512];
     cm_usize li = 0;
 
     while (*p && cy < max_y) {
+        int hidden = (in_head || in_style || in_title || in_script);
         if (*p == '<') {
             const char *tstart = p + 1;
             const char *tend = strchr(tstart, '>');
@@ -744,7 +746,7 @@ int appkit_render_webkit_view(cg_context_t *cg, cm_id view_obj,
                              ci_strcmp(tag, "em") == 0 || ci_strcmp(tag, "/em") == 0 ||
                              ci_strncmp(tag, "span", 4) == 0 || ci_strcmp(tag, "/span") == 0 ||
                              ci_strncmp(tag, "a ", 2) == 0 || ci_strcmp(tag, "a") == 0 || ci_strcmp(tag, "/a") == 0);
-            if (!is_inline && li > 0 && !in_head) {
+            if (!is_inline && li > 0 && !hidden) {
                 line[li] = '\0';
                 sql_trim(line);
                 if (line[0]) {
@@ -756,26 +758,35 @@ int appkit_render_webkit_view(cg_context_t *cg, cm_id view_obj,
                 li = 0;
             }
 
-            if (ci_strncmp(tag, "head", 4) == 0 || ci_strncmp(tag, "style", 5) == 0 || ci_strncmp(tag, "title", 5) == 0) in_head = 1;
-            else if (ci_strncmp(tag, "/head", 5) == 0 || ci_strncmp(tag, "/style", 6) == 0 || ci_strncmp(tag, "/title", 6) == 0) in_head = 0;
-            else if (ci_strncmp(tag, "h1", 2) == 0) { font_sz = 18; bold = 1; text_col = 0xFFFFFFFFu; }
-            else if (ci_strncmp(tag, "h2", 2) == 0) { font_sz = 15; bold = 1; text_col = 0xFF8CC8FFu; cy += 4; }
-            else if (ci_strncmp(tag, "h3", 2) == 0) { font_sz = 14; bold = 1; text_col = 0xFFAEE8C8u; }
+            if (ci_strncmp(tag, "head", 4) == 0 && (tag[4] == '\0' || tag[4] == ' ')) in_head = 1;
+            else if (ci_strncmp(tag, "/head", 5) == 0) in_head = 0;
+            else if (ci_strncmp(tag, "body", 4) == 0 && (tag[4] == '\0' || tag[4] == ' ')) in_head = 0;
+            else if (ci_strncmp(tag, "style", 5) == 0 && (tag[5] == '\0' || tag[5] == ' ')) in_style = 1;
+            else if (ci_strncmp(tag, "/style", 6) == 0) in_style = 0;
+            else if (ci_strncmp(tag, "title", 5) == 0 && (tag[5] == '\0' || tag[5] == ' ')) in_title = 1;
+            else if (ci_strncmp(tag, "/title", 6) == 0) in_title = 0;
+            else if (ci_strncmp(tag, "script", 6) == 0 && (tag[6] == '\0' || tag[6] == ' ')) in_script = 1;
+            else if (ci_strncmp(tag, "/script", 7) == 0) in_script = 0;
+            else if (ci_strncmp(tag, "h1", 2) == 0 && (tag[2] == '\0' || tag[2] == ' ')) { font_sz = 19; bold = 1; text_col = 0xFFFFFFFFu; }
+            else if (ci_strncmp(tag, "h2", 2) == 0 && (tag[2] == '\0' || tag[2] == ' ')) { font_sz = 16; bold = 1; text_col = 0xFF8CC8FFu; cy += 6; }
+            else if (ci_strncmp(tag, "h3", 2) == 0 && (tag[2] == '\0' || tag[2] == ' ')) { font_sz = 14; bold = 1; text_col = 0xFFAEE8C8u; cy += 4; }
             else if (ci_strncmp(tag, "/h1", 3) == 0 || ci_strncmp(tag, "/h2", 3) == 0 || ci_strncmp(tag, "/h3", 3) == 0) {
-                font_sz = 13; bold = 0; text_col = 0xFFE2EAF6u; cy += 4;
+                font_sz = 13; bold = 0; text_col = 0xFFE2EAF6u; cy += 5;
             }
-            else if (ci_strncmp(tag, "code", 4) == 0 || ci_strncmp(tag, "pre", 3) == 0) is_code = 1;
+            else if (ci_strcmp(tag, "/p") == 0) cy += 5;
+            else if ((ci_strncmp(tag, "code", 4) == 0 && (tag[4] == '\0' || tag[4] == ' ')) ||
+                     (ci_strncmp(tag, "pre", 3) == 0 && (tag[3] == '\0' || tag[3] == ' '))) is_code = 1;
             else if (ci_strncmp(tag, "/code", 5) == 0 || ci_strncmp(tag, "/pre", 4) == 0) is_code = 0;
             else if (ci_strncmp(tag, "a ", 2) == 0 || ci_strcmp(tag, "a") == 0) is_link = 1;
             else if (ci_strncmp(tag, "/a", 2) == 0) is_link = 0;
-            else if (ci_strncmp(tag, "li", 2) == 0) is_li = 1;
+            else if (ci_strncmp(tag, "li", 2) == 0 && (tag[2] == '\0' || tag[2] == ' ')) is_li = 1;
             else if (ci_strncmp(tag, "/li", 3) == 0) is_li = 0;
             else if (ci_strncmp(tag, "/ul", 3) == 0 || ci_strncmp(tag, "/ol", 3) == 0) cy += 4;
             else if (ci_strncmp(tag, "blockquote", 10) == 0) { is_quote = 1; cy += 4; }
             else if (ci_strncmp(tag, "/blockquote", 11) == 0) is_quote = 0;
-            else if (ci_strncmp(tag, "button", 6) == 0) { is_btn = 1; bold = 1; }
+            else if (ci_strncmp(tag, "button", 6) == 0 && (tag[6] == '\0' || tag[6] == ' ')) { is_btn = 1; bold = 1; }
             else if (ci_strncmp(tag, "/button", 7) == 0) { is_btn = 0; bold = 0; }
-            else if (ci_strncmp(tag, "hr", 2) == 0) {
+            else if (ci_strncmp(tag, "hr", 2) == 0 && (tag[2] == '\0' || tag[2] == ' ' || tag[2] == '/')) {
                 cm_CGContextSetRGBFillColor(cg, 0x32, 0x3D, 0x52, 0xFF);
                 cm_CGContextFillRect(cg, vx + 12, cy + 2, (cm_u32)(vw - 24), 1);
                 cy += 8;
@@ -783,26 +794,46 @@ int appkit_render_webkit_view(cg_context_t *cg, cm_id view_obj,
             p = tend + 1;
             continue;
         }
-        if (!in_head) {
+        if (!hidden) {
             if (*p == '&') {
                 char dec = 0;
-                if (strncmp(p, "&amp;", 5) == 0)       { dec = '&'; p += 5; }
-                else if (strncmp(p, "&lt;", 4) == 0)   { dec = '<'; p += 4; }
-                else if (strncmp(p, "&gt;", 4) == 0)   { dec = '>'; p += 4; }
-                else if (strncmp(p, "&quot;", 6) == 0) { dec = '"'; p += 6; }
-                else if (strncmp(p, "&nbsp;", 6) == 0) { dec = ' '; p += 6; }
+                if (strncmp(p, "&amp;", 5) == 0)         { dec = '&'; p += 5; }
+                else if (strncmp(p, "&lt;", 4) == 0)     { dec = '<'; p += 4; }
+                else if (strncmp(p, "&gt;", 4) == 0)     { dec = '>'; p += 4; }
+                else if (strncmp(p, "&quot;", 6) == 0)   { dec = '"'; p += 6; }
+                else if (strncmp(p, "&nbsp;", 6) == 0)   { dec = ' '; p += 6; }
+                else if (strncmp(p, "&#39;", 5) == 0)    { dec = '\''; p += 5; }
+                else if (strncmp(p, "&#x27;", 6) == 0)   { dec = '\''; p += 6; }
+                else if (strncmp(p, "&rsquo;", 7) == 0)  { dec = '\''; p += 7; }
+                else if (strncmp(p, "&lsquo;", 7) == 0)  { dec = '\''; p += 7; }
+                else if (strncmp(p, "&rdquo;", 7) == 0)  { dec = '"'; p += 7; }
+                else if (strncmp(p, "&ldquo;", 7) == 0)  { dec = '"'; p += 7; }
+                else if (strncmp(p, "&mdash;", 7) == 0)  { dec = '-'; p += 7; }
                 if (dec) {
                     if (li + 1 < sizeof(line)) line[li++] = dec;
                     continue;
                 }
             }
+            if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x80) {
+                char rep = 0;
+                if ((unsigned char)p[2] == 0x99 || (unsigned char)p[2] == 0x98) rep = '\'';
+                else if ((unsigned char)p[2] == 0x9C || (unsigned char)p[2] == 0x9D) rep = '"';
+                else if ((unsigned char)p[2] == 0x93 || (unsigned char)p[2] == 0x94) rep = '-';
+                if (rep) {
+                    if (li + 1 < sizeof(line)) line[li++] = rep;
+                    p += 3;
+                    continue;
+                }
+            }
             char ch = *p;
             if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
-            if (li + 1 < sizeof(line)) line[li++] = ch;
+            if ((unsigned char)ch >= 0x20u && (unsigned char)ch < 0x7Fu) {
+                if (li + 1 < sizeof(line)) line[li++] = ch;
+            }
         }
         p++;
     }
-    if (li > 0 && !in_head && cy < max_y) {
+    if (li > 0 && !(in_head || in_style || in_title || in_script) && cy < max_y) {
         line[li] = '\0';
         sql_trim(line);
         if (line[0]) {
@@ -856,6 +887,11 @@ static cm_id imp_wk_wv2Avail(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usi
     HMODULE h = LoadLibraryA("WebView2Loader.dll");
     if (h) { FreeLibrary(h); return (cm_id)1; }
     return (cm_id)0;
+}
+
+static cm_id imp_wk_mainFrame(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return self;
 }
 
 /* ==================== 4. Foundation Extras (NSUUID, NSLocale, NSDateFormatter, NSAttributedString) ==================== */
@@ -997,6 +1033,8 @@ void webkit_coredata_register_objc_classes(void) {
     cm_objc_registerMethod("WKWebView", "title", imp_wk_title);
     cm_objc_registerMethod("WKWebView", "evaluateJavaScript:completionHandler:", imp_wk_evalJS);
     cm_objc_registerMethod("WKWebView", "webView2Available", imp_wk_wv2Avail);
+    cm_objc_registerMethod("WKWebView", "mainFrame", imp_wk_mainFrame);
+    cm_objc_registerMethod("WKWebView", "frameView", imp_wk_mainFrame);
 
     /* Foundation extras */
     cm_objc_registerSubclass("NSUUID", "NSObject");

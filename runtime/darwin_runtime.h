@@ -206,9 +206,16 @@ double darwin_log(double x);
 double darwin_log10(double x);
 double darwin_floor(double x);
 double darwin_ceil(double x);
+float  darwin_floorf(float x);
+float  darwin_ceilf(float x);
 double darwin_round(double x);
 double darwin_fabs(double x);
 double darwin_fmod(double x, double y);
+void   darwin_clearerr(void *stream);
+cm_i32 darwin_getc(void *stream);
+char  *darwin_strcat_chk(char *dst, const char *src, cm_usize dstlen);
+char  *darwin_strncat_chk(char *dst, const char *src, cm_usize n, cm_usize dstlen);
+cm_i32 darwin_vsnprintf_chk(char *buf, cm_usize size, cm_i32 flag, cm_usize objsize, const char *fmt, void *ap);
 
 /* Pthreads (libSystem.B.dylib backed by native Win32 threads/SRWLocks/TLS) */
 cm_i32 darwin_pthread_create(void **thread_out, const void *attr, void *guest_start_fn, void *arg);
@@ -251,6 +258,21 @@ extern cm_u32   darwin_mach_task_self_var;
 extern void    *darwin_stdinp;
 extern void    *darwin_stdoutp;
 extern void    *darwin_stderrp;
+typedef struct darwin_rune_locale {
+    char   __magic[8];
+    char   __encoding[32];
+    void  *__sgetrune;
+    void  *__sputrune;
+    cm_i32 __invalid_rune;
+    cm_u32 __runetype[256];
+    cm_i32 __maplower[256];
+    cm_i32 __mapupper[256];
+    cm_u64 __ext_reserved[8];
+} darwin_rune_locale_t;
+extern darwin_rune_locale_t darwin_DefaultRuneLocale;
+cm_i32 darwin_maskrune(cm_i32 c, cm_usize mask);
+cm_i32 darwin_tolower_rune(cm_i32 c);
+cm_i32 darwin_toupper_rune(cm_i32 c);
 
 /* ==================== libobjc.A.dylib ==================== */
 typedef void *cm_id;
@@ -296,6 +318,9 @@ cm_i32 cm_objc_registerSubclass(const char *name, const char *super_name);
 cm_id  cm_objc_allocateClassPair(cm_id superclass, const char *name, cm_usize extra_bytes);
 void   cm_objc_registerClassPair(cm_id cls);
 cm_i32 cm_class_addMethod(cm_id cls, cm_SEL sel, void *guest_imp, const char *types);
+void **cm_class_copyPropertyList(cm_id cls, cm_u32 *out_count);
+const char *cm_property_getName(const void *prop);
+const char *cm_property_getAttributes(const void *prop);
 cm_i32 cm_objc_registerMethod(const char *class_name, const char *sel_name, cm_IMP imp);
 cm_id  cm_objc_allocInstance(const char *class_name, cm_usize extra_bytes);
 void  *cm_objc_instancePayload(cm_id obj);

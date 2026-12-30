@@ -292,8 +292,10 @@ static cm_id imp_nsarr_contains(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a
     (void)_cmd; (void)a1; (void)a2; (void)a3;
     ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
     if (!a || !a0) return NULL;
+    cm_SEL eq = cm_sel_registerName("isEqual:");
     for (cm_usize i = 0; i < a->count; ++i) {
         if (a->items[i] == (cm_id)a0) return (cm_id)1;
+        if (a->items[i] && cm_objc_msgSend(a->items[i], eq, a0, 0, 0, 0)) return (cm_id)1;
     }
     return NULL;
 }
@@ -301,8 +303,10 @@ static cm_id imp_nsarr_indexOf(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1
     (void)_cmd; (void)a1; (void)a2; (void)a3;
     ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
     if (a && a0) {
+        cm_SEL eq = cm_sel_registerName("isEqual:");
         for (cm_usize i = 0; i < a->count; ++i) {
             if (a->items[i] == (cm_id)a0) return (cm_id)i;
+            if (a->items[i] && cm_objc_msgSend(a->items[i], eq, a0, 0, 0, 0)) return (cm_id)i;
         }
     }
     return (cm_id)((~(cm_usize)0) >> 1); /* NSNotFound = NSIntegerMax */
@@ -803,6 +807,20 @@ static cm_id imp_nsdate_sinceRef(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize 
     cm_objc_set_return_double(d ? (d->unix_sec - 978307200.0) : 0.0);
     return NULL;
 }
+static cm_id imp_nsdate_sinceNow(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_date_payload_t *d = (ns_date_payload_t *)cm_objc_instancePayload(self);
+    double now = cm_CFAbsoluteTimeGetCurrent() + 978307200.0;
+    cm_objc_set_return_double(d ? (d->unix_sec - now) : 0.0);
+    return NULL;
+}
+static cm_id imp_nsdate_sinceDate(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_date_payload_t *d  = (ns_date_payload_t *)cm_objc_instancePayload(self);
+    ns_date_payload_t *od = a0 ? (ns_date_payload_t *)cm_objc_instancePayload((cm_id)a0) : NULL;
+    cm_objc_set_return_double((d && od) ? (d->unix_sec - od->unix_sec) : 0.0);
+    return NULL;
+}
 
 /* ==================== NSUserDefaults ==================== */
 
@@ -1225,6 +1243,7 @@ static cm_id bundle_find_resource(cm_id self, cm_id name_obj, cm_id ext_obj, cm_
     const char *name = cm_objc_stringUTF8(name_obj);
     const char *ext  = ext_obj ? cm_objc_stringUTF8(ext_obj) : "";
     const char *sub  = sub_obj ? cm_objc_stringUTF8(sub_obj) : "";
+    if (ext && ext[0] == '.') ext++;
     if (!bd || !name || !name[0]) return NULL;
     const char *roots[2] = { "Contents/Resources", "Resources" };
     const char *dirs[4]  = { "", "en.lproj", "Base.lproj", "English.lproj" };
@@ -1493,6 +1512,148 @@ static cm_id imp_nsstr_initBytesNoCopy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_
     if ((a3 & 0xFFu) && a0) free((void *)a0);
     return res;
 }
+static cm_id imp_nsstr_initData(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    cm_id data = (cm_id)a0;
+    if (!data) return make_nsstr("");
+    const void *b = (const void *)cm_objc_msgSend(data, cm_sel_registerName("bytes"), 0, 0, 0, 0);
+    cm_usize len = (cm_usize)cm_objc_msgSend(data, cm_sel_registerName("length"), 0, 0, 0, 0);
+    return imp_nsstr_initBytes(self, _cmd, (cm_usize)b, len, a1, 0);
+}
+static cm_id imp_nsstr_dataUsingEnc(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    const char *s = cm_objc_stringUTF8(self);
+    cm_usize len = s ? strlen(s) : 0;
+    return cm_objc_msgSend(cm_objc_getClass("NSData"), cm_sel_registerName("dataWithBytes:length:"),
+                           (cm_usize)(s ? s : ""), len, 0, 0);
+}
+static cm_id imp_nsstr_lenBytesEnc(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    const char *s = cm_objc_stringUTF8(self);
+    return (cm_id)(s ? strlen(s) : 0);
+}
+static cm_id imp_nsstr_pathWithComponents(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    cm_id arr = (cm_id)a0;
+    if (!arr) return make_nsstr("");
+    cm_usize cnt = (cm_usize)cm_objc_msgSend(arr, cm_sel_registerName("count"), 0, 0, 0, 0);
+    char out[2048];
+    cm_usize w = 0;
+    out[0] = '\0';
+    for (cm_usize i = 0; i < cnt && w + 2 < sizeof(out); ++i) {
+        cm_id item = cm_objc_msgSend(arr, cm_sel_registerName("objectAtIndex:"), i, 0, 0, 0);
+        const char *cs = item ? cm_objc_stringUTF8(item) : NULL;
+        if (!cs || !cs[0]) continue;
+        if (w > 0 && out[w - 1] != '/' && out[w - 1] != '\\' && cs[0] != '/' && cs[0] != '\\') {
+            out[w++] = '/';
+        }
+        cm_usize clen = strlen(cs);
+        if (w + clen >= sizeof(out)) clen = sizeof(out) - 1 - w;
+        memcpy(out + w, cs, clen);
+        w += clen;
+        out[w] = '\0';
+    }
+    return make_nsstr(out);
+}
+static cm_id imp_nsstr_contentsOfFile(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    const char *path = a0 ? cm_objc_stringUTF8((cm_id)a0) : NULL;
+    if (!path || !path[0]) return NULL;
+    void *fp = darwin_fopen(path, "rb");
+    if (!fp) return NULL;
+    darwin_fseek(fp, 0, 2);
+    cm_i64 sz = darwin_ftell(fp);
+    darwin_fseek(fp, 0, 0);
+    if (sz < 0) { darwin_fclose(fp); return NULL; }
+    cm_usize ulen = (cm_usize)sz;
+    if (ulen > 524288u) ulen = 524288u;
+    char *buf = (char *)malloc(ulen + 1u);
+    if (!buf) { darwin_fclose(fp); return NULL; }
+    cm_usize rd = ulen ? darwin_fread(buf, 1, ulen, fp) : 0;
+    darwin_fclose(fp);
+    buf[rd] = '\0';
+    cm_id res = make_nsstr(buf);
+    free(buf);
+    return res;
+}
+static cm_id imp_nsstr_contentsOfURL(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    cm_id p = a0 ? cm_objc_msgSend((cm_id)a0, cm_sel_registerName("path"), 0, 0, 0, 0) : NULL;
+    return imp_nsstr_contentsOfFile(self, _cmd, (cm_usize)(p ? p : (cm_id)a0), a1, a2, a3);
+}
+static cm_id imp_nsstr_capitalized(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    const char *s = cm_objc_stringUTF8(self);
+    if (!s || !s[0]) return make_nsstr("");
+    cm_usize len = strlen(s);
+    char *buf = (char *)malloc(len + 1u);
+    if (!buf) return make_nsstr(s);
+    int new_word = 1;
+    for (cm_usize i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '_' || c == '-') {
+            buf[i] = (char)c;
+            new_word = 1;
+        } else if (new_word && c >= 'a' && c <= 'z') {
+            buf[i] = (char)(c - 32);
+            new_word = 0;
+        } else if (!new_word && c >= 'A' && c <= 'Z') {
+            buf[i] = (char)(c + 32);
+        } else {
+            buf[i] = (char)c;
+            new_word = 0;
+        }
+    }
+    buf[len] = '\0';
+    cm_id res = make_nsstr(buf);
+    free(buf);
+    return res;
+}
+static cm_id imp_nsstr_componentsSep(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    const char *s = cm_objc_stringUTF8(self);
+    const char *sep = a0 ? cm_objc_stringUTF8((cm_id)a0) : "";
+    cm_id arr = cm_objc_msgSend(cm_objc_getClass("NSMutableArray"), cm_sel_registerName("array"), 0, 0, 0, 0);
+    if (!s) s = "";
+    if (!sep || !sep[0]) {
+        cm_objc_msgSend(arr, cm_sel_registerName("addObject:"), (cm_usize)make_nsstr(s), 0, 0, 0);
+        return arr;
+    }
+    cm_usize slen = strlen(sep);
+    const char *cur = s;
+    for (;;) {
+        const char *hit = strstr(cur, sep);
+        if (!hit) {
+            cm_objc_msgSend(arr, cm_sel_registerName("addObject:"), (cm_usize)make_nsstr(cur), 0, 0, 0);
+            break;
+        }
+        cm_usize plen = (cm_usize)(hit - cur);
+        char *part = (char *)malloc(plen + 1u);
+        if (part) {
+            memcpy(part, cur, plen);
+            part[plen] = '\0';
+            cm_objc_msgSend(arr, cm_sel_registerName("addObject:"), (cm_usize)make_nsstr(part), 0, 0, 0);
+            free(part);
+        }
+        cur = hit + slen;
+    }
+    return arr;
+}
+static cm_id imp_nsstr_subRange(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    const char *s = cm_objc_stringUTF8(self);
+    if (!s) return make_nsstr("");
+    cm_usize slen = strlen(s);
+    if (a0 >= slen || a1 == 0) return make_nsstr("");
+    cm_usize take = a1;
+    if (a0 + take > slen) take = slen - a0;
+    char *buf = (char *)malloc(take + 1u);
+    if (!buf) return make_nsstr("");
+    memcpy(buf, s + a0, take);
+    buf[take] = '\0';
+    cm_id res = make_nsstr(buf);
+    free(buf);
+    return res;
+}
 static cm_id imp_nsstr_fsRep(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
     return (cm_id)(cm_usize)cm_objc_stringUTF8(self);
@@ -1619,18 +1780,23 @@ void foundation_register_objc_classes(void) {
     g_file_mgr = NULL;
 
     cm_objc_registerMethod("NSURL", "fileURLWithPath:", imp_nsurl_make);
+    cm_objc_registerMethod("NSURL", "fileURLWithPath:isDirectory:", imp_nsurl_make);
     cm_objc_registerMethod("NSURL", "URLWithString:", imp_nsurl_make);
     cm_objc_registerMethod("NSURL", "initFileURLWithPath:", imp_nsurl_init);
+    cm_objc_registerMethod("NSURL", "initFileURLWithPath:isDirectory:", imp_nsurl_init);
     cm_objc_registerMethod("NSURL", "path", imp_nsurl_path);
+    cm_objc_registerMethod("NSURL", "lastPathComponent", imp_nsstr_lastPath);
     cm_objc_registerMethod("NSURL", "absoluteString", imp_nsurl_path);
     cm_objc_registerMethod("NSURL", "UTF8String", imp_nsurl_utf8);
 
     cm_objc_registerMethod("NSString", "isEqualToString:", imp_nsstr_isEqual);
+    cm_objc_registerMethod("NSString", "isEqual:", imp_nsstr_isEqual);
     cm_objc_registerMethod("NSString", "hasPrefix:", imp_nsstr_hasPrefix);
     cm_objc_registerMethod("NSString", "hasSuffix:", imp_nsstr_hasSuffix);
     cm_objc_registerMethod("NSString", "stringByAppendingString:", imp_nsstr_appending);
     cm_objc_registerMethod("NSString", "stringByAppendingPathComponent:", imp_nsstr_appendPath);
     cm_objc_registerMethod("NSString", "stringByAppendingPathExtension:", imp_nsstr_appendPathExt);
+    cm_objc_registerMethod("NSString", "pathWithComponents:", imp_nsstr_pathWithComponents);
     cm_objc_registerMethod("NSString", "stringByResolvingSymlinksInPath", imp_nsstr_resolveSymlinks);
     cm_objc_registerMethod("NSString", "stringByStandardizingPath", imp_nsstr_resolveSymlinks);
     cm_objc_registerMethod("NSString", "precomposedStringWithCanonicalMapping", imp_nsstr_self);
@@ -1639,13 +1805,24 @@ void foundation_register_objc_classes(void) {
     cm_objc_registerMethod("NSString", "decomposedStringWithCompatibilityMapping", imp_nsstr_self);
     cm_objc_registerMethod("NSString", "lowercaseString", imp_nsstr_lower);
     cm_objc_registerMethod("NSString", "uppercaseString", imp_nsstr_upper);
+    cm_objc_registerMethod("NSString", "capitalizedString", imp_nsstr_capitalized);
+    cm_objc_registerMethod("NSString", "componentsSeparatedByString:", imp_nsstr_componentsSep);
     cm_objc_registerMethod("NSString", "substringFromIndex:", imp_nsstr_subFrom);
     cm_objc_registerMethod("NSString", "substringToIndex:", imp_nsstr_subTo);
+    cm_objc_registerMethod("NSString", "substringWithRange:", imp_nsstr_subRange);
     cm_objc_registerMethod("NSString", "characterAtIndex:", imp_nsstr_charAt);
     cm_objc_registerMethod("NSString", "getCharacters:", imp_nsstr_getChars);
     cm_objc_registerMethod("NSString", "getCharacters:range:", imp_nsstr_getCharsRange);
     cm_objc_registerMethod("NSString", "initWithBytes:length:encoding:", imp_nsstr_initBytes);
     cm_objc_registerMethod("NSString", "initWithBytesNoCopy:length:encoding:freeWhenDone:", imp_nsstr_initBytesNoCopy);
+    cm_objc_registerMethod("NSString", "initWithData:encoding:", imp_nsstr_initData);
+    cm_objc_registerMethod("NSString", "dataUsingEncoding:", imp_nsstr_dataUsingEnc);
+    cm_objc_registerMethod("NSString", "dataUsingEncoding:allowLossyConversion:", imp_nsstr_dataUsingEnc);
+    cm_objc_registerMethod("NSString", "lengthOfBytesUsingEncoding:", imp_nsstr_lenBytesEnc);
+    cm_objc_registerMethod("NSString", "stringWithContentsOfFile:encoding:error:", imp_nsstr_contentsOfFile);
+    cm_objc_registerMethod("NSString", "initWithContentsOfFile:encoding:error:", imp_nsstr_contentsOfFile);
+    cm_objc_registerMethod("NSString", "stringWithContentsOfURL:encoding:error:", imp_nsstr_contentsOfURL);
+    cm_objc_registerMethod("NSString", "initWithContentsOfURL:encoding:error:", imp_nsstr_contentsOfURL);
     cm_objc_registerMethod("NSString", "fileSystemRepresentation", imp_nsstr_fsRep);
     cm_objc_registerMethod("NSString", "lastPathComponent", imp_nsstr_lastPath);
     cm_objc_registerMethod("NSString", "stringByDeletingLastPathComponent", imp_nsstr_delLastPath);
@@ -1799,6 +1976,8 @@ void foundation_register_objc_classes(void) {
     cm_objc_registerMethod("NSDate", "date", imp_nsdate_date);
     cm_objc_registerMethod("NSDate", "timeIntervalSince1970", imp_nsdate_since1970);
     cm_objc_registerMethod("NSDate", "timeIntervalSinceReferenceDate", imp_nsdate_sinceRef);
+    cm_objc_registerMethod("NSDate", "timeIntervalSinceNow", imp_nsdate_sinceNow);
+    cm_objc_registerMethod("NSDate", "timeIntervalSinceDate:", imp_nsdate_sinceDate);
 
     cm_objc_registerMethod("NSUserDefaults", "standardUserDefaults", imp_ud_standard);
     cm_objc_registerMethod("NSUserDefaults", "registerDefaults:", imp_ud_registerDefaults);

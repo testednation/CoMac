@@ -15,6 +15,7 @@
 #include "darwin_runtime.h"
 #include <ctype.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -25,11 +26,51 @@ cm_u32   darwin_mach_task_self_var = 0x103u;
 void    *darwin_stdinp  = NULL;
 void    *darwin_stdoutp = NULL;
 void    *darwin_stderrp = NULL;
+darwin_rune_locale_t darwin_DefaultRuneLocale;
+
+cm_i32 darwin_maskrune(cm_i32 c, cm_usize mask) {
+    if (c < 0 || c >= 256) return 0;
+    return (cm_i32)(darwin_DefaultRuneLocale.__runetype[c] & (cm_u32)mask);
+}
+
+cm_i32 darwin_tolower_rune(cm_i32 c) {
+    if (c < 0 || c >= 256) return c;
+    return darwin_DefaultRuneLocale.__maplower[c];
+}
+
+cm_i32 darwin_toupper_rune(cm_i32 c) {
+    if (c < 0 || c >= 256) return c;
+    return darwin_DefaultRuneLocale.__mapupper[c];
+}
 
 void libsystem_init_streams(void) {
     darwin_stdinp  = (void *)stdin;
     darwin_stdoutp = (void *)stdout;
     darwin_stderrp = (void *)stderr;
+    memset(&darwin_DefaultRuneLocale, 0, sizeof(darwin_DefaultRuneLocale));
+    memcpy(darwin_DefaultRuneLocale.__magic, "RuneMagA", 8);
+    snprintf(darwin_DefaultRuneLocale.__encoding, sizeof(darwin_DefaultRuneLocale.__encoding), "NONE");
+    darwin_DefaultRuneLocale.__invalid_rune = -3;
+    for (int c = 0; c < 256; ++c) {
+        cm_u32 m = 0;
+        if (isalpha(c))  m |= 0x00000100u; /* _CTYPE_A */
+        if (iscntrl(c))  m |= 0x00000200u; /* _CTYPE_C */
+        if (isdigit(c))  m |= 0x00000400u; /* _CTYPE_D */
+        if (isgraph(c))  m |= 0x00000800u; /* _CTYPE_G */
+        if (islower(c))  m |= 0x00001000u; /* _CTYPE_L */
+        if (ispunct(c))  m |= 0x00002000u; /* _CTYPE_P */
+        if (isspace(c))  m |= 0x00004000u; /* _CTYPE_S */
+        if (isupper(c))  m |= 0x00008000u; /* _CTYPE_U */
+        if (isxdigit(c)) m |= 0x00010000u; /* _CTYPE_X */
+        if (c == ' ' || c == '\t') m |= 0x00020000u; /* _CTYPE_B */
+        if (isprint(c))  m |= 0x00040000u; /* _CTYPE_R */
+        if (isdigit(c))  m |= (cm_u32)(c - '0');
+        else if (c >= 'a' && c <= 'f') m |= (cm_u32)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') m |= (cm_u32)(c - 'A' + 10);
+        darwin_DefaultRuneLocale.__runetype[c] = m;
+        darwin_DefaultRuneLocale.__maplower[c] = isupper(c) ? tolower(c) : c;
+        darwin_DefaultRuneLocale.__mapupper[c] = islower(c) ? toupper(c) : c;
+    }
 }
 
 #define MAX_ATEXIT_FNS 32
@@ -775,9 +816,133 @@ double darwin_log(double x) { return log(x); }
 double darwin_log10(double x) { return log10(x); }
 double darwin_floor(double x) { return floor(x); }
 double darwin_ceil(double x) { return ceil(x); }
+float  darwin_floorf(float x) { return floorf(x); }
+float  darwin_ceilf(float x) { return ceilf(x); }
 double darwin_round(double x) { return round(x); }
 double darwin_fabs(double x) { return fabs(x); }
 double darwin_fmod(double x, double y) { return fmod(x, y); }
+
+void darwin_clearerr(void *stream) {
+    if (stream) clearerr((FILE *)stream);
+}
+
+cm_i32 darwin_getc(void *stream) {
+    if (!stream) return EOF;
+    return fgetc((FILE *)stream);
+}
+
+char *darwin_strcat_chk(char *dst, const char *src, cm_usize dstlen) {
+    if (!dst || !src) return dst;
+    cm_usize dlen = strlen(dst);
+    cm_usize slen = strlen(src);
+    if (dstlen != (cm_usize)-1 && dlen + slen + 1u > dstlen) {
+        if (dlen < dstlen) {
+            cm_usize avail = dstlen - dlen - 1u;
+            memcpy(dst + dlen, src, avail);
+            dst[dlen + avail] = '\0';
+        }
+        return dst;
+    }
+    memcpy(dst + dlen, src, slen + 1u);
+    return dst;
+}
+
+char *darwin_strncat_chk(char *dst, const char *src, cm_usize n, cm_usize dstlen) {
+    if (!dst || !src) return dst;
+    cm_usize dlen = strlen(dst);
+    cm_usize slen = 0;
+    while (slen < n && src[slen]) slen++;
+    if (dstlen != (cm_usize)-1 && dlen + slen + 1u > dstlen) {
+        if (dlen < dstlen) slen = dstlen - dlen - 1u;
+        else return dst;
+    }
+    memcpy(dst + dlen, src, slen);
+    dst[dlen + slen] = '\0';
+    return dst;
+}
+
+cm_i32 darwin_vsnprintf_chk(char *buf, cm_usize size, cm_i32 flag, cm_usize objsize, const char *fmt, void *ap) {
+    (void)flag; (void)objsize;
+    if (!fmt) {
+        if (buf && size > 0) buf[0] = '\0';
+        return 0;
+    }
+    char nfmt[512];
+    const char *use_fmt = normalize_win_printf_fmt(fmt, nfmt, sizeof(nfmt));
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    typedef struct sysv_va_tag {
+        cm_u32 gp_offset;
+        cm_u32 fp_offset;
+        cm_u8 *overflow_arg_area;
+        cm_u8 *reg_save_area;
+    } sysv_va_tag_t;
+
+    cm_u64 slots[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    double fp0 = 0.0;
+    int first_is_fp = 0;
+    int slot_idx = 0;
+
+    if (ap) {
+        sysv_va_tag_t va;
+        memcpy(&va, ap, sizeof(va));
+        for (const char *p = fmt; *p && slot_idx < 8; ++p) {
+            if (*p != '%') continue;
+            p++;
+            if (*p == '%') continue;
+            while (*p && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' ||
+                          *p == '*' || (*p >= '0' && *p <= '9') || *p == '.' ||
+                          *p == 'l' || *p == 'h' || *p == 'z' || *p == 't' || *p == 'j' || *p == 'q')) {
+                if (*p == '*' && slot_idx < 8) {
+                    cm_u64 v = 0;
+                    if (va.gp_offset <= 40u && va.reg_save_area) {
+                        memcpy(&v, va.reg_save_area + va.gp_offset, 8);
+                        va.gp_offset += 8u;
+                    } else if (va.overflow_arg_area) {
+                        memcpy(&v, va.overflow_arg_area, 8);
+                        va.overflow_arg_area += 8;
+                    }
+                    slots[slot_idx++] = v;
+                }
+                p++;
+            }
+            if (!*p || slot_idx >= 8) break;
+            if (*p == 'f' || *p == 'g' || *p == 'e' || *p == 'F' || *p == 'G' || *p == 'E' || *p == 'a' || *p == 'A') {
+                double dv = 0.0;
+                if (va.fp_offset <= 160u && va.reg_save_area) {
+                    memcpy(&dv, va.reg_save_area + va.fp_offset, 8);
+                    va.fp_offset += 16u;
+                } else if (va.overflow_arg_area) {
+                    memcpy(&dv, va.overflow_arg_area, 8);
+                    va.overflow_arg_area += 8;
+                }
+                if (slot_idx == 0) { first_is_fp = 1; fp0 = dv; }
+                cm_u64 bits = 0;
+                memcpy(&bits, &dv, 8);
+                slots[slot_idx++] = bits;
+            } else {
+                cm_u64 v = 0;
+                if (va.gp_offset <= 40u && va.reg_save_area) {
+                    memcpy(&v, va.reg_save_area + va.gp_offset, 8);
+                    va.gp_offset += 8u;
+                } else if (va.overflow_arg_area) {
+                    memcpy(&v, va.overflow_arg_area, 8);
+                    va.overflow_arg_area += 8;
+                }
+                slots[slot_idx++] = v;
+            }
+        }
+    }
+
+    if (first_is_fp) {
+        return snprintf(buf, size, use_fmt, fp0,
+                        slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
+    }
+    return snprintf(buf, size, use_fmt,
+                    slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
+#else
+    return vsnprintf(buf, size, use_fmt, (va_list)ap);
+#endif
+}
 
 /* ==================== Pthreads (Win32 Native) ==================== */
 

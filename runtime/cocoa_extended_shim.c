@@ -905,9 +905,77 @@ static cm_id cx_objc_getProperty(cm_id self, cm_SEL _cmd, cm_isize offset, cm_u8
 static void cx_objc_setProperty(cm_id self, cm_SEL _cmd, cm_id newval, cm_isize offset) {
     (void)_cmd;
     if (!self || offset < 0) return;
-    *(cm_id *)((cm_u8 *)self + offset) = newval;
+    cm_objc_storeStrong((cm_id *)((cm_u8 *)self + offset), newval);
+}
+static void cx_objc_setProperty_generic(cm_id self, cm_SEL _cmd, cm_isize offset, cm_id newval, cm_u8 atomic, cm_i8 should_copy) {
+    (void)_cmd; (void)atomic;
+    if (!self || offset < 0) return;
+    if (should_copy && newval) {
+        cm_SEL csel = cm_sel_registerName(should_copy == 2 ? "mutableCopy" : "copy");
+        cm_id copied = cm_objc_msgSend(newval, csel, 0, 0, 0, 0);
+        if (copied) newval = copied;
+    }
+    cm_objc_storeStrong((cm_id *)((cm_u8 *)self + offset), newval);
 }
 static void cx_objc_enumerationMutation(cm_id obj) { (void)obj; }
+
+static cm_id cx_CFStringCreateMutable(const void *alloc, cm_isize max_len) {
+    (void)alloc;
+    cm_usize cap = (max_len > 0) ? (cm_usize)max_len : 65536u;
+    return cm_objc_msgSend(cm_objc_getClass("NSMutableString"),
+                           cm_sel_registerName("stringWithCapacity:"),
+                           cap, 0, 0, 0);
+}
+static cm_id cx_CFStringCreateMutableCopy(const void *alloc, cm_isize max_len, cm_id str) {
+    (void)alloc; (void)max_len;
+    return cm_objc_msgSend(cm_objc_getClass("NSMutableString"),
+                           cm_sel_registerName("stringWithString:"),
+                           (cm_usize)str, 0, 0, 0);
+}
+static void cx_CFStringAppend(cm_id cfstr, cm_id appended) {
+    if (!cfstr || !appended) return;
+    cm_objc_msgSend(cfstr, cm_sel_registerName("appendString:"), (cm_usize)appended, 0, 0, 0);
+}
+static void cx_CFStringAppendCString(cm_id cfstr, const char *cstr, cm_u32 encoding) {
+    (void)encoding;
+    if (!cfstr || !cstr || !cstr[0]) return;
+    cm_id add = cx_nsstr(cstr);
+    cm_objc_msgSend(cfstr, cm_sel_registerName("appendString:"), (cm_usize)add, 0, 0, 0);
+}
+static void cx_CFStringAppendCharacters(cm_id cfstr, const cm_u16 *chars, cm_isize num_chars) {
+    if (!cfstr || !chars || num_chars <= 0) return;
+    char *tmp = (char *)malloc((size_t)num_chars * 3u + 1u);
+    if (!tmp) return;
+    cm_usize w = 0;
+    for (cm_isize i = 0; i < num_chars; ++i) {
+        cm_u16 c = chars[i];
+        if (c < 0x80u) {
+            tmp[w++] = (char)c;
+        } else if (c < 0x800u) {
+            tmp[w++] = (char)(0xC0u | (c >> 6));
+            tmp[w++] = (char)(0x80u | (c & 0x3Fu));
+        } else {
+            tmp[w++] = (char)(0xE0u | (c >> 12));
+            tmp[w++] = (char)(0x80u | ((c >> 6) & 0x3Fu));
+            tmp[w++] = (char)(0x80u | (c & 0x3Fu));
+        }
+    }
+    tmp[w] = '\0';
+    cm_id add = cx_nsstr(tmp);
+    cm_objc_msgSend(cfstr, cm_sel_registerName("appendString:"), (cm_usize)add, 0, 0, 0);
+    free(tmp);
+}
+static cm_u64 g_cx_default_malloc_zone[4] = { 0x4D5A4F4Eu, 0, 0, 0 };
+static void *cx_NSDefaultMallocZone(void) { return (void *)g_cx_default_malloc_zone; }
+static void *cx_JSGlobalContextCreate(void *global_cls) {
+    (void)global_cls;
+    return calloc(1, 64);
+}
+static void *cx_JSValueCreateJSONString(void *ctx, void *val, cm_u32 indent, void **exc) {
+    (void)ctx; (void)val; (void)indent;
+    if (exc) *exc = NULL;
+    return NULL;
+}
 
 /* Foundation C helpers */
 static cm_id cx_NSHomeDirectory(void) {
@@ -1068,6 +1136,28 @@ static const char *g_ax_str_consts[] = {
     "CFBundleIdentifier", "CFBundleVersion", "kSMDomainSystemLaunchd", "kSMDomainUserLaunchd",
     "SHA1", "INPUT", "OUTPUT"
 };
+
+typedef struct cx_cfstr {
+    void        *isa;
+    cm_usize     flags;
+    const char  *data;
+    cm_usize     length;
+} cx_cfstr_t;
+
+static const char *g_cx_cfstr_names[] = {
+    "NSCursor",                                           /* 0: _NSCursorAttributeName */
+    "Apple drag pasteboard",                              /* 1: _NSDragPboard */
+    "NSFileHandleNotificationDataItem",                   /* 2 */
+    "NSFileHandleReadToEndOfFileCompletionNotification",  /* 3 */
+    "NSPrintJobDisposition",                              /* 4 */
+    "NSPrintJobSavingURL",                                /* 5 */
+    "NSPrintSaveJob",                                     /* 6 */
+    "NSTextDidChangeNotification",                        /* 7 */
+    "WebActionNavigationTypeKey",                         /* 8 */
+};
+static cx_cfstr_t g_cx_cfstrs[9];
+static void      *g_cx_cfstr_ptrs[9];
+
 static double g_font_weight_medium  = 0.23;
 static double g_font_weight_regular = 0.0;
 
@@ -1186,8 +1276,10 @@ static const cx_export_t g_cx_exports[] = {
     { "_objc_retainBlock",                                  (void *)cx_objc_retainBlock, 0 },
     { "_objc_opt_isKindOfClass",                            (void *)cx_objc_opt_isKindOfClass, 0 },
     { "_objc_getProperty",                                  (void *)cx_objc_getProperty, 0 },
+    { "_objc_setProperty",                                  (void *)cx_objc_setProperty_generic, 0 },
     { "_objc_setProperty_atomic",                           (void *)cx_objc_setProperty, 0 },
     { "_objc_setProperty_atomic_copy",                      (void *)cx_objc_setProperty, 0 },
+    { "_objc_setProperty_nonatomic",                        (void *)cx_objc_setProperty, 0 },
     { "_objc_setProperty_nonatomic_copy",                   (void *)cx_objc_setProperty, 0 },
     { "_objc_enumerationMutation",                          (void *)cx_objc_enumerationMutation, 0 },
     { "_objc_msgSendSuper2_stret",                          (void *)cm_objc_msgSendSuper2_sysv, 0 },
@@ -1299,6 +1391,25 @@ static const cx_export_t g_cx_exports[] = {
     { "_SecTransformCreateGroupTransform",                  (void *)cx_ret_null, 0 },
     { "_SecTransformCreateReadTransformWithReadStream",     (void *)cx_ret_null, 0 },
     { "_SecTransformExecute",                               (void *)cx_ret_null, 0 },
+
+    /* CFString / Foundation / JavaScriptCore / WebKit / AppKit printing & text constants */
+    { "_CFStringCreateMutable",                             (void *)cx_CFStringCreateMutable, 0 },
+    { "_CFStringCreateMutableCopy",                         (void *)cx_CFStringCreateMutableCopy, 0 },
+    { "_CFStringAppend",                                    (void *)cx_CFStringAppend, 0 },
+    { "_CFStringAppendCString",                             (void *)cx_CFStringAppendCString, 0 },
+    { "_CFStringAppendCharacters",                          (void *)cx_CFStringAppendCharacters, 0 },
+    { "_NSDefaultMallocZone",                               (void *)cx_NSDefaultMallocZone, 0 },
+    { "_JSGlobalContextCreate",                             (void *)cx_JSGlobalContextCreate, 0 },
+    { "_JSValueCreateJSONString",                           (void *)cx_JSValueCreateJSONString, 0 },
+    { "_NSCursorAttributeName",                             (void *)&g_cx_cfstr_ptrs[0], 1 },
+    { "_NSDragPboard",                                      (void *)&g_cx_cfstr_ptrs[1], 1 },
+    { "_NSFileHandleNotificationDataItem",                  (void *)&g_cx_cfstr_ptrs[2], 1 },
+    { "_NSFileHandleReadToEndOfFileCompletionNotification", (void *)&g_cx_cfstr_ptrs[3], 1 },
+    { "_NSPrintJobDisposition",                             (void *)&g_cx_cfstr_ptrs[4], 1 },
+    { "_NSPrintJobSavingURL",                               (void *)&g_cx_cfstr_ptrs[5], 1 },
+    { "_NSPrintSaveJob",                                    (void *)&g_cx_cfstr_ptrs[6], 1 },
+    { "_NSTextDidChangeNotification",                       (void *)&g_cx_cfstr_ptrs[7], 1 },
+    { "_WebActionNavigationTypeKey",                        (void *)&g_cx_cfstr_ptrs[8], 1 },
 };
 
 void *cocoa_extended_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name) {
@@ -1448,9 +1559,21 @@ void cocoa_extended_register_objc_classes(void) {
     g_split_cnt = 0;
     g_status_item_cnt = 0;
 
+    for (cm_usize i = 0; i < CM_ARRAY_LEN(g_cx_cfstr_names); ++i) {
+        g_cx_cfstrs[i].isa    = (void *)&cm_cf_constant_string_class[0];
+        g_cx_cfstrs[i].flags  = 0x7C8u;
+        g_cx_cfstrs[i].data   = g_cx_cfstr_names[i];
+        g_cx_cfstrs[i].length = strlen(g_cx_cfstr_names[i]);
+        g_cx_cfstr_ptrs[i]    = (void *)&g_cx_cfstrs[i];
+    }
+
     /* Foundation classes */
     cm_objc_registerSubclass("NSTask", "NSObject");
     cm_objc_registerSubclass("NSFileHandle", "NSObject");
+    cm_objc_registerSubclass("NSMethodSignature", "NSObject");
+    cm_objc_registerSubclass("NSURLDownload", "NSObject");
+    cm_objc_registerSubclass("DOMNode", "NSObject");
+    cm_objc_registerSubclass("NSToolbarItemGroup", "NSObject");
     cm_objc_registerSubclass("NSIndexSet", "NSObject");
     cm_objc_registerSubclass("NSMutableIndexSet", "NSIndexSet");
     cm_objc_registerSubclass("NSOperation", "NSObject");

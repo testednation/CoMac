@@ -209,6 +209,9 @@ typedef struct cocoa_view_data {
     cm_usize     autoresizing_mask;
     int          suppress_frame_notifs;
     int          in_frame_notif;
+    char        *long_text;
+    cm_usize     long_text_len;
+    cm_id        text_storage;
 } cocoa_view_data_t;
 
 typedef struct cocoa_window_data {
@@ -428,6 +431,64 @@ static void cocoa_render_view_tree_ex(cg_context_t *cg, cm_id view_obj,
             if (th_px > (cm_u32)(vh - 8)) th_px = (cm_u32)(vh - 8);
             cm_CGContextSetRGBFillColor(cg, 0xB4, 0xB9, 0xC2, 0xFF);
             cm_CGContextFillRoundedRect(cg, vx + 3, vy + 4, (cm_u32)(vw - 6), th_px, (cm_u32)((vw - 6) / 2));
+        }
+    } else if (cm_objc_isKindOfClassName(view_obj, "NSTextView")) {
+        cm_u32 bg = vd->bg_argb ? vd->bg_argb : 0xFF1A1E26u;
+        cm_u32 fg = vd->fg_argb ? vd->fg_argb : 0xFFE6EDF3u;
+        cm_CGContextSetRGBFillColor(cg, (bg >> 16) & 0xFF, (bg >> 8) & 0xFF, bg & 0xFF, (bg >> 24) & 0xFF);
+        cm_CGContextFillRect(cg, vx, vy, (cm_u32)vw, (cm_u32)vh);
+        const char *txt = (vd->long_text && vd->long_text[0]) ? vd->long_text : vd->text;
+        if (txt && txt[0]) {
+            cm_i32 font_sz = (vd->font_size >= 9.0 && vd->font_size <= 28.0) ? (cm_i32)vd->font_size : 13;
+            cm_i32 line_h = font_sz + 6;
+            cm_i32 char_w = (font_sz * 6) / 10;
+            if (char_w < 6) char_w = 6;
+            cm_i32 max_cols = (vw - 24) / char_w;
+            if (max_cols < 12) max_cols = 12;
+            if (max_cols > 160) max_cols = 160;
+            cm_i32 cy = vy + 12;
+            cm_i32 max_y = vy + vh - line_h;
+            const char *p = txt;
+            while (*p && cy < max_y) {
+                char line[180];
+                cm_i32 col = 0;
+                int is_hdr = (*p == '#');
+                int is_quote = (*p == '>');
+                const char *line_start = p;
+                const char *last_sp_p = NULL;
+                cm_i32 last_sp_col = 0;
+                while (*p && *p != '\n' && *p != '\r' && col < max_cols) {
+                    if (*p == ' ') { last_sp_p = p; last_sp_col = col; }
+                    if (*p == '\t') {
+                        int sp = 4 - (col & 3);
+                        while (sp-- > 0 && col < max_cols) line[col++] = ' ';
+                    } else if ((unsigned char)*p >= 0x20u && (unsigned char)*p < 0x7Fu) {
+                        line[col++] = *p;
+                    } else if ((unsigned char)*p >= 0xC0u) {
+                        /* Map smart quotes/dashes cleanly to ASCII for crisp GDI rendering */
+                        if ((unsigned char)p[0] == 0xE2 && (unsigned char)p[1] == 0x80) {
+                            if ((unsigned char)p[2] == 0x99 || (unsigned char)p[2] == 0x98) line[col++] = '\'';
+                            else if ((unsigned char)p[2] == 0x9C || (unsigned char)p[2] == 0x9D) line[col++] = '"';
+                            else if ((unsigned char)p[2] == 0x93 || (unsigned char)p[2] == 0x94) line[col++] = '-';
+                            p += 2;
+                        }
+                    }
+                    p++;
+                }
+                if (*p && *p != '\n' && *p != '\r' && last_sp_p && last_sp_col > 8 && p > line_start) {
+                    col = last_sp_col;
+                    p = last_sp_p + 1;
+                }
+                line[col] = '\0';
+                if (col > 0) {
+                    cm_u32 lcol = is_hdr ? 0xFF79C0FFu : (is_quote ? 0xFF9FB4CCu : fg);
+                    cm_CGContextDrawTextTrueType(cg, vx + 14, cy, line, lcol,
+                                                 "Consolas", font_sz, is_hdr ? 1 : 0);
+                }
+                cy += line_h;
+                if (*p == '\r') p++;
+                if (*p == '\n') p++;
+            }
         }
     }
 
@@ -791,6 +852,7 @@ typedef struct cocoa_wc_data {
     cm_id window;
     cm_id document;
     cm_id owner;
+    int   nib_loaded;
     char  nib_name[128];
 } cocoa_wc_data_t;
 
@@ -810,6 +872,7 @@ static cm_id imp_wc_initNibOwner(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize 
     const char *nn = cm_objc_stringUTF8((cm_id)a0);
     if (nn) snprintf(wc->nib_name, sizeof(wc->nib_name), "%s", nn);
     wc->owner = (cm_id)a1 ? (cm_id)a1 : self;
+    wc->nib_loaded = 0;
     return self;
 }
 static cm_id imp_wc_setWindow(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -821,7 +884,8 @@ static cm_id imp_wc_setWindow(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1,
 static cm_id imp_wc_loadWindow(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
     cocoa_wc_data_t *wc = (cocoa_wc_data_t *)cm_objc_instancePayload(self);
-    if (!wc || wc->window || !wc->nib_name[0]) return NULL;
+    if (!wc || wc->window || wc->nib_loaded || !wc->nib_name[0]) return NULL;
+    wc->nib_loaded = 1;
     cm_id mb = cm_objc_msgSend(cm_objc_getClass("NSBundle"), cm_sel_registerName("mainBundle"), 0, 0, 0, 0);
     cm_id nn = cm_objc_msgSend(cm_objc_getClass("NSString"), cm_sel_registerName("stringWithUTF8String:"),
                                (cm_usize)wc->nib_name, 0, 0, 0);
@@ -849,7 +913,7 @@ static cm_id imp_wc_window(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm
     (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
     cocoa_wc_data_t *wc = (cocoa_wc_data_t *)cm_objc_instancePayload(self);
     if (!wc) return NULL;
-    if (!wc->window && wc->nib_name[0]) imp_wc_loadWindow(self, NULL, 0, 0, 0, 0);
+    if (!wc->window && !wc->nib_loaded && wc->nib_name[0]) imp_wc_loadWindow(self, NULL, 0, 0, 0, 0);
     return wc->window;
 }
 static cm_id imp_wc_setDoc(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -963,6 +1027,94 @@ static cm_id imp_doc_winForSheet(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize 
     if (cnt == 0) return NULL;
     cm_id wc = cm_objc_msgSend(dd->window_controllers, cm_sel_registerName("objectAtIndex:"), 0, 0, 0, 0);
     return wc ? cm_objc_msgSend(wc, cm_sel_registerName("window"), 0, 0, 0, 0) : NULL;
+}
+static cm_id imp_doc_readFromURL(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a3;
+    cm_id url = (cm_id)a0;
+    if (!url) return (cm_id)0;
+    cm_id pstr = cm_objc_msgSend(url, cm_sel_registerName("path"), 0, 0, 0, 0);
+    const char *path = pstr ? cm_objc_stringUTF8(pstr) : cm_objc_stringUTF8(url);
+    if (!path || !path[0]) return (cm_id)0;
+    void *fp = darwin_fopen(path, "rb");
+    if (!fp) return (cm_id)0;
+    darwin_fseek(fp, 0, 2);
+    cm_i64 sz = darwin_ftell(fp);
+    darwin_fseek(fp, 0, 0);
+    if (sz < 0) { darwin_fclose(fp); return (cm_id)0; }
+    cm_usize ulen = (cm_usize)sz;
+    cm_u8 *buf = (cm_u8 *)malloc(ulen ? ulen : 1u);
+    if (!buf) { darwin_fclose(fp); return (cm_id)0; }
+    cm_usize rd = ulen ? darwin_fread(buf, 1, ulen, fp) : 0;
+    darwin_fclose(fp);
+    cm_id nsdata = cm_objc_msgSend(cm_objc_getClass("NSData"), cm_sel_registerName("dataWithBytes:length:"),
+                                   (cm_usize)buf, rd, 0, 0);
+    free(buf);
+    cm_SEL sel = cm_sel_registerName("readFromData:ofType:error:");
+    if (cm_objc_msgSend(self, cm_sel_registerName("respondsToSelector:"), (cm_usize)sel, 0, 0, 0)) {
+        return cm_objc_msgSend(self, sel, (cm_usize)nsdata, a1, a2, 0);
+    }
+    return (cm_id)1;
+}
+
+static cm_id imp_textview_setString(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    cocoa_view_data_t *vd = (cocoa_view_data_t *)cm_objc_instancePayload(self);
+    if (!vd) return NULL;
+    const char *s = a0 ? cm_objc_stringUTF8((cm_id)a0) : "";
+    if (!s) s = "";
+    cm_usize len = strlen(s);
+    free(vd->long_text);
+    vd->long_text = (char *)malloc(len + 1u);
+    if (vd->long_text) {
+        memcpy(vd->long_text, s, len + 1u);
+        vd->long_text_len = len;
+    } else {
+        vd->long_text_len = 0;
+    }
+    snprintf(vd->text, sizeof(vd->text), "%s", s);
+    return NULL;
+}
+static cm_id imp_textview_string(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cocoa_view_data_t *vd = (cocoa_view_data_t *)cm_objc_instancePayload(self);
+    if (!vd) return make_nsstr("");
+    return make_nsstr((vd->long_text && vd->long_text[0]) ? vd->long_text : vd->text);
+}
+static cm_id imp_textview_textStorage(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cocoa_view_data_t *vd = (cocoa_view_data_t *)cm_objc_instancePayload(self);
+    if (!vd) return NULL;
+    if (!vd->text_storage) {
+        cm_id ts = cm_objc_allocInstance("NSTextStorage", sizeof(cm_id));
+        cm_id *owner_slot = (cm_id *)cm_objc_instancePayload(ts);
+        if (owner_slot) *owner_slot = self;
+        vd->text_storage = ts;
+    }
+    return vd->text_storage;
+}
+static cm_id imp_textview_enclosingScrollView(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_id cur = self;
+    for (int depth = 0; cur && depth < 8; ++depth) {
+        cocoa_view_data_t *vd = (cocoa_view_data_t *)cm_objc_instancePayload(cur);
+        if (!vd || !vd->superview) break;
+        cur = vd->superview;
+        if (cm_objc_isKindOfClassName(cur, "NSScrollView")) return cur;
+    }
+    return NULL;
+}
+static cm_id imp_ts_string(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_id *owner_slot = (cm_id *)cm_objc_instancePayload(self);
+    if (owner_slot && *owner_slot) {
+        return imp_textview_string(*owner_slot, NULL, 0, 0, 0, 0);
+    }
+    return make_nsstr("");
+}
+static cm_id imp_ts_length(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    cm_id s = imp_ts_string(self, _cmd, a0, a1, a2, a3);
+    const char *cs = s ? cm_objc_stringUTF8(s) : "";
+    return (cm_id)(cs ? strlen(cs) : 0);
 }
 
 static cm_id imp_dc_shared(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -1843,7 +1995,29 @@ void appkit_register_objc_classes(void) {
     cm_objc_registerMethod("NSDocument", "fileURL", imp_doc_fileURL);
     cm_objc_registerMethod("NSDocument", "setFileURL:", imp_doc_setFileURL);
     cm_objc_registerMethod("NSDocument", "windowForSheet", imp_doc_winForSheet);
+    cm_objc_registerMethod("NSDocument", "readFromURL:ofType:error:", imp_doc_readFromURL);
     cm_objc_registerMethod("NSDocument", "windowControllerDidLoadNib:", imp_nsapp_noop);
+
+    cm_objc_registerMethod("NSTextView", "setString:", imp_textview_setString);
+    cm_objc_registerMethod("NSTextView", "string", imp_textview_string);
+    cm_objc_registerMethod("NSTextView", "textStorage", imp_textview_textStorage);
+    cm_objc_registerMethod("NSTextView", "setFont:", imp_ctrl_setFont);
+    cm_objc_registerMethod("NSTextView", "setTextColor:", imp_ctrl_setTextColor);
+    cm_objc_registerMethod("NSTextView", "setBackgroundColor:", imp_ctrl_setBgColor);
+    cm_objc_registerMethod("NSTextView", "setDrawsBackground:", imp_ctrl_setDrawsBg);
+    cm_objc_registerMethod("NSTextView", "setEditable:", imp_ctrl_setEditable);
+    cm_objc_registerMethod("NSTextView", "setSelectable:", imp_nsapp_noop);
+    cm_objc_registerMethod("NSTextView", "setTextContainerInset:", imp_nsapp_noop);
+    cm_objc_registerMethod("NSTextView", "setInsertionPointColor:", imp_nsapp_noop);
+    cm_objc_registerMethod("NSTextView", "setSelectedTextAttributes:", imp_nsapp_noop);
+    cm_objc_registerMethod("NSView", "enclosingScrollView", imp_textview_enclosingScrollView);
+    cm_objc_registerMethod("NSTextStorage", "string", imp_ts_string);
+    cm_objc_registerMethod("NSTextStorage", "length", imp_ts_length);
+    cm_objc_registerMethod("NSTextStorage", "beginEditing", imp_nsapp_noop);
+    cm_objc_registerMethod("NSTextStorage", "endEditing", imp_nsapp_noop);
+    cm_objc_registerMethod("NSTextStorage", "addAttributes:range:", imp_nsapp_noop);
+    cm_objc_registerMethod("NSTextStorage", "setAttributes:range:", imp_nsapp_noop);
+    cm_objc_registerMethod("NSTextStorage", "removeAttribute:range:", imp_nsapp_noop);
 
     cm_objc_registerMethod("NSDocumentController", "sharedDocumentController", imp_dc_shared);
     cm_objc_registerMethod("NSDocumentController", "documents", imp_dc_docs);

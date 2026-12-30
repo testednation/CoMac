@@ -283,6 +283,10 @@ static int parse_nsrect_str(const char *s, double rect[4]) {
         rect[0] = x; rect[1] = y; rect[2] = w; rect[3] = h;
         return 1;
     }
+    if (sscanf(s, "{%lf, %lf}", &w, &h) == 2 || sscanf(s, "{%lf,%lf}", &w, &h) == 2) {
+        rect[0] = 0.0; rect[1] = 0.0; rect[2] = w; rect[3] = h;
+        return 1;
+    }
     return 0;
 }
 
@@ -450,6 +454,250 @@ static cm_id ka_materialize(const bp_val_t *objs, const bp_val_t *node, cm_id ow
     return NULL;
 }
 
+/* ==================== Apple bplist00 NSIBObjectData NIB Instantiator ==================== */
+
+static cm_id bplist_ib_instantiate(const bp_val_t *objs, const bp_val_t *ibdata, cm_id owner, cm_id *out_top_arr) {
+    if (!objs || objs->type != BP_ARRAY || objs->len == 0 || !ibdata || ibdata->type != BP_DICT) return NULL;
+    cm_usize n = objs->len;
+    cm_id *insts = (cm_id *)calloc(n, sizeof(cm_id));
+    if (!insts) return NULL;
+
+    cm_id top_arr = cm_objc_msgSend(cm_objc_getClass("NSMutableArray"), cm_sel_registerName("array"), 0, 0, 0, 0);
+    cm_id main_win = NULL;
+    cm_id main_menu = NULL;
+
+    cm_u64 root_uid = (cm_u64)-1;
+    const bp_val_t *rv = bp_dict_get(ibdata, "NSRoot");
+    if (rv && rv->type == BP_UID && rv->uid < n) {
+        root_uid = rv->uid;
+        if (owner) insts[root_uid] = owner;
+    }
+
+    /* Pass 1: Instantiate windows, views, custom objects, and menus */
+    for (cm_usize i = 0; i < n; ++i) {
+        if (insts[i]) continue;
+        const bp_val_t *node = objs->arr[i];
+        if (!node || node->type != BP_DICT) continue;
+        const char *cn = ka_classname(objs, node);
+        if (!cn || !cn[0]) continue;
+
+        if (strcmp(cn, "NSCustomObject") == 0) {
+            const bp_val_t *cnv = ka_resolve_uid(objs, bp_dict_get(node, "NSClassName"));
+            const char *cname = (cnv && cnv->type == BP_STRING && cnv->str) ? cnv->str : "";
+            if (i == root_uid && owner) {
+                insts[i] = owner;
+            } else if (cname[0] && strcmp(cname, "NSApplication") != 0 &&
+                       strcmp(cname, "NSFontManager") != 0 &&
+                       strcmp(cname, "NSObject") != 0 &&
+                       strcmp(cname, "FirstResponder") != 0) {
+                cm_id cls = cm_objc_getClass(cname);
+                if (cls) {
+                    cm_id obj = cm_objc_msgSend(cls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+                    obj = cm_objc_msgSend(obj, cm_sel_registerName("init"), 0, 0, 0, 0);
+                    insts[i] = obj;
+                    if (obj && top_arr) {
+                        cm_objc_msgSend(top_arr, cm_sel_registerName("addObject:"), (cm_usize)obj, 0, 0, 0);
+                    }
+                }
+            }
+        } else if (strcmp(cn, "NSWindowTemplate") == 0) {
+            double rect[4] = { 60.0, 60.0, 960.0, 600.0 };
+            const bp_val_t *wr = ka_resolve_uid(objs, bp_dict_get(node, "NSWindowRect"));
+            if (wr && wr->type == BP_STRING && wr->str) parse_nsrect_str(wr->str, rect);
+            if (rect[2] < 200.0) rect[2] = 960.0;
+            if (rect[3] < 160.0) rect[3] = 600.0;
+            const bp_val_t *wc = ka_resolve_uid(objs, bp_dict_get(node, "NSWindowClass"));
+            const char *wcls_name = (wc && wc->type == BP_STRING && wc->str && wc->str[0]) ? wc->str : "NSWindow";
+            cm_id wcls = cm_objc_getClass(wcls_name);
+            if (!wcls) wcls = cm_objc_getClass("NSWindow");
+            cm_id w = cm_objc_msgSend(wcls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+            w = cm_objc_msgSend_ex(w, cm_sel_registerName("initWithContentRect:styleMask:backing:defer:"),
+                                   15, 2, 0, rect);
+            if (w) {
+                const bp_val_t *wt = ka_resolve_uid(objs, bp_dict_get(node, "NSWindowTitle"));
+                const char *title = (wt && wt->type == BP_STRING && wt->str && wt->str[0]) ? wt->str : "Window";
+                cm_objc_msgSend(w, cm_sel_registerName("setTitle:"), (cm_usize)make_nsstr(title), 0, 0, 0);
+                insts[i] = w;
+                if (!main_win) main_win = w;
+                if (top_arr) cm_objc_msgSend(top_arr, cm_sel_registerName("addObject:"), (cm_usize)w, 0, 0, 0);
+                const bp_val_t *wv = bp_dict_get(node, "NSWindowView");
+                if (wv && wv->type == BP_UID && wv->uid < n) {
+                    cm_id cv = cm_objc_msgSend(w, cm_sel_registerName("contentView"), 0, 0, 0, 0);
+                    if (cv) insts[wv->uid] = cv;
+                }
+            }
+        } else if (strcmp(cn, "NSClassSwapper") == 0 || strcmp(cn, "NSCustomView") == 0) {
+            const bp_val_t *cnv = ka_resolve_uid(objs, bp_dict_get(node, "NSClassName"));
+            const bp_val_t *ocv = ka_resolve_uid(objs, bp_dict_get(node, "NSOriginalClassName"));
+            const char *cname = (cnv && cnv->type == BP_STRING && cnv->str && cnv->str[0]) ? cnv->str
+                              : ((ocv && ocv->type == BP_STRING && ocv->str && ocv->str[0]) ? ocv->str : "NSView");
+            cm_id cls = cm_objc_getClass(cname);
+            if (!cls && ocv && ocv->type == BP_STRING && ocv->str) cls = cm_objc_getClass(ocv->str);
+            if (!cls) cls = cm_objc_getClass("NSView");
+            double rect[4] = { 0.0, 0.0, 480.0, 480.0 };
+            const bp_val_t *fv = ka_resolve_uid(objs, bp_dict_get(node, "NSFrame"));
+            if (!fv) fv = ka_resolve_uid(objs, bp_dict_get(node, "NSFrameSize"));
+            if (fv && fv->type == BP_STRING && fv->str) parse_nsrect_str(fv->str, rect);
+            cm_id obj = cm_objc_msgSend(cls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+            if (cm_objc_isKindOfClassName(cls, "NSView")) {
+                obj = cm_objc_msgSend_ex(obj, cm_sel_registerName("initWithFrame:"), 0, 0, 0, rect);
+            } else {
+                obj = cm_objc_msgSend(obj, cm_sel_registerName("init"), 0, 0, 0, 0);
+            }
+            insts[i] = obj;
+        } else if (strcmp(cn, "NSMenu") == 0) {
+            cm_id m = cm_objc_allocInstance("NSMenu", 32);
+            insts[i] = m;
+            if (!main_menu) main_menu = m;
+            if (m && top_arr && m == main_menu) {
+                cm_objc_msgSend(top_arr, cm_sel_registerName("addObject:"), (cm_usize)m, 0, 0, 0);
+            }
+        } else if (strcmp(cn, "NSMenuItem") == 0) {
+            insts[i] = cm_objc_allocInstance("NSMenuItem", 32);
+        } else if (strcmp(cn, "NSToolbar") == 0 || strcmp(cn, "WebPreferences") == 0 ||
+                   strcmp(cn, "NSLayoutConstraint") == 0 || strcmp(cn, "NSTextStorage") == 0 ||
+                   strcmp(cn, "NSTextContainer") == 0 || strcmp(cn, "NSLayoutManager") == 0) {
+            cm_id cls = cm_objc_getClass(cn);
+            if (cls) {
+                cm_id obj = cm_objc_msgSend(cls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+                obj = cm_objc_msgSend(obj, cm_sel_registerName("init"), 0, 0, 0, 0);
+                insts[i] = obj;
+            }
+        } else {
+            cm_id cls = cm_objc_getClass(cn);
+            if (cls && cm_objc_isKindOfClassName(cls, "NSView")) {
+                double rect[4] = { 0.0, 0.0, 480.0, 480.0 };
+                const bp_val_t *fv = ka_resolve_uid(objs, bp_dict_get(node, "NSFrame"));
+                if (!fv) fv = ka_resolve_uid(objs, bp_dict_get(node, "NSFrameSize"));
+                if (fv && fv->type == BP_STRING && fv->str) parse_nsrect_str(fv->str, rect);
+                cm_id v = cm_objc_msgSend(cls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+                v = cm_objc_msgSend_ex(v, cm_sel_registerName("initWithFrame:"), 0, 0, 0, rect);
+                insts[i] = v;
+            }
+        }
+    }
+
+    /* Pass 2: Wire subview hierarchy, NSScrollView documentView, and NSSplitView pane frames */
+    for (cm_usize i = 0; i < n; ++i) {
+        if (!insts[i]) continue;
+        const bp_val_t *node = objs->arr[i];
+        if (!node || node->type != BP_DICT) continue;
+        if (!cm_objc_isKindOfClassName(insts[i], "NSView")) continue;
+
+        const bp_val_t *subs = ka_resolve_uid(objs, bp_dict_get(node, "NSSubviews"));
+        if (subs && subs->type == BP_DICT) subs = ka_resolve_uid(objs, bp_dict_get(subs, "NS.objects"));
+        if (subs && subs->type == BP_ARRAY) {
+            int is_split = cm_objc_isKindOfClassName(insts[i], "NSSplitView");
+            int is_vert = 1;
+            if (is_split) {
+                const bp_val_t *iv = ka_resolve_uid(objs, bp_dict_get(node, "NSIsVertical"));
+                if (iv && (iv->type == BP_BOOL || iv->type == BP_INT)) is_vert = iv->ival ? 1 : 0;
+                cm_objc_msgSend(insts[i], cm_sel_registerName("setVertical:"), (cm_usize)is_vert, 0, 0, 0);
+            }
+            cm_usize valid_cnt = 0;
+            for (cm_usize j = 0; j < subs->len; ++j) {
+                const bp_val_t *sv = subs->arr[j];
+                if (sv && sv->type == BP_UID && sv->uid < n && insts[sv->uid]) valid_cnt++;
+            }
+            cm_usize pane_idx = 0;
+            double pfr[4] = { 0.0, 0.0, 960.0, 600.0 };
+            if (is_split && valid_cnt >= 2) {
+                const bp_val_t *fv = ka_resolve_uid(objs, bp_dict_get(node, "NSFrame"));
+                if (!fv) fv = ka_resolve_uid(objs, bp_dict_get(node, "NSFrameSize"));
+                if (fv && fv->type == BP_STRING && fv->str) parse_nsrect_str(fv->str, pfr);
+                if (pfr[2] < 200.0) pfr[2] = 960.0;
+                if (pfr[3] < 160.0) pfr[3] = 578.0;
+            }
+            for (cm_usize j = 0; j < subs->len; ++j) {
+                const bp_val_t *sv = subs->arr[j];
+                if (!sv || sv->type != BP_UID || sv->uid >= n || !insts[sv->uid]) continue;
+                cm_id child = insts[sv->uid];
+                if (child == insts[i]) continue;
+                if (is_split && valid_cnt >= 2) {
+                    double cr[4] = { 0.0, 0.0, pfr[2], pfr[3] };
+                    if (is_vert) {
+                        double pw = pfr[2] / (double)valid_cnt;
+                        cr[0] = pw * (double)pane_idx;
+                        cr[1] = 0.0;
+                        cr[2] = pw - 1.0;
+                        cr[3] = pfr[3];
+                    } else {
+                        double ph = pfr[3] / (double)valid_cnt;
+                        cr[0] = 0.0;
+                        cr[1] = ph * (double)pane_idx;
+                        cr[2] = pfr[2];
+                        cr[3] = ph - 1.0;
+                    }
+                    cm_objc_msgSend_ex(child, cm_sel_registerName("setFrame:"), 0, 0, 0, cr);
+                    pane_idx++;
+                }
+                cm_objc_msgSend(insts[i], cm_sel_registerName("addSubview:"), (cm_usize)child, 0, 0, 0);
+            }
+        }
+        /* Wire NSScrollView documentView from NSContentView->NSDocView */
+        if (cm_objc_isKindOfClassName(insts[i], "NSScrollView")) {
+            const bp_val_t *cv_ref = bp_dict_get(node, "NSContentView");
+            if (cv_ref && cv_ref->type == BP_UID && cv_ref->uid < n) {
+                const bp_val_t *cv_node = objs->arr[cv_ref->uid];
+                const bp_val_t *dv_ref = (cv_node && cv_node->type == BP_DICT) ? bp_dict_get(cv_node, "NSDocView") : NULL;
+                if (dv_ref && dv_ref->type == BP_UID && dv_ref->uid < n && insts[dv_ref->uid]) {
+                    cm_objc_msgSend(insts[i], cm_sel_registerName("setDocumentView:"), (cm_usize)insts[dv_ref->uid], 0, 0, 0);
+                }
+            }
+        }
+    }
+
+    /* Pass 3: Wire ALL NSNibOutletConnector outlets */
+    for (cm_usize i = 0; i < n; ++i) {
+        const bp_val_t *node = objs->arr[i];
+        if (!node || node->type != BP_DICT) continue;
+        const char *cn = ka_classname(objs, node);
+        if (!cn || strcmp(cn, "NSNibOutletConnector") != 0) continue;
+        const bp_val_t *sr = bp_dict_get(node, "NSSource");
+        const bp_val_t *dr = bp_dict_get(node, "NSDestination");
+        const bp_val_t *lb = ka_resolve_uid(objs, bp_dict_get(node, "NSLabel"));
+        if (!sr || sr->type != BP_UID || sr->uid >= n || !insts[sr->uid]) continue;
+        if (!dr || dr->type != BP_UID || dr->uid >= n || !insts[dr->uid]) continue;
+        if (!lb || lb->type != BP_STRING || !lb->str || !lb->str[0]) continue;
+        char set_sel[140];
+        char first = lb->str[0];
+        if (first >= 'a' && first <= 'z') first = (char)(first - 32);
+        snprintf(set_sel, sizeof(set_sel), "set%c%s:", first, lb->str + 1);
+        cm_SEL s = cm_sel_registerName(set_sel);
+        if (cm_objc_msgSend(insts[sr->uid], cm_sel_registerName("respondsToSelector:"), (cm_usize)s, 0, 0, 0)) {
+            cm_objc_msgSend(insts[sr->uid], s, (cm_usize)insts[dr->uid], 0, 0, 0);
+        } else {
+            cm_objc_setIvarByName(insts[sr->uid], lb->str, insts[dr->uid]);
+        }
+    }
+
+    if (owner && main_menu) {
+        cm_objc_msgSend(owner, cm_sel_registerName("setMainMenu:"), (cm_usize)main_menu, 0, 0, 0);
+    }
+    if (owner && main_win) {
+        cm_objc_msgSend(owner, cm_sel_registerName("setWindow:"), (cm_usize)main_win, 0, 0, 0);
+    }
+
+    /* Pass 4: Notify awakeFromNib on instantiated custom objects */
+    for (cm_usize i = 0; i < n; ++i) {
+        if (!insts[i] || insts[i] == owner) continue;
+        const bp_val_t *node = objs->arr[i];
+        if (!node || node->type != BP_DICT) continue;
+        const char *cn = ka_classname(objs, node);
+        if (!cn) continue;
+        if (strcmp(cn, "NSCustomObject") == 0 || strcmp(cn, "NSClassSwapper") == 0 || strcmp(cn, "NSCustomView") == 0) {
+            cm_SEL awake = cm_sel_registerName("awakeFromNib");
+            if (cm_objc_msgSend(insts[i], cm_sel_registerName("respondsToSelector:"), (cm_usize)awake, 0, 0, 0)) {
+                cm_objc_msgSend(insts[i], awake, 0, 0, 0, 0);
+            }
+        }
+    }
+
+    free(insts);
+    if (out_top_arr) *out_top_arr = top_arr;
+    return main_win ? main_win : (main_menu ? main_menu : (owner ? owner : top_arr));
+}
+
 /* ==================== NSKeyedUnarchiver ObjC Class ==================== */
 
 typedef struct unarchiver_data {
@@ -458,7 +706,7 @@ typedef struct unarchiver_data {
     const bp_val_t *top_dict;
 } unarchiver_data_t;
 
-static cm_id unarchive_buffer(const cm_u8 *buf, cm_usize len, cm_id owner) {
+static cm_id unarchive_buffer_ex(const cm_u8 *buf, cm_usize len, cm_id owner, cm_id *out_top_arr) {
     bp_val_t *root = bp_parse_buffer(buf, len);
     if (!root) return NULL;
     cm_id result = NULL;
@@ -466,9 +714,20 @@ static cm_id unarchive_buffer(const cm_u8 *buf, cm_usize len, cm_id owner) {
         const bp_val_t *objs = bp_dict_get(root, "$objects");
         const bp_val_t *top  = bp_dict_get(root, "$top");
         if (objs && objs->type == BP_ARRAY && top && top->type == BP_DICT) {
-            const bp_val_t *rnode = bp_dict_get(top, "root");
-            if (!rnode && top->len > 0) rnode = top->kvs[0].v;
-            result = ka_materialize(objs, rnode, owner, 0);
+            const bp_val_t *ib = ka_resolve_uid(objs, bp_dict_get(top, "IB.objectdata"));
+            if (ib && ib->type == BP_DICT) {
+                result = bplist_ib_instantiate(objs, ib, owner, out_top_arr);
+            } else {
+                const bp_val_t *rnode = bp_dict_get(top, "root");
+                if (!rnode && top->len > 0) rnode = top->kvs[0].v;
+                const bp_val_t *rr = ka_resolve_uid(objs, rnode);
+                const char *rcn = (rr && rr->type == BP_DICT) ? ka_classname(objs, rr) : NULL;
+                if (rcn && strcmp(rcn, "NSIBObjectData") == 0) {
+                    result = bplist_ib_instantiate(objs, rr, owner, out_top_arr);
+                } else {
+                    result = ka_materialize(objs, rnode, owner, 0);
+                }
+            }
         } else {
             result = ka_materialize(NULL, root, owner, 0);
         }
@@ -477,6 +736,10 @@ static cm_id unarchive_buffer(const cm_u8 *buf, cm_usize len, cm_id owner) {
     }
     bp_free(root);
     return result;
+}
+
+static cm_id unarchive_buffer(const cm_u8 *buf, cm_usize len, cm_id owner) {
+    return unarchive_buffer_ex(buf, len, owner, NULL);
 }
 
 static cm_u8 *read_file_bytes(const char *path, cm_usize *out_len) {
@@ -912,11 +1175,12 @@ static cm_id imp_nib_instantiate(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize 
         if (a1) *(cm_id *)a1 = top_arr;
         return (cm_id)1;
     }
-    cm_id root_obj = unarchive_buffer(nd->bytes, nd->len, (cm_id)a0);
+    cm_id top_arr = NULL;
+    cm_id root_obj = unarchive_buffer_ex(nd->bytes, nd->len, (cm_id)a0, &top_arr);
     if (!root_obj) return (cm_id)0;
     if (a1) {
         cm_id *out_top = (cm_id *)a1;
-        *out_top = cm_objc_msgSend(cm_objc_getClass("NSArray"),
+        *out_top = top_arr ? top_arr : cm_objc_msgSend(cm_objc_getClass("NSArray"),
                                    cm_sel_registerName("arrayWithObject:"), (cm_usize)root_obj, 0, 0, 0);
     }
     return (cm_id)1;
