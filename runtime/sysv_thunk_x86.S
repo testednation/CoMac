@@ -12,6 +12,8 @@ g_comac_exit_ebp: .long 0
 .def _comac_enter_macho_main; .scl 2; .type 32; .endef
 .globl _comac_call_sysv_imp3
 .def _comac_call_sysv_imp3; .scl 2; .type 32; .endef
+.globl _comac_call_sysv_imp_extra
+.def _comac_call_sysv_imp_extra; .scl 2; .type 32; .endef
 .globl _comac_call_sysv_imp_rect
 .def _comac_call_sysv_imp_rect; .scl 2; .type 32; .endef
 .globl _comac_unwind_exit
@@ -44,6 +46,7 @@ _comac_enter_macho_main:
     pop  ebp
     ret
 
+_comac_call_sysv_imp_extra:
 _comac_call_sysv_imp3:
     push ebp
     mov  ebp, esp
@@ -101,3 +104,48 @@ _comac_unwind_exit:
     mov  eax, [esp + 4]
     mov  ebp, dword ptr [g_comac_exit_ebp]
     jmp  .Lcomac_exit_epilog_x86
+
+.globl _comac_sysv_ceill
+.def _comac_sysv_ceill; .scl 2; .type 32; .endef
+_comac_sysv_ceill:
+    sub  esp, 8
+    fld  tbyte ptr [esp + 12]
+    fnstcw word ptr [esp + 0]
+    movzx eax, word ptr [esp + 0]
+    and  eax, 0xF3FF
+    or   eax, 0x0800
+    mov  word ptr [esp + 4], ax
+    fldcw word ptr [esp + 4]
+    frndint
+    fldcw word ptr [esp + 0]
+    add  esp, 8
+    ret
+
+.globl _comac_sysv_floorl
+.def _comac_sysv_floorl; .scl 2; .type 32; .endef
+_comac_sysv_floorl:
+    sub  esp, 8
+    fld  tbyte ptr [esp + 12]
+    fnstcw word ptr [esp + 0]
+    movzx eax, word ptr [esp + 0]
+    and  eax, 0xF3FF
+    or   eax, 0x0400
+    mov  word ptr [esp + 4], ax
+    fldcw word ptr [esp + 4]
+    frndint
+    fldcw word ptr [esp + 0]
+    add  esp, 8
+    ret
+
+.globl _comac_sysv_fmodl
+.def _comac_sysv_fmodl; .scl 2; .type 32; .endef
+_comac_sysv_fmodl:
+    fld  tbyte ptr [esp + 16]
+    fld  tbyte ptr [esp + 4]
+.Lfmodl_loop_x86:
+    fprem
+    fnstsw ax
+    test ax, 0x0400
+    jnz  .Lfmodl_loop_x86
+    fstp st(1)
+    ret

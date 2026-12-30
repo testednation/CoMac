@@ -50,7 +50,12 @@ void  *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_na
 void  *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym_name, int *out_is_data);
 
 /* Architecture-specific Win64 -> SysV guest callout (ObjC IMP / pthread / dispatch / qsort) */
+struct objc_call_extra;
 extern void *comac_call_sysv_imp3(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1, cm_usize a2);
+extern void *comac_call_sysv_imp_extra(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1, cm_usize a2, struct objc_call_extra *extra);
+extern void  comac_sysv_ceill(void);
+extern void  comac_sysv_floorl(void);
+extern void  comac_sysv_fmodl(void);
 static inline void *comac_call_sysv_imp(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1) {
     return comac_call_sysv_imp3(imp, self, sel, a0, a1, 0);
 }
@@ -68,6 +73,8 @@ typedef struct darwin_dirent {
 
 cm_i64 darwin_write(cm_i32 fd, const void *buf, cm_usize count);
 cm_i64 darwin_read(cm_i32 fd, void *buf, cm_usize count);
+cm_i64 darwin_pread(cm_i32 fd, void *buf, cm_usize count, cm_i64 offset);
+cm_i64 darwin_pwrite(cm_i32 fd, const void *buf, cm_usize count, cm_i64 offset);
 cm_i32 darwin_open(const char *path, cm_u32 flags, cm_u32 mode);
 cm_i32 darwin_close(cm_i32 fd);
 cm_i64 darwin_lseek(cm_i32 fd, cm_i64 offset, cm_i32 whence);
@@ -110,6 +117,10 @@ cm_i32 darwin_fprintf(void *stream, const char *fmt, cm_usize a1, cm_usize a2, c
 cm_i32 darwin_sprintf(char *buf, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3);
 cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt, cm_usize int_a0, cm_usize int_a1, cm_usize int_a2, const cm_usize *stack_args, double fp0);
+cm_i32 darwin_sprintf_chk_sysv(char *buf, cm_i32 flag, cm_usize objsize, const char *fmt, cm_usize a0, cm_usize a1, const cm_usize *stack_args, double fp0);
+cm_i32 darwin_snprintf_chk_sysv(char *buf, cm_usize maxlen, cm_i32 flag, cm_usize objsize, const char *fmt, cm_usize a0, const cm_usize *stack_args, double fp0);
+cm_i32 darwin_sprintf_chk(char *buf, cm_i32 flag, cm_usize objsize, const char *fmt, cm_usize a0, cm_usize a1);
+cm_i32 darwin_snprintf_chk(char *buf, cm_usize maxlen, cm_i32 flag, cm_usize objsize, const char *fmt, cm_usize a0);
 cm_i32 darwin_sscanf(const char *str, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4);
 void  *darwin_fopen(const char *path, const char *mode);
 cm_i32 darwin_fclose(void *fp);
@@ -250,6 +261,9 @@ typedef struct objc_call_extra {
     double      fp[4];
     const void *stack_args;
     double      ret_fp;
+    double      ret_fp1;
+    cm_usize    ret_rdx;
+    cm_usize    in_r9;
 } objc_call_extra_t;
 
 typedef struct objc_super {
@@ -294,8 +308,12 @@ cm_id  cm_objc_findAppDelegateClass(void);
 int    cm_objc_isConstantString(cm_id obj);
 const char *cm_objc_stringUTF8(cm_id nsstr);
 const void *cm_objc_get_stack_args(void);
+void       *cm_objc_get_sret_buf(void);
+cm_id       cm_objc_msgSend_stret_sysv(cm_id sret_buf, cm_SEL self_as_sel, cm_usize sel_as_a0,
+                                       cm_usize a0, cm_usize a1, objc_call_extra_t *extra);
 double cm_objc_get_fp_arg(cm_u32 index);
 void   cm_objc_set_return_double(double val);
+void   cm_objc_set_return_double2(double v0, double v1);
 cm_id  cm_objc_retain(cm_id obj);
 void   cm_objc_release(cm_id obj);
 cm_id  cm_objc_autorelease(cm_id obj);
@@ -486,6 +504,11 @@ void  cm_CGPathRelease(void *path);
 cm_u8 cm_CGRectContainsPoint(cg_rect_t rect, cg_point_t pt);
 cm_u8 cm_CGRectIntersectsRect(cg_rect_t r1, cg_rect_t r2);
 cm_u8 cm_CGRectEqualToRect(cg_rect_t r1, cg_rect_t r2);
+cm_u8 cm_CGRectIsEmpty(cg_rect_t r);
+cm_u8 cm_CGRectContainsRect(cg_rect_t r1, cg_rect_t r2);
+cg_rect_t cm_CGRectInset(cg_rect_t r, double dx, double dy);
+cg_rect_t cm_CGRectIntersection(cg_rect_t a, cg_rect_t b);
+void cm_CGRectDivide(cg_rect_t r, cg_rect_t *slice, cg_rect_t *rem, double amount, cm_u32 edge);
 cm_u32 cm_CGMainDisplayID(void);
 cm_usize cm_CGDisplayPixelsWide(cm_u32 display);
 cm_usize cm_CGDisplayPixelsHigh(cm_u32 display);
@@ -522,12 +545,29 @@ void         appkit_register_objc_classes(void);
 void         appkit_drawing_register_objc_classes(void);
 void         appkit_gfx_push(cg_context_t *cg, cm_i32 ox, cm_i32 oy, cm_i32 vh);
 void         appkit_gfx_pop(void);
+void         appkit_gfx_set_flipped(int flipped);
 void         appkit_gfx_set_fill(cm_u32 argb);
 void         appkit_gfx_set_stroke(cm_u32 argb);
+void         appkit_gfx_set_text_pos(double x, double y);
+void         appkit_gfx_get_text_pos(double *out_x, double *out_y);
+void         appkit_gfx_translate_ctm(double tx, double ty);
+void         appkit_gfx_save_gstate(void);
+void         appkit_gfx_restore_gstate(void);
+void         appkit_gfx_fill_rect_ns(double x, double y, double w, double h, cm_u32 argb, int use_argb);
+void         appkit_gfx_draw_glyphs(cg_context_t *cg, const cm_u16 *glyphs, const double *positions, cm_usize count, double font_size);
+void         cm_CGContextSetRGBFillColor_apple(cg_context_t *ctx, double r, double g, double b, double a);
+void         cm_CGContextSetRGBStrokeColor_apple(cg_context_t *ctx, double r, double g, double b, double a);
+void         cm_CGContextFillRect_apple(cg_context_t *ctx, cg_rect_t rect);
+void         cm_CGContextStrokeRect_apple(cg_context_t *ctx, cg_rect_t rect);
+void         cm_CGContextClearRect_apple(cg_context_t *ctx, cg_rect_t rect);
 void         appkit_render_extended_view(cg_context_t *cg, cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
 int          appkit_render_gpu_view(cg_context_t *cg, cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 vw, cm_i32 vh);
 int          appkit_hit_test_extended_view(cm_id view_obj, cm_i32 vx, cm_i32 vy, cm_i32 click_x, cm_i32 click_y);
 void         cm_NSRectFill(cg_rect_t rect);
+void         cm_NSRectFillList(const cg_rect_t *rects, cm_isize count);
+void         cm_NSRectFillListWithColors(const cg_rect_t *rects, cm_id *colors, cm_isize count);
+void         cm_NSRectFillListWithColorsUsingOperation(const cg_rect_t *rects, cm_id *colors, cm_isize count, cm_usize op);
+void         cm_NSRectFillListWithGrays(const cg_rect_t *rects, const double *grays, cm_isize count);
 void         appkit_queue_simulated_click(cm_i32 x, cm_i32 y);
 void         appkit_queue_simulated_text(const char *text);
 cm_i32       cm_NSApplicationMain(cm_i32 argc, const char **argv);
@@ -758,6 +798,7 @@ void          proapps_swift_cxx_init(void);
 cm_id         cm_plist_parse_file(const char *host_path);
 const char   *cm_objc_classImagePath(cm_id cls);
 void         *cm_objc_guestClassPtr(cm_id obj_or_cls);
+int           cm_objc_setIvarByName(cm_id obj, const char *ivar_name, cm_id val);
 void          cm_objc_dump_recent_calls(void);
 
 #endif /* COMAC_DARWIN_RUNTIME_H */

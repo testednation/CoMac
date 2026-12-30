@@ -732,9 +732,10 @@ static cm_id nibarchive_instantiate(const cm_u8 *buf, cm_usize sz, cm_id owner, 
 
     cm_id top_arr = cm_objc_msgSend(cm_objc_getClass("NSMutableArray"), cm_sel_registerName("array"), 0, 0, 0, 0);
     cm_id main_menu = NULL;
+    cm_id main_win  = NULL;
 
     if (ok) {
-        /* Pass 1: Identify File's Owner & instantiate top-level NSCustomObject / NSMenu / NSMenuItem */
+        /* Pass 1: Identify File's Owner & instantiate NSCustomObject / NSWindowTemplate / NSView / NSMenu */
         int owner_bound = 0;
         for (cm_u32 i = 0; i < obj_cnt; ++i) {
             const char *cn = (objs[i].cls_idx < cls_cnt && classes[objs[i].cls_idx]) ? classes[objs[i].cls_idx] : "";
@@ -749,7 +750,8 @@ static cm_id nibarchive_instantiate(const cm_u8 *buf, cm_usize sz, cm_id owner, 
                 if (!owner_bound && owner) {
                     insts[i] = owner;
                     owner_bound = 1;
-                } else if (cname[0] && strcmp(cname, "NSApplication") != 0 && strcmp(cname, "NSFontManager") != 0) {
+                } else if (cname[0] && strcmp(cname, "NSApplication") != 0 && strcmp(cname, "NSFontManager") != 0 &&
+                           strcmp(cname, "NSObject") != 0) {
                     cm_id cls = cm_objc_getClass(cname);
                     if (cls) {
                         cm_id obj = cm_objc_msgSend(cls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
@@ -759,6 +761,38 @@ static cm_id nibarchive_instantiate(const cm_u8 *buf, cm_usize sz, cm_id owner, 
                             cm_objc_msgSend(top_arr, cm_sel_registerName("addObject:"), (cm_usize)obj, 0, 0, 0);
                         }
                     }
+                }
+            } else if (strcmp(cn, "NSWindowTemplate") == 0) {
+                char wtitle[128] = "Window";
+                char wcls_name[128] = "NSWindow";
+                cm_u32 view_ref = 0xFFFFFFFFu;
+                for (cm_u32 k = 0; k < objs[i].val_cnt && objs[i].val_idx + k < val_cnt; ++k) {
+                    const na_val_t *v = &vals[objs[i].val_idx + k];
+                    if (v->key_idx >= key_cnt) continue;
+                    const char *kn = keys[v->key_idx];
+                    if (strcmp(kn, "NSWindowTitle") == 0 && v->type == 10) {
+                        na_obj_string(objs, obj_cnt, vals, val_cnt, keys, key_cnt, (cm_u32)v->uval, wtitle, sizeof(wtitle));
+                    } else if (strcmp(kn, "NSWindowClass") == 0 && v->type == 10) {
+                        na_obj_string(objs, obj_cnt, vals, val_cnt, keys, key_cnt, (cm_u32)v->uval, wcls_name, sizeof(wcls_name));
+                    } else if (strcmp(kn, "NSWindowView") == 0 && v->type == 10) {
+                        view_ref = (cm_u32)v->uval;
+                    }
+                }
+                cm_id wcls = cm_objc_getClass(wcls_name[0] ? wcls_name : "NSWindow");
+                if (!wcls) wcls = cm_objc_getClass("NSWindow");
+                cm_id w = cm_objc_msgSend(wcls, cm_sel_registerName("alloc"), 0, 0, 0, 0);
+                double wrect[4] = { 60.0, 60.0, 860.0, 560.0 };
+                w = cm_objc_msgSend_ex(w, cm_sel_registerName("initWithContentRect:styleMask:backing:defer:"), 15, 2, 0, wrect);
+                if (w) {
+                    cm_id tstr = cm_objc_msgSend(cm_objc_getClass("NSString"),
+                                                 cm_sel_registerName("stringWithUTF8String:"),
+                                                 (cm_usize)(wtitle[0] ? wtitle : "Window"), 0, 0, 0);
+                    cm_objc_msgSend(w, cm_sel_registerName("setTitle:"), (cm_usize)tstr, 0, 0, 0);
+                    insts[i] = w;
+                    if (!main_win) main_win = w;
+                    if (top_arr) cm_objc_msgSend(top_arr, cm_sel_registerName("addObject:"), (cm_usize)w, 0, 0, 0);
+                    cm_id cv = cm_objc_msgSend(w, cm_sel_registerName("contentView"), 0, 0, 0, 0);
+                    if (view_ref < obj_cnt && cv) insts[view_ref] = cv;
                 }
             } else if (strcmp(cn, "NSMenu") == 0) {
                 cm_id m = cm_objc_allocInstance("NSMenu", 32);
@@ -771,8 +805,23 @@ static cm_id nibarchive_instantiate(const cm_u8 *buf, cm_usize sz, cm_id owner, 
                 insts[i] = cm_objc_allocInstance("NSMenuItem", 32);
             }
         }
+        /* Pass 1b: Instantiate any remaining NSView objects (or alias window's contentView if only 1 NSView + 1 NSWindow) */
+        for (cm_u32 i = 0; i < obj_cnt; ++i) {
+            if (insts[i]) continue;
+            const char *cn = (objs[i].cls_idx < cls_cnt && classes[objs[i].cls_idx]) ? classes[objs[i].cls_idx] : "";
+            if (strcmp(cn, "NSView") == 0) {
+                if (main_win) {
+                    cm_id cv = cm_objc_msgSend(main_win, cm_sel_registerName("contentView"), 0, 0, 0, 0);
+                    if (cv) { insts[i] = cv; continue; }
+                }
+                cm_id v = cm_objc_msgSend(cm_objc_getClass("NSView"), cm_sel_registerName("alloc"), 0, 0, 0, 0);
+                double vr[4] = { 0.0, 0.0, 860.0, 560.0 };
+                v = cm_objc_msgSend_ex(v, cm_sel_registerName("initWithFrame:"), 0, 0, 0, vr);
+                insts[i] = v;
+            }
+        }
 
-        /* Pass 2: Wire NSNibOutletConnector (e.g. File's Owner .delegate -> PEAppController) */
+        /* Pass 2: Wire ALL NSNibOutletConnector outlets (setter set<CapLabel>: or ObjC 2.0 ivar) */
         for (cm_u32 i = 0; i < obj_cnt; ++i) {
             const char *cn = (objs[i].cls_idx < cls_cnt && classes[objs[i].cls_idx]) ? classes[objs[i].cls_idx] : "";
             if (strcmp(cn, "NSNibOutletConnector") != 0) continue;
@@ -789,17 +838,33 @@ static cm_id nibarchive_instantiate(const cm_u8 *buf, cm_usize sz, cm_id owner, 
                 }
             }
             if (src_idx < obj_cnt && dst_idx < obj_cnt && insts[src_idx] && insts[dst_idx] && label[0]) {
-                if (strcmp(label, "delegate") == 0) {
-                    cm_objc_msgSend(insts[src_idx], cm_sel_registerName("setDelegate:"),
-                                    (cm_usize)insts[dst_idx], 0, 0, 0);
-                } else if (strcmp(label, "mainMenu") == 0) {
-                    cm_objc_msgSend(insts[src_idx], cm_sel_registerName("setMainMenu:"),
-                                    (cm_usize)insts[dst_idx], 0, 0, 0);
+                char set_sel[140];
+                char first = label[0];
+                if (first >= 'a' && first <= 'z') first = (char)(first - 32);
+                snprintf(set_sel, sizeof(set_sel), "set%c%s:", first, label + 1);
+                cm_SEL s = cm_sel_registerName(set_sel);
+                if (cm_objc_msgSend(insts[src_idx], cm_sel_registerName("respondsToSelector:"), (cm_usize)s, 0, 0, 0)) {
+                    cm_objc_msgSend(insts[src_idx], s, (cm_usize)insts[dst_idx], 0, 0, 0);
+                } else {
+                    cm_objc_setIvarByName(insts[src_idx], label, insts[dst_idx]);
                 }
             }
         }
         if (owner && main_menu) {
             cm_objc_msgSend(owner, cm_sel_registerName("setMainMenu:"), (cm_usize)main_menu, 0, 0, 0);
+        }
+        if (owner && main_win) {
+            cm_objc_msgSend(owner, cm_sel_registerName("setWindow:"), (cm_usize)main_win, 0, 0, 0);
+        }
+        /* Pass 3: Notify awakeFromNib on instantiated custom objects (not File's Owner) */
+        for (cm_u32 i = 0; i < obj_cnt; ++i) {
+            const char *cn = (objs[i].cls_idx < cls_cnt && classes[objs[i].cls_idx]) ? classes[objs[i].cls_idx] : "";
+            if (strcmp(cn, "NSCustomObject") == 0 && insts[i] && insts[i] != owner) {
+                cm_SEL awake = cm_sel_registerName("awakeFromNib");
+                if (cm_objc_msgSend(insts[i], cm_sel_registerName("respondsToSelector:"), (cm_usize)awake, 0, 0, 0)) {
+                    cm_objc_msgSend(insts[i], awake, 0, 0, 0, 0);
+                }
+            }
         }
     }
 
@@ -809,7 +874,7 @@ static cm_id nibarchive_instantiate(const cm_u8 *buf, cm_usize sz, cm_id owner, 
 
     if (!ok) return NULL;
     if (out_top_arr) *out_top_arr = top_arr;
-    return main_menu ? main_menu : (owner ? owner : top_arr);
+    return main_win ? main_win : (main_menu ? main_menu : (owner ? owner : top_arr));
 }
 
 static cm_id imp_nib_initNamed(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -870,57 +935,157 @@ static cm_id imp_bundle_loadNibLegacy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_u
     return imp_bundle_loadNib(self, _cmd, a0, a1, 0, 0);
 }
 
-static cm_id parse_xml_plist_dict(const char *xml, cm_usize len) {
-    cm_id mdict = cm_objc_msgSend(cm_objc_getClass("NSMutableDictionary"),
-                                  cm_sel_registerName("dictionary"), 0, 0, 0, 0);
-    if (!mdict || !xml) return mdict;
-    const char *p = xml;
-    const char *end = xml + len;
+static void xml_skip_ws_comments(const char **pp, const char *end) {
+    const char *p = *pp;
     while (p < end) {
-        const char *ks = strstr(p, "<key>");
-        if (!ks || ks >= end) break;
-        ks += 5;
-        const char *ke = strstr(ks, "</key>");
-        if (!ke || ke >= end) break;
-        cm_usize kl = (cm_usize)(ke - ks);
-        if (kl > 255) kl = 255;
-        char kbuf[256];
-        memcpy(kbuf, ks, kl);
-        kbuf[kl] = '\0';
-        p = ke + 6;
-        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
-        cm_id kobj = make_nsstr(kbuf);
-        cm_id vobj = NULL;
-        if (strncmp(p, "<string>", 8) == 0) {
-            const char *vs = p + 8;
-            const char *ve = strstr(vs, "</string>");
-            if (ve && ve < end) {
-                cm_usize vl = (cm_usize)(ve - vs);
-                char *vbuf = (char *)malloc(vl + 1);
-                if (vbuf) { memcpy(vbuf, vs, vl); vbuf[vl] = '\0'; vobj = make_nsstr(vbuf); free(vbuf); }
-                p = ve + 9;
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') { p++; continue; }
+        if (p + 4 <= end && memcmp(p, "<!--", 4) == 0) {
+            const char *ce = strstr(p + 4, "-->");
+            if (!ce || ce >= end) { p = end; break; }
+            p = ce + 3;
+            continue;
+        }
+        break;
+    }
+    *pp = p;
+}
+
+static cm_id parse_xml_plist_val(const char **pp, const char *end, int depth) {
+    if (depth > 32) return NULL;
+    xml_skip_ws_comments(pp, end);
+    const char *p = *pp;
+    if (p >= end || *p != '<') return NULL;
+
+    if (strncmp(p, "<dict>", 6) == 0) {
+        p += 6;
+        cm_id mdict = cm_objc_msgSend(cm_objc_getClass("NSMutableDictionary"),
+                                      cm_sel_registerName("dictionary"), 0, 0, 0, 0);
+        while (p < end) {
+            xml_skip_ws_comments(&p, end);
+            if (p >= end) break;
+            if (strncmp(p, "</dict>", 7) == 0) { p += 7; break; }
+            if (strncmp(p, "<key>", 5) != 0) {
+                const char *gt = strchr(p, '>');
+                if (!gt || gt >= end) break;
+                p = gt + 1;
+                continue;
             }
-        } else if (strncmp(p, "<true/>", 7) == 0) {
-            vobj = cm_objc_msgSend(cm_objc_getClass("NSNumber"), cm_sel_registerName("numberWithBool:"), 1, 0, 0, 0);
-            p += 7;
-        } else if (strncmp(p, "<false/>", 8) == 0) {
-            vobj = cm_objc_msgSend(cm_objc_getClass("NSNumber"), cm_sel_registerName("numberWithBool:"), 0, 0, 0, 0);
-            p += 8;
-        } else if (strncmp(p, "<integer>", 9) == 0) {
-            const char *vs = p + 9;
-            const char *ve = strstr(vs, "</integer>");
-            if (ve && ve < end) {
-                long long iv = strtoll(vs, NULL, 10);
-                vobj = cm_objc_msgSend(cm_objc_getClass("NSNumber"),
-                                       cm_sel_registerName("numberWithLongLong:"), (cm_usize)iv, 0, 0, 0);
-                p = ve + 10;
+            const char *ks = p + 5;
+            const char *ke = strstr(ks, "</key>");
+            if (!ke || ke >= end) break;
+            cm_usize kl = (cm_usize)(ke - ks);
+            if (kl > 255) kl = 255;
+            char kbuf[256];
+            memcpy(kbuf, ks, kl);
+            kbuf[kl] = '\0';
+            p = ke + 6;
+            cm_id vobj = parse_xml_plist_val(&p, end, depth + 1);
+            if (mdict && vobj) {
+                cm_id kobj = make_nsstr(kbuf);
+                cm_objc_msgSend(mdict, cm_sel_registerName("setObject:forKey:"),
+                                (cm_usize)vobj, (cm_usize)kobj, 0, 0);
             }
         }
-        if (kobj && vobj) {
-            cm_objc_msgSend(mdict, cm_sel_registerName("setObject:forKey:"), (cm_usize)vobj, (cm_usize)kobj, 0, 0);
+        *pp = p;
+        return mdict;
+    }
+    if (strncmp(p, "<dict/>", 7) == 0) {
+        *pp = p + 7;
+        return cm_objc_msgSend(cm_objc_getClass("NSMutableDictionary"),
+                               cm_sel_registerName("dictionary"), 0, 0, 0, 0);
+    }
+    if (strncmp(p, "<array>", 7) == 0) {
+        p += 7;
+        cm_id marr = cm_objc_msgSend(cm_objc_getClass("NSMutableArray"),
+                                     cm_sel_registerName("array"), 0, 0, 0, 0);
+        while (p < end) {
+            xml_skip_ws_comments(&p, end);
+            if (p >= end) break;
+            if (strncmp(p, "</array>", 8) == 0) { p += 8; break; }
+            const char *before = p;
+            cm_id vobj = parse_xml_plist_val(&p, end, depth + 1);
+            if (marr && vobj) {
+                cm_objc_msgSend(marr, cm_sel_registerName("addObject:"), (cm_usize)vobj, 0, 0, 0);
+            }
+            if (p == before) {
+                const char *gt = strchr(p, '>');
+                if (!gt || gt >= end) break;
+                p = gt + 1;
+            }
+        }
+        *pp = p;
+        return marr;
+    }
+    if (strncmp(p, "<array/>", 8) == 0) {
+        *pp = p + 8;
+        return cm_objc_msgSend(cm_objc_getClass("NSMutableArray"),
+                               cm_sel_registerName("array"), 0, 0, 0, 0);
+    }
+    if (strncmp(p, "<string>", 8) == 0) {
+        const char *vs = p + 8;
+        const char *ve = strstr(vs, "</string>");
+        if (ve && ve < end) {
+            cm_usize vl = (cm_usize)(ve - vs);
+            char *vbuf = (char *)malloc(vl + 1);
+            cm_id res = NULL;
+            if (vbuf) { memcpy(vbuf, vs, vl); vbuf[vl] = '\0'; res = make_nsstr(vbuf); free(vbuf); }
+            *pp = ve + 9;
+            return res;
         }
     }
-    return mdict;
+    if (strncmp(p, "<string/>", 9) == 0) { *pp = p + 9; return make_nsstr(""); }
+    if (strncmp(p, "<true/>", 7) == 0) {
+        *pp = p + 7;
+        return cm_objc_msgSend(cm_objc_getClass("NSNumber"), cm_sel_registerName("numberWithBool:"), 1, 0, 0, 0);
+    }
+    if (strncmp(p, "<false/>", 8) == 0) {
+        *pp = p + 8;
+        return cm_objc_msgSend(cm_objc_getClass("NSNumber"), cm_sel_registerName("numberWithBool:"), 0, 0, 0, 0);
+    }
+    if (strncmp(p, "<integer>", 9) == 0) {
+        const char *vs = p + 9;
+        const char *ve = strstr(vs, "</integer>");
+        if (ve && ve < end) {
+            long long iv = strtoll(vs, NULL, 10);
+            *pp = ve + 10;
+            return cm_objc_msgSend(cm_objc_getClass("NSNumber"),
+                                   cm_sel_registerName("numberWithLongLong:"), (cm_usize)iv, 0, 0, 0);
+        }
+    }
+    if (strncmp(p, "<real>", 6) == 0) {
+        const char *vs = p + 6;
+        const char *ve = strstr(vs, "</real>");
+        if (ve && ve < end) {
+            double dv = strtod(vs, NULL);
+            *pp = ve + 7;
+            cm_id n = cm_objc_msgSend(cm_objc_getClass("NSNumber"), cm_sel_registerName("numberWithDouble:"), 0, 0, 0, 0);
+            (void)dv;
+            return n;
+        }
+    }
+    if (strncmp(p, "<data>", 6) == 0) {
+        const char *ve = strstr(p + 6, "</data>");
+        if (ve && ve < end) { *pp = ve + 7; return make_nsstr(""); }
+    }
+    if (strncmp(p, "<date>", 6) == 0) {
+        const char *vs = p + 6;
+        const char *ve = strstr(vs, "</date>");
+        if (ve && ve < end) { *pp = ve + 7; return make_nsstr(""); }
+    }
+    const char *gt = strchr(p, '>');
+    *pp = (gt && gt < end) ? (gt + 1) : end;
+    return NULL;
+}
+
+static cm_id parse_xml_plist_dict(const char *xml, cm_usize len) {
+    if (!xml || len == 0) return NULL;
+    const char *end = xml + len;
+    const char *p = strstr(xml, "<dict>");
+    if (!p || p >= end) {
+        return cm_objc_msgSend(cm_objc_getClass("NSMutableDictionary"),
+                               cm_sel_registerName("dictionary"), 0, 0, 0, 0);
+    }
+    return parse_xml_plist_val(&p, end, 0);
 }
 
 cm_id cm_plist_parse_file(const char *host_path) {

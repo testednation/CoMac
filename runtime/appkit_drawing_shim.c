@@ -27,6 +27,16 @@ typedef struct gfx_state {
     cm_i32        vh;
     cm_u32        fill_argb;
     cm_u32        stroke_argb;
+    int           flipped;
+    double        ctm_tx;
+    double        ctm_ty;
+    double        text_x;
+    double        text_y;
+    cm_u32        gstate_depth;
+    double        saved_tx[8];
+    double        saved_ty[8];
+    cm_u32        saved_fill[8];
+    cm_u32        saved_stroke[8];
 } gfx_state_t;
 
 static gfx_state_t g_gfx_stack[8];
@@ -36,17 +46,23 @@ static cm_id       g_gfx_ctx_obj = NULL;
 void appkit_gfx_push(cg_context_t *cg, cm_i32 ox, cm_i32 oy, cm_i32 vh) {
     if (g_gfx_depth < 8) {
         gfx_state_t *s = &g_gfx_stack[g_gfx_depth++];
+        memset(s, 0, sizeof(*s));
         s->cg = cg;
         s->ox = ox;
         s->oy = oy;
         s->vh = vh;
-        s->fill_argb = cg ? cg->fill_argb : 0xFFFFFFFFu;
-        s->stroke_argb = cg ? cg->stroke_argb : 0xFFFFFFFFu;
+        s->fill_argb = cg ? cg->fill_argb : 0xFF1E1E1Eu;
+        s->stroke_argb = cg ? cg->stroke_argb : 0xFF1E1E1Eu;
+        s->flipped = 0;
     }
 }
 
 void appkit_gfx_pop(void) {
     if (g_gfx_depth > 0) g_gfx_depth--;
+}
+
+void appkit_gfx_set_flipped(int flipped) {
+    if (g_gfx_depth > 0) g_gfx_stack[g_gfx_depth - 1].flipped = flipped ? 1 : 0;
 }
 
 static gfx_state_t *gfx_cur(void) {
@@ -73,21 +89,173 @@ void appkit_gfx_set_stroke(cm_u32 argb) {
     }
 }
 
-static cm_i32 gfx_x(const gfx_state_t *s, double x) { return s->ox + (cm_i32)x; }
+void appkit_gfx_set_text_pos(double x, double y) {
+    gfx_state_t *s = gfx_cur();
+    if (s) { s->text_x = x; s->text_y = y; }
+}
+
+void appkit_gfx_get_text_pos(double *out_x, double *out_y) {
+    gfx_state_t *s = gfx_cur();
+    if (out_x) *out_x = s ? s->text_x : 0.0;
+    if (out_y) *out_y = s ? s->text_y : 0.0;
+}
+
+void appkit_gfx_translate_ctm(double tx, double ty) {
+    gfx_state_t *s = gfx_cur();
+    if (s) { s->ctm_tx += tx; s->ctm_ty += ty; }
+}
+
+void appkit_gfx_save_gstate(void) {
+    gfx_state_t *s = gfx_cur();
+    if (s && s->gstate_depth < 8u) {
+        cm_u32 d = s->gstate_depth++;
+        s->saved_tx[d] = s->ctm_tx;
+        s->saved_ty[d] = s->ctm_ty;
+        s->saved_fill[d] = s->fill_argb;
+        s->saved_stroke[d] = s->stroke_argb;
+    }
+}
+
+void appkit_gfx_restore_gstate(void) {
+    gfx_state_t *s = gfx_cur();
+    if (s && s->gstate_depth > 0u) {
+        cm_u32 d = --s->gstate_depth;
+        s->ctm_tx = s->saved_tx[d];
+        s->ctm_ty = s->saved_ty[d];
+        appkit_gfx_set_fill(s->saved_fill[d]);
+        appkit_gfx_set_stroke(s->saved_stroke[d]);
+    }
+}
+
+static cm_i32 gfx_x(const gfx_state_t *s, double x) { return s->ox + (cm_i32)(x + s->ctm_tx); }
 static cm_i32 gfx_y_top(const gfx_state_t *s, double y, double h) {
-    return s->oy + (s->vh - (cm_i32)(y + h));
+    double ty = y + s->ctm_ty;
+    if (s->flipped) return s->oy + (cm_i32)ty;
+    return s->oy + (s->vh - (cm_i32)(ty + h));
 }
 static cm_i32 gfx_pt_y(const gfx_state_t *s, double y) {
-    return s->oy + (s->vh - (cm_i32)y);
+    double ty = y + s->ctm_ty;
+    if (s->flipped) return s->oy + (cm_i32)ty;
+    return s->oy + (s->vh - (cm_i32)ty);
+}
+
+void appkit_gfx_fill_rect_ns(double x, double y, double w, double h, cm_u32 argb, int use_argb) {
+    gfx_state_t *s = gfx_cur();
+    if (!s || !s->cg || w <= 0.0 || h <= 0.0) return;
+    if (use_argb) {
+        cm_CGContextSetRGBFillColor(s->cg, (argb >> 16) & 0xFFu, (argb >> 8) & 0xFFu,
+                                    argb & 0xFFu, (argb >> 24) & 0xFFu);
+    }
+    cm_CGContextFillRect(s->cg, gfx_x(s, x), gfx_y_top(s, y, h), (cm_u32)w, (cm_u32)h);
+}
+
+static cm_u32 cg_clamp_u8(double v) {
+    if (v <= 0.0) return 0u;
+    if (v >= 1.0) return 255u;
+    return (cm_u32)(v * 255.0 + 0.5);
+}
+
+void cm_CGContextSetRGBFillColor_apple(cg_context_t *ctx, double r, double g, double b, double a) {
+    cm_u32 r8 = cg_clamp_u8(r), g8 = cg_clamp_u8(g), b8 = cg_clamp_u8(b), a8 = cg_clamp_u8(a);
+    cm_u32 argb = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+    if (ctx) cm_CGContextSetRGBFillColor(ctx, r8, g8, b8, a8);
+    appkit_gfx_set_fill(argb);
+}
+
+void cm_CGContextSetRGBStrokeColor_apple(cg_context_t *ctx, double r, double g, double b, double a) {
+    cm_u32 r8 = cg_clamp_u8(r), g8 = cg_clamp_u8(g), b8 = cg_clamp_u8(b), a8 = cg_clamp_u8(a);
+    cm_u32 argb = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+    if (ctx) cm_CGContextSetRGBStrokeColor(ctx, r8, g8, b8, a8);
+    appkit_gfx_set_stroke(argb);
+}
+
+void cm_CGContextFillRect_apple(cg_context_t *ctx, cg_rect_t rect) {
+    (void)ctx;
+    appkit_gfx_fill_rect_ns(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, 0, 0);
+}
+
+void cm_CGContextStrokeRect_apple(cg_context_t *ctx, cg_rect_t rect) {
+    gfx_state_t *s = gfx_cur();
+    cg_context_t *target = ctx ? ctx : (s ? s->cg : NULL);
+    if (!target || rect.size.width <= 0.0 || rect.size.height <= 0.0) return;
+    if (s) {
+        cm_CGContextStrokeRect(target, gfx_x(s, rect.origin.x), gfx_y_top(s, rect.origin.y, rect.size.height),
+                               (cm_u32)rect.size.width, (cm_u32)rect.size.height);
+    } else {
+        cm_CGContextStrokeRect(target, (cm_i32)rect.origin.x, (cm_i32)rect.origin.y,
+                               (cm_u32)rect.size.width, (cm_u32)rect.size.height);
+    }
+}
+
+void cm_CGContextClearRect_apple(cg_context_t *ctx, cg_rect_t rect) {
+    (void)ctx;
+    appkit_gfx_fill_rect_ns(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, 0xFFFFFFFFu, 1);
+}
+
+void appkit_gfx_draw_glyphs(cg_context_t *cg, const cm_u16 *glyphs, const double *positions,
+                            cm_usize count, double font_size) {
+    gfx_state_t *s = gfx_cur();
+    cg_context_t *target = cg ? cg : (s ? s->cg : NULL);
+    if (!target || !glyphs || !positions || count == 0) return;
+    cm_u32 col = target->fill_argb ? target->fill_argb : 0xFF1E1E1Eu;
+    int px_size = (font_size >= 6.0 && font_size <= 96.0) ? (int)font_size : 12;
+    if (count > 4096u) count = 4096u;
+    for (cm_usize i = 0; i < count; ++i) {
+        cm_u16 g = glyphs[i];
+        char ch[2];
+        ch[0] = (g >= 0x20u && g < 0x7Fu) ? (char)g : '.';
+        ch[1] = '\0';
+        if (ch[0] == ' ') continue;
+        double px = positions[i * 2] + (s ? s->ctm_tx : 0.0);
+        double py = positions[i * 2 + 1] + (s ? s->ctm_ty : 0.0);
+        cm_i32 dx = s ? (s->ox + (cm_i32)px) : (cm_i32)px;
+        cm_i32 dy = s ? (s->flipped ? (s->oy + (cm_i32)py - px_size) : (s->oy + s->vh - (cm_i32)py - px_size))
+                      : (cm_i32)py;
+        if (!cm_CGContextDrawTextTrueType(target, dx, dy, ch, col, "Consolas", px_size, 0)) {
+            cm_CGContextDrawText(target, dx, dy, ch, col);
+        }
+    }
 }
 
 void cm_NSRectFill(cg_rect_t rect) {
-    gfx_state_t *s = gfx_cur();
-    if (!s || !s->cg) return;
-    cm_CGContextFillRect(s->cg, gfx_x(s, rect.origin.x),
-                         gfx_y_top(s, rect.origin.y, rect.size.height),
-                         (cm_u32)(rect.size.width > 0 ? rect.size.width : 0),
-                         (cm_u32)(rect.size.height > 0 ? rect.size.height : 0));
+    appkit_gfx_fill_rect_ns(rect.origin.x, rect.origin.y, rect.size.width, rect.size.height, 0, 0);
+}
+
+void cm_NSRectFillList(const cg_rect_t *rects, cm_isize count) {
+    if (!rects || count <= 0) return;
+    for (cm_isize i = 0; i < count && i < 4096; ++i) {
+        appkit_gfx_fill_rect_ns(rects[i].origin.x, rects[i].origin.y,
+                                rects[i].size.width, rects[i].size.height, 0, 0);
+    }
+}
+
+void cm_NSRectFillListWithColors(const cg_rect_t *rects, cm_id *colors, cm_isize count) {
+    if (!rects || count <= 0) return;
+    for (cm_isize i = 0; i < count && i < 4096; ++i) {
+        if (colors && colors[i]) {
+            cm_objc_msgSend(colors[i], cm_sel_registerName("setFill"), 0, 0, 0, 0);
+        }
+        appkit_gfx_fill_rect_ns(rects[i].origin.x, rects[i].origin.y,
+                                rects[i].size.width, rects[i].size.height, 0, 0);
+    }
+}
+
+void cm_NSRectFillListWithColorsUsingOperation(const cg_rect_t *rects, cm_id *colors, cm_isize count, cm_usize op) {
+    (void)op;
+    cm_NSRectFillListWithColors(rects, colors, count);
+}
+
+void cm_NSRectFillListWithGrays(const cg_rect_t *rects, const double *grays, cm_isize count) {
+    if (!rects || count <= 0) return;
+    for (cm_isize i = 0; i < count && i < 4096; ++i) {
+        double gv = (grays ? grays[i] : 0.9);
+        if (gv < 0.0) gv = 0.0;
+        if (gv > 1.0) gv = 1.0;
+        cm_u32 c = (cm_u32)(gv * 255.0);
+        cm_u32 argb = 0xFF000000u | (c << 16) | (c << 8) | c;
+        appkit_gfx_fill_rect_ns(rects[i].origin.x, rects[i].origin.y,
+                                rects[i].size.width, rects[i].size.height, argb, 1);
+    }
 }
 
 static cm_id make_nsstr(const char *s) {
@@ -666,13 +834,155 @@ static cm_id imp_img_initFile(cm_id self, cm_SEL c, cm_usize a0, cm_usize a1, cm
     return self;
 }
 
+typedef struct pstyle_data {
+    double min_line_h;
+    double max_line_h;
+    cm_isize alignment;
+} pstyle_data_t;
+
+static cm_id imp_pstyle_default(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return cm_objc_allocInstance("NSParagraphStyle", sizeof(pstyle_data_t));
+}
+static cm_id imp_pstyle_copy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_id o = cm_objc_allocInstance("NSMutableParagraphStyle", sizeof(pstyle_data_t));
+    pstyle_data_t *src = (pstyle_data_t *)cm_objc_instancePayload(self);
+    pstyle_data_t *dst = (pstyle_data_t *)cm_objc_instancePayload(o);
+    if (src && dst) *dst = *src;
+    return o;
+}
+static cm_id imp_pstyle_setAlign(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    pstyle_data_t *ps = (pstyle_data_t *)cm_objc_instancePayload(self);
+    if (ps) ps->alignment = (cm_isize)a0;
+    return NULL;
+}
+static cm_id imp_pstyle_setMinLH(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    pstyle_data_t *ps = (pstyle_data_t *)cm_objc_instancePayload(self);
+    if (ps) ps->min_line_h = cm_objc_get_fp_arg(0);
+    return NULL;
+}
+static cm_id imp_pstyle_setMaxLH(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    pstyle_data_t *ps = (pstyle_data_t *)cm_objc_instancePayload(self);
+    if (ps) ps->max_line_h = cm_objc_get_fp_arg(0);
+    return NULL;
+}
+
+static cm_id imp_nsstr_drawInRect(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    gfx_state_t *s = gfx_cur();
+    if (!s || !s->cg) return NULL;
+    const char *text = cm_objc_stringUTF8(self);
+    if (!text || !text[0]) return NULL;
+    const double *rect = (const double *)cm_objc_get_stack_args();
+    double rx = rect ? rect[0] : 0.0;
+    double ry = rect ? rect[1] : 0.0;
+    double rw = rect ? rect[2] : 0.0;
+    cm_u32 col = 0xFF222222u;
+    int px_sz = 12;
+    double line_h = 0.0;
+    cm_isize align = 0;
+    if (a0) {
+        cm_id fg = cm_objc_msgSend((cm_id)a0, cm_sel_registerName("objectForKey:"),
+                                   (cm_usize)make_nsstr("NSColor"), 0, 0, 0);
+        if (!fg) fg = cm_objc_msgSend((cm_id)a0, cm_sel_registerName("objectForKey:"),
+                                      (cm_usize)make_nsstr("NSForegroundColorAttributeName"), 0, 0, 0);
+        if (fg) {
+            const cm_u32 *cp = (const cm_u32 *)cm_objc_instancePayload(fg);
+            if (cp && *cp) col = *cp;
+        }
+        cm_id fnt = cm_objc_msgSend((cm_id)a0, cm_sel_registerName("objectForKey:"),
+                                    (cm_usize)make_nsstr("NSFont"), 0, 0, 0);
+        if (!fnt) fnt = cm_objc_msgSend((cm_id)a0, cm_sel_registerName("objectForKey:"),
+                                        (cm_usize)make_nsstr("NSFontAttributeName"), 0, 0, 0);
+        if (fnt) {
+            const double *fp = (const double *)cm_objc_instancePayload(fnt);
+            if (fp && *fp >= 6.0 && *fp <= 72.0) px_sz = (int)(*fp);
+        }
+        cm_id pso = cm_objc_msgSend((cm_id)a0, cm_sel_registerName("objectForKey:"),
+                                    (cm_usize)make_nsstr("NSParagraphStyle"), 0, 0, 0);
+        if (!pso) pso = cm_objc_msgSend((cm_id)a0, cm_sel_registerName("objectForKey:"),
+                                        (cm_usize)make_nsstr("NSParagraphStyleAttributeName"), 0, 0, 0);
+        if (pso) {
+            const pstyle_data_t *ps = (const pstyle_data_t *)cm_objc_instancePayload(pso);
+            if (ps) {
+                if (ps->min_line_h >= 6.0 && ps->min_line_h <= 96.0) line_h = ps->min_line_h;
+                else if (ps->max_line_h >= 6.0 && ps->max_line_h <= 96.0) line_h = ps->max_line_h;
+                align = ps->alignment;
+            }
+        }
+    }
+    if (line_h < 6.0) line_h = (double)px_sz * 1.45;
+    const char *p = text;
+    int line_idx = 0;
+    while (*p && line_idx < 256) {
+        const char *nl = strchr(p, '\n');
+        cm_usize len = nl ? (cm_usize)(nl - p) : strlen(p);
+        char line[256];
+        if (len >= sizeof(line)) len = sizeof(line) - 1;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        if (len > 0) {
+            cm_i32 dx = s->ox + (cm_i32)rx + 4;
+            if (align == 1 && rw > 12.0) {
+                cm_i32 tw = (cm_i32)((double)len * (double)px_sz * 0.60);
+                dx = s->ox + (cm_i32)(rx + rw) - tw - 6;
+                if (dx < s->ox + (cm_i32)rx + 2) dx = s->ox + (cm_i32)rx + 2;
+            }
+            cm_i32 dy = s->flipped
+                ? (s->oy + (cm_i32)(ry + (double)line_idx * line_h + (line_h - (double)px_sz) * 0.45))
+                : (s->oy + (s->vh - (cm_i32)ry) - (cm_i32)((double)(line_idx + 1) * line_h));
+            if (!cm_CGContextDrawTextTrueType(s->cg, dx, dy, line, col, "Consolas", px_sz, 0)) {
+                cm_CGContextDrawText(s->cg, dx, dy, line, col);
+            }
+        }
+        line_idx++;
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return NULL;
+}
+
+static cm_id imp_nsstr_drawAtPoint(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    gfx_state_t *s = gfx_cur();
+    if (!s || !s->cg) return NULL;
+    const char *text = cm_objc_stringUTF8(self);
+    if (!text || !text[0]) return NULL;
+    double px = cm_objc_get_fp_arg(0);
+    double py = cm_objc_get_fp_arg(1);
+    cm_u32 col = 0xFF222222u;
+    int px_sz = 12;
+    if (a0) {
+        cm_id fg = cm_objc_msgSend((cm_id)a0, cm_sel_registerName("objectForKey:"),
+                                   (cm_usize)make_nsstr("NSColor"), 0, 0, 0);
+        if (fg) {
+            const cm_u32 *cp = (const cm_u32 *)cm_objc_instancePayload(fg);
+            if (cp && *cp) col = *cp;
+        }
+    }
+    cm_i32 dx = s->ox + (cm_i32)px;
+    cm_i32 dy = s->flipped ? (s->oy + (cm_i32)py) : (s->oy + s->vh - (cm_i32)py - px_sz);
+    if (!cm_CGContextDrawTextTrueType(s->cg, dx, dy, text, col, "Consolas", px_sz, 0)) {
+        cm_CGContextDrawText(s->cg, dx, dy, text, col);
+    }
+    return NULL;
+}
+
 void appkit_drawing_register_objc_classes(void) {
     g_gfx_depth = 0;
     g_gfx_ctx_obj = NULL;
     g_ext_view_count = 0;
 
+    cm_objc_registerClass("NSParagraphStyle");
+    cm_objc_registerSubclass("NSMutableParagraphStyle", "NSParagraphStyle");
+
     cm_objc_registerMethod("NSGraphicsContext", "currentContext", imp_gc_current);
     cm_objc_registerMethod("NSGraphicsContext", "CGContext", imp_gc_cgctx);
+    cm_objc_registerMethod("NSGraphicsContext", "graphicsPort", imp_gc_cgctx);
 
     cm_objc_registerMethod("NSBezierPath", "bezierPath", imp_bp_new);
     cm_objc_registerMethod("NSBezierPath", "bezierPathWithRect:", imp_bp_withRect);
@@ -729,4 +1039,21 @@ void appkit_drawing_register_objc_classes(void) {
     cm_objc_registerMethod("NSSavePanel", "runModal", imp_panel_runModal);
     cm_objc_registerMethod("NSSavePanel", "filename", imp_panel_filename);
     cm_objc_registerMethod("NSSavePanel", "URL", imp_panel_filename);
+
+    cm_objc_registerMethod("NSString", "drawInRect:withAttributes:", imp_nsstr_drawInRect);
+    cm_objc_registerMethod("NSString", "drawWithRect:options:attributes:", imp_nsstr_drawInRect);
+    cm_objc_registerMethod("NSString", "drawAtPoint:withAttributes:", imp_nsstr_drawAtPoint);
+    cm_objc_registerMethod("NSParagraphStyle", "defaultParagraphStyle", imp_pstyle_default);
+    cm_objc_registerMethod("NSParagraphStyle", "mutableCopy", imp_pstyle_copy);
+    cm_objc_registerMethod("NSParagraphStyle", "mutableCopyWithZone:", imp_pstyle_copy);
+    cm_objc_registerMethod("NSParagraphStyle", "copy", imp_pstyle_copy);
+    cm_objc_registerMethod("NSParagraphStyle", "copyWithZone:", imp_pstyle_copy);
+    cm_objc_registerMethod("NSParagraphStyle", "setAlignment:", imp_pstyle_setAlign);
+    cm_objc_registerMethod("NSParagraphStyle", "setMinimumLineHeight:", imp_pstyle_setMinLH);
+    cm_objc_registerMethod("NSParagraphStyle", "setMaximumLineHeight:", imp_pstyle_setMaxLH);
+    cm_objc_registerMethod("NSParagraphStyle", "setLineBreakMode:", imp_panel_noop);
+    cm_objc_registerMethod("NSMutableParagraphStyle", "setAlignment:", imp_pstyle_setAlign);
+    cm_objc_registerMethod("NSMutableParagraphStyle", "setMinimumLineHeight:", imp_pstyle_setMinLH);
+    cm_objc_registerMethod("NSMutableParagraphStyle", "setMaximumLineHeight:", imp_pstyle_setMaxLH);
+    cm_objc_registerMethod("NSMutableParagraphStyle", "setLineBreakMode:", imp_panel_noop);
 }

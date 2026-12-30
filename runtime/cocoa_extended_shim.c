@@ -268,22 +268,176 @@ static cm_id imp_idx_count(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize
     }
     return (cm_id)cnt;
 }
+#define CM_NS_NOT_FOUND ((cm_usize)((~(cm_usize)0) >> 1))
+
 static cm_id imp_idx_first(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
     nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
-    if (!d) return (cm_id)(cm_usize)(~0ull);
+    if (!d) return (cm_id)CM_NS_NOT_FOUND;
     for (cm_usize i = 0; i < 1024; ++i) {
         if ((d->bits[i >> 6] >> (i & 63u)) & 1ull) return (cm_id)i;
     }
-    return (cm_id)(cm_usize)(~0ull);
+    return (cm_id)CM_NS_NOT_FOUND;
+}
+static cm_id imp_idx_last(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    if (!d) return (cm_id)CM_NS_NOT_FOUND;
+    for (cm_i32 i = 1023; i >= 0; --i) {
+        if ((d->bits[i >> 6] >> (i & 63u)) & 1ull) return (cm_id)(cm_usize)i;
+    }
+    return (cm_id)CM_NS_NOT_FOUND;
+}
+static cm_id imp_idx_gt(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    if (!d || a0 >= 1023) return (cm_id)CM_NS_NOT_FOUND;
+    for (cm_usize i = a0 + 1u; i < 1024; ++i) {
+        if ((d->bits[i >> 6] >> (i & 63u)) & 1ull) return (cm_id)i;
+    }
+    return (cm_id)CM_NS_NOT_FOUND;
+}
+static cm_id imp_idx_ge(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    if (!d || a0 >= 1024) return (cm_id)CM_NS_NOT_FOUND;
+    for (cm_usize i = a0; i < 1024; ++i) {
+        if ((d->bits[i >> 6] >> (i & 63u)) & 1ull) return (cm_id)i;
+    }
+    return (cm_id)CM_NS_NOT_FOUND;
+}
+static cm_id imp_idx_lt(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    if (!d || a0 == 0) return (cm_id)CM_NS_NOT_FOUND;
+    cm_i32 start = (a0 > 1024) ? 1023 : (cm_i32)(a0 - 1u);
+    for (cm_i32 i = start; i >= 0; --i) {
+        if ((d->bits[i >> 6] >> (i & 63u)) & 1ull) return (cm_id)(cm_usize)i;
+    }
+    return (cm_id)CM_NS_NOT_FOUND;
+}
+static cm_id imp_idx_addRange(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a2; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    if (!d || a0 >= 1024) return NULL;
+    cm_usize rem = 1024u - a0;
+    cm_usize len = (a1 > rem) ? rem : a1;
+    for (cm_usize i = a0; i < a0 + len; ++i) d->bits[i >> 6] |= (1ull << (i & 63u));
+    return NULL;
+}
+static cm_id imp_idx_removeRange(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a2; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    if (!d || a0 >= 1024) return NULL;
+    cm_usize rem = 1024u - a0;
+    cm_usize len = (a1 > rem) ? rem : a1;
+    for (cm_usize i = a0; i < a0 + len; ++i) d->bits[i >> 6] &= ~(1ull << (i & 63u));
+    return NULL;
+}
+static cm_id imp_idx_removeAll(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    if (d) memset(d->bits, 0, sizeof(d->bits));
+    return NULL;
+}
+static cm_id imp_idx_withRange(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s;
+    cm_id o = cm_objc_allocInstance("NSMutableIndexSet", sizeof(nsidx_data_t));
+    imp_idx_addRange(o, c, a0, a1, a2, a3);
+    return o;
+}
+static cm_id imp_idx_copy(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    cm_id o = cm_objc_allocInstance("NSMutableIndexSet", sizeof(nsidx_data_t));
+    nsidx_data_t *src = (nsidx_data_t *)cm_objc_instancePayload(s);
+    nsidx_data_t *dst = (nsidx_data_t *)cm_objc_instancePayload(o);
+    if (src && dst) memcpy(dst->bits, src->bits, sizeof(dst->bits));
+    return o;
+}
+static cm_id imp_idx_addIndexes(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    nsidx_data_t *dst = (nsidx_data_t *)cm_objc_instancePayload(s);
+    nsidx_data_t *src = (nsidx_data_t *)cm_objc_instancePayload((cm_id)a0);
+    if (dst && src) {
+        for (int i = 0; i < 16; ++i) dst->bits[i] |= src->bits[i];
+    }
+    return NULL;
+}
+static cm_id imp_idx_removeIndexes(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    nsidx_data_t *dst = (nsidx_data_t *)cm_objc_instancePayload(s);
+    nsidx_data_t *src = (nsidx_data_t *)cm_objc_instancePayload((cm_id)a0);
+    if (dst && src) {
+        for (int i = 0; i < 16; ++i) dst->bits[i] &= ~src->bits[i];
+    }
+    return NULL;
+}
+static cm_id imp_idx_enumBlock(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a1; (void)a2; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    struct { void *isa; int flags; int res; void *invoke; } *blk = (void *)a0;
+    if (!d || !blk || !blk->invoke) return NULL;
+    cm_u8 stop = 0;
+    for (cm_usize i = 0; i < 1024 && !stop; ++i) {
+        if ((d->bits[i >> 6] >> (i & 63u)) & 1ull) {
+            comac_call_sysv_imp(blk->invoke, blk, (const char *)i, (cm_usize)&stop, 0);
+        }
+    }
+    return NULL;
+}
+static cm_id imp_idx_getIndexes(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a3;
+    nsidx_data_t *d = (nsidx_data_t *)cm_objc_instancePayload(s);
+    cm_usize *buf = (cm_usize *)a0;
+    cm_usize max_cnt = a1;
+    struct { cm_usize loc; cm_usize len; } *rp = (void *)a2;
+    if (!d || !buf || max_cnt == 0) return NULL;
+    cm_usize lo = 0, hi = 1024u;
+    if (rp) {
+        lo = rp->loc;
+        hi = (rp->len > 1024u - lo) ? 1024u : (lo + rp->len);
+    }
+    cm_usize wrote = 0;
+    cm_usize next_i = hi;
+    for (cm_usize i = lo; i < hi; ++i) {
+        if ((d->bits[i >> 6] >> (i & 63u)) & 1ull) {
+            if (wrote < max_cnt) {
+                buf[wrote++] = i;
+                next_i = i + 1u;
+            } else {
+                next_i = i;
+                break;
+            }
+        }
+    }
+    if (rp) {
+        if (wrote < max_cnt) { rp->loc = hi; rp->len = 0; }
+        else { rp->loc = next_i; rp->len = (hi > next_i) ? (hi - next_i) : 0; }
+    }
+    return (cm_id)wrote;
+}
+static cm_id imp_cset_isMember(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    return (a0 >= 0x20u && a0 < 0x7Fu) ? (cm_id)1 : (cm_id)0;
+}
+static cm_id imp_cset_hasPlane(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    return (a0 == 0u) ? (cm_id)1 : (cm_id)0;
+}
+static cm_id imp_cset_default(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    return cm_objc_allocInstance("NSCharacterSet", 16);
 }
 
-/* NSOperation / NSBlockOperation */
+/* NSOperation / NSBlockOperation / NSInvocationOperation / NSOperationQueue */
 typedef struct nsop_data {
-    void *blocks[8];
+    void  *blocks[8];
     cm_u32 count;
-    int   finished;
-    int   cancelled;
+    cm_id  target;
+    cm_SEL sel;
+    cm_id  arg;
+    int    finished;
+    int    cancelled;
 } nsop_data_t;
 
 static cm_id imp_op_withBlock(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -292,6 +446,16 @@ static cm_id imp_op_withBlock(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_us
     nsop_data_t *d = (nsop_data_t *)cm_objc_instancePayload(op);
     if (d && a0) d->blocks[d->count++] = (void *)a0;
     return op;
+}
+static cm_id imp_op_initTarget(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)c; (void)a3;
+    nsop_data_t *d = (nsop_data_t *)cm_objc_instancePayload(s);
+    if (d) {
+        d->target = (cm_id)a0;
+        d->sel = (cm_SEL)a1;
+        d->arg = (cm_id)a2;
+    }
+    return s;
 }
 static cm_id imp_op_addBlock(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)c; (void)a1; (void)a2; (void)a3;
@@ -306,6 +470,9 @@ static cm_id imp_op_start(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize 
     for (cm_u32 i = 0; i < d->count; ++i) {
         if (d->blocks[i]) cm_block_invoke_void(d->blocks[i]);
     }
+    if (d->target && d->sel) {
+        cm_objc_msgSend(d->target, d->sel, (cm_usize)d->arg, 0, 0, 0);
+    }
     d->finished = 1;
     return NULL;
 }
@@ -319,6 +486,22 @@ static cm_id imp_op_cancel(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize
     nsop_data_t *d = (nsop_data_t *)cm_objc_instancePayload(s);
     if (d) d->cancelled = 1;
     return NULL;
+}
+static cm_id imp_opq_addOp(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    if (a0) cm_objc_msgSend((cm_id)a0, cm_sel_registerName("start"), 0, 0, 0, 0);
+    return NULL;
+}
+static cm_id imp_opq_addBlock(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a1; (void)a2; (void)a3;
+    if (a0) cm_block_invoke_void((void *)a0);
+    return NULL;
+}
+static cm_id imp_opq_main(cm_id s, cm_SEL c, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)s; (void)c; (void)a0; (void)a1; (void)a2; (void)a3;
+    static cm_id g_main_opq = NULL;
+    if (!g_main_opq) g_main_opq = cm_objc_allocInstance("NSOperationQueue", 16);
+    return g_main_opq;
 }
 
 /* NSLock backed by Win32 CRITICAL_SECTION */
@@ -824,7 +1007,27 @@ static cm_i32 cx_ret_zero(void *a, void *b, void *c, void *d) { (void)a; (void)b
 static cm_i32 cx_ret_neg1(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return -1; }
 static void  *cx_ret_null(void *a, void *b, void *c, void *d) { (void)a; (void)b; (void)c; (void)d; return NULL; }
 static double cx_ret_zero_d(cm_u32 a, cm_u32 b) { (void)a; (void)b; return 0.0; }
-static cm_usize cx_cf_enc_to_ns(cm_u32 enc) { (void)enc; return 4u; /* NSUTF8StringEncoding */ }
+static cm_usize cx_cf_enc_to_ns(cm_u32 enc) {
+    switch (enc) {
+    case 0x0600u:     return 1u;  /* kCFStringEncodingASCII -> NSASCIIStringEncoding */
+    case 0x0B01u:     return 2u;  /* kCFStringEncodingNextStepLatin -> NSNEXTSTEPStringEncoding */
+    case 0x0920u:     return 3u;  /* kCFStringEncodingEUC_JP -> NSJapaneseEUCStringEncoding */
+    case 0x08000100u: return 4u;  /* kCFStringEncodingUTF8 -> NSUTF8StringEncoding */
+    case 0x0201u:     return 5u;  /* kCFStringEncodingISOLatin1 -> NSISOLatin1StringEncoding */
+    case 0x0006u:     return 6u;  /* kCFStringEncodingMacSymbol -> NSSymbolStringEncoding */
+    case 0x0A01u:     return 8u;  /* kCFStringEncodingDOSJapanese -> NSShiftJISStringEncoding */
+    case 0x0202u:     return 9u;  /* kCFStringEncodingISOLatin2 -> NSISOLatin2StringEncoding */
+    case 0x0100u:     return 10u; /* kCFStringEncodingUTF16 -> NSUTF16StringEncoding */
+    case 0x0502u:     return 11u; /* kCFStringEncodingWindowsCyrillic -> NSWindowsCP1251StringEncoding */
+    case 0x0500u:     return 12u; /* kCFStringEncodingWindowsLatin1 -> NSWindowsCP1252StringEncoding */
+    case 0x0503u:     return 13u; /* kCFStringEncodingWindowsGreek -> NSWindowsCP1253StringEncoding */
+    case 0x0504u:     return 14u; /* kCFStringEncodingWindowsLatin5 -> NSWindowsCP1254StringEncoding */
+    case 0x0501u:     return 15u; /* kCFStringEncodingWindowsLatin2 -> NSWindowsCP1250StringEncoding */
+    case 0x0820u:     return 21u; /* kCFStringEncodingISO_2022_JP -> NSISO2022JPStringEncoding */
+    case 0x0000u:     return 30u; /* kCFStringEncodingMacRoman -> NSMacOSRomanStringEncoding */
+    default:          return (cm_usize)(0x80000000u | (enc & 0x7FFFFFFFu));
+    }
+}
 
 /* Constant string storage (pointer-to-CFString/NSString compatible globals) */
 static const char *g_ax_str_consts[] = {
@@ -1385,19 +1588,54 @@ void cocoa_extended_register_objc_classes(void) {
 
     cm_objc_registerMethod("NSIndexSet", "indexSet", imp_idx_new);
     cm_objc_registerMethod("NSIndexSet", "indexSetWithIndex:", imp_idx_withIdx);
+    cm_objc_registerMethod("NSIndexSet", "indexSetWithIndexesInRange:", imp_idx_withRange);
     cm_objc_registerMethod("NSMutableIndexSet", "indexSet", imp_idx_new);
     cm_objc_registerMethod("NSMutableIndexSet", "addIndex:", imp_idx_add);
+    cm_objc_registerMethod("NSMutableIndexSet", "addIndexesInRange:", imp_idx_addRange);
     cm_objc_registerMethod("NSMutableIndexSet", "removeIndex:", imp_idx_remove);
+    cm_objc_registerMethod("NSMutableIndexSet", "removeIndexesInRange:", imp_idx_removeRange);
+    cm_objc_registerMethod("NSMutableIndexSet", "removeAllIndexes", imp_idx_removeAll);
     cm_objc_registerMethod("NSIndexSet", "containsIndex:", imp_idx_contains);
     cm_objc_registerMethod("NSIndexSet", "count", imp_idx_count);
     cm_objc_registerMethod("NSIndexSet", "firstIndex", imp_idx_first);
+    cm_objc_registerMethod("NSIndexSet", "lastIndex", imp_idx_last);
+    cm_objc_registerMethod("NSIndexSet", "indexGreaterThanIndex:", imp_idx_gt);
+    cm_objc_registerMethod("NSIndexSet", "indexGreaterThanOrEqualToIndex:", imp_idx_ge);
+    cm_objc_registerMethod("NSIndexSet", "indexLessThanIndex:", imp_idx_lt);
+    cm_objc_registerMethod("NSIndexSet", "copy", imp_idx_copy);
+    cm_objc_registerMethod("NSIndexSet", "copyWithZone:", imp_idx_copy);
+    cm_objc_registerMethod("NSIndexSet", "mutableCopy", imp_idx_copy);
+    cm_objc_registerMethod("NSIndexSet", "mutableCopyWithZone:", imp_idx_copy);
+    cm_objc_registerMethod("NSIndexSet", "enumerateIndexesUsingBlock:", imp_idx_enumBlock);
+    cm_objc_registerMethod("NSIndexSet", "getIndexes:maxCount:inIndexRange:", imp_idx_getIndexes);
+    cm_objc_registerMethod("NSMutableIndexSet", "addIndexes:", imp_idx_addIndexes);
+    cm_objc_registerMethod("NSMutableIndexSet", "removeIndexes:", imp_idx_removeIndexes);
 
+    cm_objc_registerMethod("NSCharacterSet", "characterIsMember:", imp_cset_isMember);
+    cm_objc_registerMethod("NSCharacterSet", "longCharacterIsMember:", imp_cset_isMember);
+    cm_objc_registerMethod("NSCharacterSet", "hasMemberInPlane:", imp_cset_hasPlane);
+    cm_objc_registerMethod("NSCharacterSet", "alphanumericCharacterSet", imp_cset_default);
+    cm_objc_registerMethod("NSCharacterSet", "whitespaceCharacterSet", imp_cset_default);
+    cm_objc_registerMethod("NSCharacterSet", "whitespaceAndNewlineCharacterSet", imp_cset_default);
+    cm_objc_registerMethod("NSCharacterSet", "controlCharacterSet", imp_cset_default);
+
+    cm_objc_registerSubclass("NSInvocationOperation", "NSOperation");
+    cm_objc_registerSubclass("NSOperationQueue", "NSObject");
     cm_objc_registerMethod("NSBlockOperation", "blockOperationWithBlock:", imp_op_withBlock);
     cm_objc_registerMethod("NSBlockOperation", "addExecutionBlock:", imp_op_addBlock);
+    cm_objc_registerMethod("NSInvocationOperation", "initWithTarget:selector:object:", imp_op_initTarget);
     cm_objc_registerMethod("NSOperation", "start", imp_op_start);
+    cm_objc_registerMethod("NSOperation", "main", imp_op_start);
     cm_objc_registerMethod("NSOperation", "isFinished", imp_op_isFinished);
     cm_objc_registerMethod("NSOperation", "cancel", imp_op_cancel);
     cm_objc_registerMethod("NSOperation", "waitUntilFinished", imp_cx_noop);
+    cm_objc_registerMethod("NSOperationQueue", "addOperation:", imp_opq_addOp);
+    cm_objc_registerMethod("NSOperationQueue", "addOperationWithBlock:", imp_opq_addBlock);
+    cm_objc_registerMethod("NSOperationQueue", "setMaxConcurrentOperationCount:", imp_cx_noop);
+    cm_objc_registerMethod("NSOperationQueue", "cancelAllOperations", imp_cx_noop);
+    cm_objc_registerMethod("NSOperationQueue", "waitUntilAllOperationsAreFinished", imp_cx_noop);
+    cm_objc_registerMethod("NSOperationQueue", "mainQueue", imp_opq_main);
+    cm_objc_registerMethod("NSOperationQueue", "currentQueue", imp_opq_main);
 
     cm_objc_registerMethod("NSLock", "alloc", imp_lock_alloc);
     cm_objc_registerMethod("NSLock", "lock", imp_lock_lock);

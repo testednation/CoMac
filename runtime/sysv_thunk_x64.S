@@ -13,6 +13,8 @@ g_comac_exit_rbp: .quad 0
 .def comac_enter_macho_main; .scl 2; .type 32; .endef
 .globl comac_call_sysv_imp3
 .def comac_call_sysv_imp3; .scl 2; .type 32; .endef
+.globl comac_call_sysv_imp_extra
+.def comac_call_sysv_imp_extra; .scl 2; .type 32; .endef
 .globl comac_call_sysv_imp_rect
 .def comac_call_sysv_imp_rect; .scl 2; .type 32; .endef
 .globl comac_unwind_exit
@@ -141,6 +143,100 @@ comac_call_sysv_imp3:
     pop  rbp
     ret
 
+/* void *comac_call_sysv_imp_extra(void *imp, void *self, const char *sel,
+ *                                 uint64_t a0, uint64_t a1, uint64_t a2, objc_call_extra_t *extra) */
+comac_call_sysv_imp_extra:
+    push rbp
+    mov  rbp, rsp
+    push rbx
+    push rdi
+    push rsi
+    push r12
+    push r13
+    push r14
+    push r15
+
+    sub  rsp, 232
+
+    movdqa [rsp + 64],  xmm6
+    movdqa [rsp + 80],  xmm7
+    movdqa [rsp + 96],  xmm8
+    movdqa [rsp + 112], xmm9
+    movdqa [rsp + 128], xmm10
+    movdqa [rsp + 144], xmm11
+    movdqa [rsp + 160], xmm12
+    movdqa [rsp + 176], xmm13
+    movdqa [rsp + 192], xmm14
+    movdqa [rsp + 208], xmm15
+
+    mov  rax, rcx
+    mov  rdi, rdx
+    mov  rsi, r8
+    mov  rdx, r9
+    mov  rcx, [rbp + 48]
+    mov  r8,  [rbp + 56]
+    mov  r12, [rbp + 64]
+    xor  r9d, r9d
+
+    test r12, r12
+    jz   .Limp_extra_call
+    movsd xmm0, [r12 + 0]
+    movsd xmm1, [r12 + 8]
+    movsd xmm2, [r12 + 16]
+    movsd xmm3, [r12 + 24]
+    mov   r9,   [r12 + 64]
+    mov   r10,  [r12 + 32]
+    test  r10,  r10
+    jz    .Limp_extra_call
+    mov   r11, [r10 + 0]
+    mov   [rsp + 0], r11
+    mov   r11, [r10 + 8]
+    mov   [rsp + 8], r11
+    mov   r11, [r10 + 16]
+    mov   [rsp + 16], r11
+    mov   r11, [r10 + 24]
+    mov   [rsp + 24], r11
+    mov   r11, [r10 + 32]
+    mov   [rsp + 32], r11
+    mov   r11, [r10 + 40]
+    mov   [rsp + 40], r11
+    mov   r11, [r10 + 48]
+    mov   [rsp + 48], r11
+    mov   r11, [r10 + 56]
+    mov   [rsp + 56], r11
+
+.Limp_extra_call:
+    call rax
+
+    test  r12, r12
+    jz    .Limp_extra_done
+    movsd [r12 + 40], xmm0
+    movsd [r12 + 48], xmm1
+    mov   [r12 + 56], rdx
+
+.Limp_extra_done:
+    movdqa xmm6,  [rsp + 64]
+    movdqa xmm7,  [rsp + 80]
+    movdqa xmm8,  [rsp + 96]
+    movdqa xmm9,  [rsp + 112]
+    movdqa xmm10, [rsp + 128]
+    movdqa xmm11, [rsp + 144]
+    movdqa xmm12, [rsp + 160]
+    movdqa xmm13, [rsp + 176]
+    movdqa xmm14, [rsp + 192]
+    movdqa xmm15, [rsp + 208]
+
+    add  rsp, 232
+    pop  r15
+    pop  r14
+    pop  r13
+    pop  r12
+    pop  rsi
+    pop  rdi
+    pop  rbx
+    pop  rbp
+    ret
+
 /* void *comac_call_sysv_imp_rect(void *imp, void *self, const char *sel, const double rect[4]) */
 comac_call_sysv_imp_rect:
     push rbp
@@ -208,3 +304,48 @@ comac_unwind_exit:
     mov  rsp, [rip + g_comac_exit_rsp]
     mov  rbp, [rip + g_comac_exit_rbp]
     jmp  .Lcomac_exit_epilog_x64
+
+.globl comac_sysv_ceill
+.def comac_sysv_ceill; .scl 2; .type 32; .endef
+comac_sysv_ceill:
+    sub  rsp, 16
+    fld  tbyte ptr [rsp + 24]
+    fnstcw word ptr [rsp + 0]
+    movzx eax, word ptr [rsp + 0]
+    and  eax, 0xF3FF
+    or   eax, 0x0800
+    mov  word ptr [rsp + 4], ax
+    fldcw word ptr [rsp + 4]
+    frndint
+    fldcw word ptr [rsp + 0]
+    add  rsp, 16
+    ret
+
+.globl comac_sysv_floorl
+.def comac_sysv_floorl; .scl 2; .type 32; .endef
+comac_sysv_floorl:
+    sub  rsp, 16
+    fld  tbyte ptr [rsp + 24]
+    fnstcw word ptr [rsp + 0]
+    movzx eax, word ptr [rsp + 0]
+    and  eax, 0xF3FF
+    or   eax, 0x0400
+    mov  word ptr [rsp + 4], ax
+    fldcw word ptr [rsp + 4]
+    frndint
+    fldcw word ptr [rsp + 0]
+    add  rsp, 16
+    ret
+
+.globl comac_sysv_fmodl
+.def comac_sysv_fmodl; .scl 2; .type 32; .endef
+comac_sysv_fmodl:
+    fld  tbyte ptr [rsp + 24]
+    fld  tbyte ptr [rsp + 8]
+.Lfmodl_loop_x64:
+    fprem
+    fnstsw ax
+    test ax, 0x0400
+    jnz  .Lfmodl_loop_x64
+    fstp st(1)
+    ret

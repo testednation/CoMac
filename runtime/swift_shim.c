@@ -1189,8 +1189,73 @@ static const swift_export_t g_swift_exports[] = {
     { "_comac_swift_print_utf8",                                                 (void *)cm_swift_print_utf8, 0 },
 };
 
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+static void sw_out_init_builtin(swift_string_val_t *out, const char *start, cm_isize byte_size, cm_u8 is_ascii) {
+    if (out) *out = cm_swift_string_init_builtin(start, byte_size, is_ascii);
+}
+static void sw_out_uncond_bridge(swift_string_val_t *out, cm_id ns_str, cm_usize a1, cm_usize a2) {
+    (void)a1; (void)a2;
+    if (out) *out = cm_swift_string_uncond_bridge_from_objc(ns_str);
+}
+static void sw_out_lowercased(swift_string_val_t *out, cm_u64 w0, cm_u64 w1, cm_usize a2) {
+    (void)a2;
+    if (out) *out = cm_swift_string_lowercased(w0, w1);
+}
+
+static cm_u8 *g_sw_str_stubs = NULL;
+static void emit_sysv_ret16_stub(cm_u8 *p, void *win64_out_fn) {
+    /* SysV (rdi, rsi, rdx) -> Win64 (rcx=&out[16], rdx=rdi, r8=rsi, r9=rdx); return out in rax:rdx */
+    static const cm_u8 tmpl[] = {
+        0x48, 0x83, 0xEC, 0x48,             /* sub rsp, 0x48 (16-byte aligned) */
+        0x49, 0x89, 0xD1,                   /* mov r9, rdx */
+        0x49, 0x89, 0xF0,                   /* mov r8, rsi */
+        0x48, 0x89, 0xFA,                   /* mov rdx, rdi */
+        0x48, 0x8D, 0x4C, 0x24, 0x28,       /* lea rcx, [rsp+0x28] */
+        0x48, 0xB8, 0,0,0,0,0,0,0,0,        /* movabs rax, win64_out_fn (+20) */
+        0xFF, 0xD0,                         /* call rax */
+        0x48, 0x8B, 0x44, 0x24, 0x28,       /* mov rax, [rsp+0x28] */
+        0x48, 0x8B, 0x54, 0x24, 0x30,       /* mov rdx, [rsp+0x30] */
+        0x48, 0x83, 0xC4, 0x48,             /* add rsp, 0x48 */
+        0xC3                                /* ret */
+    };
+    cm_u64 addr = (cm_u64)(cm_usize)win64_out_fn;
+    memcpy(p, tmpl, sizeof(tmpl));
+    memcpy(p + 20, &addr, 8);
+}
+
+static void *swift_get_sysv_ret16_stub(const char *sym_name) {
+    if (!g_sw_str_stubs) {
+        g_sw_str_stubs = (cm_u8 *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (g_sw_str_stubs) {
+            emit_sysv_ret16_stub(g_sw_str_stubs + 0,   (void *)sw_out_init_builtin);
+            emit_sysv_ret16_stub(g_sw_str_stubs + 64,  (void *)sw_out_uncond_bridge);
+            emit_sysv_ret16_stub(g_sw_str_stubs + 128, (void *)sw_out_lowercased);
+        }
+    }
+    if (!g_sw_str_stubs) return NULL;
+    if (strcmp(sym_name, "_$sSS21_builtinStringLiteral17utf8CodeUnitCount7isASCIISSBp_BwBi1_tcfC") == 0)
+        return (void *)(g_sw_str_stubs + 0);
+    if (strcmp(sym_name, "_$sSS10FoundationE36_unconditionallyBridgeFromObjectiveCySSSo8NSStringCSgFZ") == 0 ||
+        strcmp(sym_name, "_$sSS10FoundationEySSSo8NSStringCcfC") == 0)
+        return (void *)(g_sw_str_stubs + 64);
+    if (strcmp(sym_name, "_$sSS10lowercasedSSyF") == 0)
+        return (void *)(g_sw_str_stubs + 128);
+    return NULL;
+}
+#endif
+
 void *swift_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name) {
     if (!sym_name) return NULL;
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    {
+        void *stub = swift_get_sysv_ret16_stub(sym_name);
+        if (stub) {
+            if (out_is_data) *out_is_data = 1; /* raw SysV x64 code: bind directly */
+            if (out_name)    *out_name    = sym_name;
+            return stub;
+        }
+    }
+#endif
     for (cm_usize i = 0; i < CM_ARRAY_LEN(g_swift_exports); ++i) {
         if (strcmp(g_swift_exports[i].name, sym_name) == 0) {
             if (out_is_data) *out_is_data = g_swift_exports[i].is_data;

@@ -34,9 +34,12 @@
 typedef struct objc_class_rec {
     char        name[64];
     cm_i32      super_idx;
-    void       *guest_class_ptr;      /* Original _OBJC_CLASS_$_* in Mach-O __objc_data */
-    cm_u32      guest_instance_size;  /* Guest instance size (including isa at offset 0) */
-    const char *image_path;           /* Defining Mach-O exec_path (for NSBundle bundleForClass:) */
+    void                 *guest_class_ptr;      /* Original _OBJC_CLASS_$_* in Mach-O __objc_data */
+    void                 *guest_metaclass_ptr;  /* Original _OBJC_METACLASS_$_* (class->isa) */
+    const coxnu_image_t  *guest_img;            /* Defining Mach-O image for ivar/metadata inspection */
+    cm_u32                guest_instance_size;  /* Guest instance size (including isa at offset 0) */
+    cm_u8                 guest_ivars_slid;     /* Non-fragile ABI ivar sliding already reconciled */
+    const char           *image_path;           /* Defining Mach-O exec_path (for NSBundle bundleForClass:) */
 } objc_class_rec_t;
 
 typedef struct objc_method_rec {
@@ -152,7 +155,8 @@ static void objc_gcls_ht_insert(const void *ptr, cm_i32 idx) {
     if (!g_ht_ready || !ptr) return;
     cm_u32 slot = objc_ptr_hash(ptr) & (OBJC_CLS_HT_SIZE - 1u);
     for (cm_u32 p = 0; p < OBJC_CLS_HT_SIZE; ++p) {
-        if (g_gcls_ht[slot] < 0 || g_classes[g_gcls_ht[slot]].guest_class_ptr == ptr) {
+        if (g_gcls_ht[slot] < 0 || g_classes[g_gcls_ht[slot]].guest_class_ptr == ptr ||
+            g_classes[g_gcls_ht[slot]].guest_metaclass_ptr == ptr) {
             g_gcls_ht[slot] = idx;
             return;
         }
@@ -171,7 +175,7 @@ static const objc_class_rec_t *find_by_guest_class_ptr(const void *ptr) {
     for (cm_u32 p = 0; p < OBJC_CLS_HT_SIZE; ++p) {
         cm_i32 idx = g_gcls_ht[slot];
         if (idx < 0) return NULL;
-        if (g_classes[idx].guest_class_ptr == ptr) return &g_classes[idx];
+        if (g_classes[idx].guest_class_ptr == ptr || g_classes[idx].guest_metaclass_ptr == ptr) return &g_classes[idx];
         slot = (slot + 1u) & (OBJC_CLS_HT_SIZE - 1u);
     }
     return NULL;
@@ -246,6 +250,9 @@ static const objc_method_rec_t *lookup_method_rec(cm_i32 cls_idx, cm_SEL sel) {
     return r ? r : lookup_method_rec_scoped(cls_idx, sel, 1);
 }
 
+static void *g_cur_sret_buf = NULL;
+void *cm_objc_get_sret_buf(void) { return g_cur_sret_buf; }
+
 const void *cm_objc_get_stack_args(void) {
     if (g_cur_extra) return g_cur_extra->stack_args;
     return g_cur_stack_args;
@@ -258,6 +265,13 @@ double cm_objc_get_fp_arg(cm_u32 index) {
 
 void cm_objc_set_return_double(double val) {
     if (g_cur_extra) g_cur_extra->ret_fp = val;
+}
+
+void cm_objc_set_return_double2(double v0, double v1) {
+    if (g_cur_extra) {
+        g_cur_extra->ret_fp = v0;
+        g_cur_extra->ret_fp1 = v1;
+    }
 }
 
 void *cm_objc_instancePayload(cm_id obj) {
@@ -318,6 +332,8 @@ int cm_objc_hasGuestMethod(cm_id obj, const char *sel_name) {
     return (rec && rec->is_guest_imp) ? 1 : 0;
 }
 
+static int g_in_draw_rect = 0;
+
 void cm_objc_sendRect(cm_id obj, const char *sel_name, const double rect[4]) {
     if (!obj || !sel_name || !rect) return;
     const objc_class_rec_t *cls = is_instance_ptr(obj) ? ((const objc_object_hdr_t *)obj)->isa : NULL;
@@ -325,6 +341,15 @@ void cm_objc_sendRect(cm_id obj, const char *sel_name, const double rect[4]) {
     cm_SEL sel = cm_sel_registerName(sel_name);
     const objc_method_rec_t *rec = lookup_method_rec((cm_i32)(cls - &g_classes[0]), sel);
     if (!rec || !rec->imp) return;
+    int was_draw = g_in_draw_rect;
+    if (strcmp(sel_name, "drawRect:") == 0) {
+        g_in_draw_rect = 1;
+        const char *tv = getenv("COMAC_OBJC_TRACE");
+        if (tv && atoi(tv) == 9) {
+            fprintf(stderr, "=== ENTER -[%s drawRect:(%.1f,%.1f,%.1f,%.1f)] ===\n",
+                    cls->name, rect[0], rect[1], rect[2], rect[3]);
+        }
+    }
     if (rec->is_guest_imp) {
         if (rec->is_arm64_imp) {
             coxnu_arm64_call_fn(g_coxnu, rec->guest_img, (void *)rec->imp,
@@ -336,14 +361,28 @@ void cm_objc_sendRect(cm_id obj, const char *sel_name, const double rect[4]) {
     } else {
         cm_objc_msgSend_ex(obj, sel, 0, 0, 0, rect);
     }
+    g_in_draw_rect = was_draw;
 }
 
 /* Built-in NSObject IMPs */
+static cm_id imp_nsobject_allocWithZone(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    const objc_class_rec_t *cls = is_class_ptr(self) ? (const objc_class_rec_t *)self
+                                                     : find_by_guest_class_ptr(self);
+    if (!cls) return NULL;
+    return cm_objc_allocInstance(cls->name, 1024u);
+}
+
 static cm_id imp_nsobject_alloc(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
     const objc_class_rec_t *cls = is_class_ptr(self) ? (const objc_class_rec_t *)self
                                                      : find_by_guest_class_ptr(self);
     if (!cls) return NULL;
+    cm_i32 idx = (cm_i32)(cls - &g_classes[0]);
+    const objc_method_rec_t *awz = lookup_method_rec_scoped(idx, "allocWithZone:", 1);
+    if (awz && awz->is_guest_imp) {
+        return cm_objc_msgSend((cm_id)cls, cm_sel_registerName("allocWithZone:"), 0, 0, 0, 0);
+    }
     return cm_objc_allocInstance(cls->name, 1024u);
 }
 
@@ -440,6 +479,62 @@ static cm_id imp_nsstring_length(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize 
     return pl ? (cm_id)pl->len : (cm_id)0;
 }
 
+static cm_id imp_nsmutstr_new(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return cm_objc_allocInstance("NSMutableString", 4096u);
+}
+
+static cm_id imp_nsmutstr_withString(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    const char *s = a0 ? cm_objc_stringUTF8((cm_id)a0) : "";
+    if (!s) s = "";
+    cm_usize len = strlen(s);
+    cm_usize psz = (len + 64u > 4096u) ? (sizeof(ns_string_payload_t) + len + 64u) : 4096u;
+    cm_id obj = cm_objc_allocInstance("NSMutableString", psz);
+    ns_string_payload_t *pl = (ns_string_payload_t *)cm_objc_instancePayload(obj);
+    if (pl) {
+        pl->len = len;
+        memcpy(pl->utf8, s, len + 1);
+    }
+    return obj;
+}
+
+static cm_id imp_nsmutstr_appendString(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    if (!is_instance_ptr(self) || !a0) return NULL;
+    const objc_prehdr_t *pre = obj_prehdr(self);
+    ns_string_payload_t *pl = (ns_string_payload_t *)cm_objc_instancePayload(self);
+    const char *add = cm_objc_stringUTF8((cm_id)a0);
+    if (!pre || !pl || !add || !add[0]) return NULL;
+    cm_usize cap = (pre->s.payload_size > sizeof(ns_string_payload_t))
+                       ? (pre->s.payload_size - sizeof(ns_string_payload_t)) : 0u;
+    cm_usize alen = strlen(add);
+    if (pl->len + alen > cap) {
+        alen = (cap > pl->len) ? (cap - pl->len) : 0u;
+    }
+    if (alen > 0) {
+        memcpy(pl->utf8 + pl->len, add, alen);
+        pl->len += alen;
+        pl->utf8[pl->len] = '\0';
+    }
+    return NULL;
+}
+
+static cm_id imp_nsmutstr_setString(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    if (!is_instance_ptr(self)) return NULL;
+    ns_string_payload_t *pl = (ns_string_payload_t *)cm_objc_instancePayload(self);
+    if (pl) { pl->len = 0; pl->utf8[0] = '\0'; }
+    if (a0) imp_nsmutstr_appendString(self, _cmd, a0, 0, 0, 0);
+    return NULL;
+}
+
+static cm_id imp_nsobject_performMain(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    if (self && a0) return cm_objc_msgSend(self, (cm_SEL)a0, a1, 0, 0, 0);
+    return NULL;
+}
+
 void objc_runtime_init(void) {
     g_class_count = 0;
     g_method_count = 0;
@@ -504,7 +599,7 @@ void objc_runtime_init(void) {
     cm_objc_registerSubclass("NSMenuItem", "NSObject");
 
     cm_objc_registerMethod("NSObject", "alloc", imp_nsobject_alloc);
-    cm_objc_registerMethod("NSObject", "allocWithZone:", imp_nsobject_alloc);
+    cm_objc_registerMethod("NSObject", "allocWithZone:", imp_nsobject_allocWithZone);
     cm_objc_registerMethod("NSObject", "new", imp_nsobject_new);
     cm_objc_registerMethod("NSObject", "init", imp_nsobject_init);
     cm_objc_registerMethod("NSObject", "retain", imp_nsobject_retain);
@@ -519,10 +614,18 @@ void objc_runtime_init(void) {
     cm_objc_registerMethod("NSObject", "isEqual:", imp_nsobject_isEqual);
     cm_objc_registerMethod("NSObject", "isKindOfClass:", imp_nsobject_isKindOfClass);
     cm_objc_registerMethod("NSObject", "respondsToSelector:", imp_nsobject_respondsToSelector);
+    cm_objc_registerMethod("NSObject", "performSelectorOnMainThread:withObject:waitUntilDone:", imp_nsobject_performMain);
+    cm_objc_registerMethod("NSObject", "performSelectorOnMainThread:withObject:waitUntilDone:modes:", imp_nsobject_performMain);
 
     cm_objc_registerMethod("NSString", "stringWithUTF8String:", imp_nsstring_withUTF8);
     cm_objc_registerMethod("NSString", "UTF8String", imp_nsstring_utf8);
     cm_objc_registerMethod("NSString", "length", imp_nsstring_length);
+    cm_objc_registerMethod("NSMutableString", "string", imp_nsmutstr_new);
+    cm_objc_registerMethod("NSMutableString", "stringWithCapacity:", imp_nsmutstr_new);
+    cm_objc_registerMethod("NSMutableString", "stringWithString:", imp_nsmutstr_withString);
+    cm_objc_registerMethod("NSMutableString", "initWithCapacity:", imp_nsobject_init);
+    cm_objc_registerMethod("NSMutableString", "appendString:", imp_nsmutstr_appendString);
+    cm_objc_registerMethod("NSMutableString", "setString:", imp_nsmutstr_setString);
 }
 
 cm_SEL cm_sel_registerName(const char *name) {
@@ -848,15 +951,19 @@ void objc_register_macho_image(coxnu_image_t *img) {
 
             cm_i32 idx = cm_objc_registerSubclass(cname, "NSObject");
             if (idx >= 0) {
+                cm_u64 meta_va = slide_if_unrebased(img, mc->isa);
                 g_classes[idx].guest_class_ptr = (void *)(cm_usize)cva;
+                g_classes[idx].guest_metaclass_ptr = (void *)(cm_usize)meta_va;
+                g_classes[idx].guest_img = img;
                 g_classes[idx].guest_instance_size = ro->instanceSize;
                 g_classes[idx].image_path = img->exec_path[0] ? img->exec_path : NULL;
                 objc_gcls_ht_insert((const void *)(cm_usize)cva, idx);
+                if (meta_va && meta_va != cva) objc_gcls_ht_insert((const void *)(cm_usize)meta_va, idx);
                 img->objc_classes_loaded++;
             }
         }
 
-        /* Pass B: Resolve superclasses, slide ivar offsets safely, and register instance + class methods */
+        /* Pass B1: Wire superclasses first (so multi-level hierarchies resolve before ivar sliding) */
         for (cm_usize i = 0; i < cnt; ++i) {
             cm_u64 cva = slide_if_unrebased(img, cls_slots[i]);
             if (!ptr_in_image(img, cva, sizeof(objc2_class64_t))) continue;
@@ -865,7 +972,6 @@ void objc_register_macho_image(coxnu_image_t *img) {
             if (!crec) continue;
             cm_u32 cidx = (cm_u32)(crec - &g_classes[0]);
 
-            /* Wire superclass (external built-in class OR another guest class) */
             cm_u64 sva = slide_if_unrebased(img, mc->superclass);
             if (sva) {
                 const objc_class_rec_t *sc = NULL;
@@ -873,30 +979,77 @@ void objc_register_macho_image(coxnu_image_t *img) {
                 else sc = find_by_guest_class_ptr((const void *)(cm_usize)sva);
                 if (sc) g_classes[cidx].super_idx = (cm_i32)(sc - &g_classes[0]);
             }
+        }
+
+        /* Pass B2: Reconcile non-fragile ivar offsets (superclass before subclass) & register methods */
+        for (cm_usize pass_depth = 0; pass_depth < 16; ++pass_depth) {
+            int progressed = 0;
+            for (cm_usize i = 0; i < cnt; ++i) {
+                cm_u64 cva = slide_if_unrebased(img, cls_slots[i]);
+                if (!ptr_in_image(img, cva, sizeof(objc2_class64_t))) continue;
+                const objc_class_rec_t *crec = find_by_guest_class_ptr((const void *)(cm_usize)cva);
+                if (!crec) continue;
+                cm_u32 cidx = (cm_u32)(crec - &g_classes[0]);
+                if (g_classes[cidx].guest_ivars_slid) continue;
+                cm_i32 sidx = g_classes[cidx].super_idx;
+                if (sidx >= 0 && (cm_u32)sidx < g_class_count && g_classes[sidx].guest_class_ptr &&
+                    !g_classes[sidx].guest_ivars_slid && pass_depth < 15) {
+                    continue;
+                }
+                g_classes[cidx].guest_ivars_slid = 1;
+                progressed = 1;
+
+                cm_u32 super_size = (cm_u32)sizeof(void *);
+                if (sidx >= 0 && (cm_u32)sidx < g_class_count && g_classes[sidx].guest_instance_size > super_size) {
+                    super_size = g_classes[sidx].guest_instance_size;
+                }
+                const objc2_class64_t *mc = (const objc2_class64_t *)(cm_usize)cva;
+                cm_u64 rova = slide_if_unrebased(img, mc->data & ~7ull);
+                if (ptr_in_image(img, rova, sizeof(objc2_class_ro64_t))) {
+                    const objc2_class_ro64_t *ro = (const objc2_class_ro64_t *)(cm_usize)rova;
+                    cm_u32 start = ro->instanceStart;
+                    cm_u32 size  = ro->instanceSize;
+                    if (start < super_size) {
+                        cm_u32 diff = super_size - start;
+                        /* Preserve relative alignment of all ivars (up to 16-byte alignment for long double/SIMD) */
+                        cm_u32 slide = (start < (cm_u32)sizeof(void *))
+                                           ? (cm_u32)sizeof(void *)
+                                           : ((diff + 15u) & ~15u);
+                        cm_u64 ivl_va = slide_if_unrebased(img, ro->ivars);
+                        if (ptr_in_image(img, ivl_va, sizeof(objc2_ivar_list_hdr_t))) {
+                            const objc2_ivar_list_hdr_t *ivl = (const objc2_ivar_list_hdr_t *)(cm_usize)ivl_va;
+                            if (ivl->entsize >= sizeof(objc2_ivar64_t) && ivl->count <= 512) {
+                                const cm_u8 *ie = (const cm_u8 *)(ivl + 1);
+                                for (cm_u32 k = 0; k < ivl->count; ++k) {
+                                    const objc2_ivar64_t *iv = (const objc2_ivar64_t *)(ie + (cm_usize)k * ivl->entsize);
+                                    cm_u64 op = slide_if_unrebased(img, iv->offset_ptr);
+                                    if (ptr_in_image(img, op, 4)) {
+                                        *(cm_u32 *)(cm_usize)op += slide;
+                                    }
+                                }
+                            }
+                        }
+                        size += slide;
+                    }
+                    if (size < super_size) size = super_size;
+                    g_classes[cidx].guest_instance_size = size;
+                }
+            }
+            if (!progressed) break;
+        }
+
+        /* Pass B3: Register instance + metaclass methods */
+        for (cm_usize i = 0; i < cnt; ++i) {
+            cm_u64 cva = slide_if_unrebased(img, cls_slots[i]);
+            if (!ptr_in_image(img, cva, sizeof(objc2_class64_t))) continue;
+            const objc2_class64_t *mc = (const objc2_class64_t *)(cm_usize)cva;
+            const objc_class_rec_t *crec = find_by_guest_class_ptr((const void *)(cm_usize)cva);
+            if (!crec) continue;
+            cm_u32 cidx = (cm_u32)(crec - &g_classes[0]);
 
             cm_u64 rova = slide_if_unrebased(img, mc->data & ~7ull);
             if (ptr_in_image(img, rova, sizeof(objc2_class_ro64_t))) {
                 const objc2_class_ro64_t *ro = (const objc2_class_ro64_t *)(cm_usize)rova;
-
-                /* Apple ABI: isa is at offset 0, guest ivars start at offset 8 (x64) / 4 (x86).
-                 * Only slide if a minimal stub header omitted `Class isa` (instanceStart < ptr size). */
-                if (ro->instanceStart < (cm_u32)sizeof(void *)) {
-                    cm_u64 ivl_va = slide_if_unrebased(img, ro->ivars);
-                    if (ptr_in_image(img, ivl_va, sizeof(objc2_ivar_list_hdr_t))) {
-                        const objc2_ivar_list_hdr_t *ivl = (const objc2_ivar_list_hdr_t *)(cm_usize)ivl_va;
-                        if (ivl->entsize >= sizeof(objc2_ivar64_t) && ivl->count <= 512) {
-                            const cm_u8 *ie = (const cm_u8 *)(ivl + 1);
-                            for (cm_u32 k = 0; k < ivl->count; ++k) {
-                                const objc2_ivar64_t *iv = (const objc2_ivar64_t *)(ie + (cm_usize)k * ivl->entsize);
-                                cm_u64 op = slide_if_unrebased(img, iv->offset_ptr);
-                                if (ptr_in_image(img, op, 4)) {
-                                    *(cm_u32 *)(cm_usize)op += (cm_u32)sizeof(void *);
-                                }
-                            }
-                        }
-                    }
-                }
-
                 /* Instance methods (scope = 1) */
                 if (ro->baseMethods) register_objc2_method_list(img, cidx, ro->baseMethods, 1u);
             }
@@ -948,6 +1101,57 @@ void objc_register_macho_image(coxnu_image_t *img) {
     }
 
     /* 5. Queue +load methods from __objc_nlclslist (note: run right before main in coxnu_exec_image) */
+}
+
+int cm_objc_setIvarByName(cm_id obj, const char *ivar_name, cm_id val) {
+    if (!obj || !ivar_name || !ivar_name[0] || !is_instance_ptr(obj)) return 0;
+    const objc_class_rec_t *walk = ((const objc_object_hdr_t *)obj)->isa;
+    cm_u32 max_sz = OBJC_GUEST_IVAR_MIN;
+    const objc_class_rec_t *szw = walk;
+    while (szw) {
+        if (szw->guest_instance_size > max_sz) max_sz = szw->guest_instance_size;
+        szw = (szw->super_idx >= 0 && (cm_u32)szw->super_idx < g_class_count)
+                  ? &g_classes[szw->super_idx] : NULL;
+    }
+    char under_name[140];
+    snprintf(under_name, sizeof(under_name), "_%s", ivar_name);
+
+    while (walk) {
+        const coxnu_image_t *img = walk->guest_img;
+        if (img && walk->guest_class_ptr && ptr_in_image(img, (cm_u64)(cm_usize)walk->guest_class_ptr, sizeof(objc2_class64_t))) {
+            const objc2_class64_t *mc = (const objc2_class64_t *)walk->guest_class_ptr;
+            cm_u64 rova = slide_if_unrebased(img, mc->data & ~7ull);
+            if (ptr_in_image(img, rova, sizeof(objc2_class_ro64_t))) {
+                const objc2_class_ro64_t *ro = (const objc2_class_ro64_t *)(cm_usize)rova;
+                cm_u64 ivl_va = slide_if_unrebased(img, ro->ivars);
+                if (ptr_in_image(img, ivl_va, sizeof(objc2_ivar_list_hdr_t))) {
+                    const objc2_ivar_list_hdr_t *ivl = (const objc2_ivar_list_hdr_t *)(cm_usize)ivl_va;
+                    if (ivl->entsize >= sizeof(objc2_ivar64_t) && ivl->count <= 512) {
+                        const cm_u8 *ie = (const cm_u8 *)(ivl + 1);
+                        for (cm_u32 k = 0; k < ivl->count; ++k) {
+                            const objc2_ivar64_t *iv = (const objc2_ivar64_t *)(ie + (cm_usize)k * ivl->entsize);
+                            cm_u64 nva = slide_if_unrebased(img, iv->name);
+                            cm_u64 ova = slide_if_unrebased(img, iv->offset_ptr);
+                            if (ptr_in_image(img, nva, 1) && ptr_in_image(img, ova, 4)) {
+                                const char *nm = (const char *)(cm_usize)nva;
+                                if (strcmp(nm, ivar_name) == 0 || strcmp(nm, under_name) == 0) {
+                                    cm_u32 off = *(const cm_u32 *)(cm_usize)ova;
+                                    if (off >= sizeof(void *) && off + sizeof(cm_id) <= max_sz) {
+                                        cm_objc_retain(val);
+                                        *(cm_id *)((cm_u8 *)obj + off) = val;
+                                        return 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        walk = (walk->super_idx >= 0 && (cm_u32)walk->super_idx < g_class_count)
+                   ? &g_classes[walk->super_idx] : NULL;
+    }
+    return 0;
 }
 
 /* ==================== ARC & Refcounting ==================== */
@@ -1037,7 +1241,10 @@ static cm_id dispatch_on_class(cm_id self, const objc_class_rec_t *cls, cm_SEL s
                                const void *stack_args, objc_call_extra_t *extra) {
     if (!cls || !sel) return NULL;
     static int g_trace = -1;
-    if (g_trace < 0) g_trace = (getenv("COMAC_OBJC_TRACE") != NULL) ? 1 : 0;
+    if (g_trace < 0) {
+        const char *tv = getenv("COMAC_OBJC_TRACE");
+        g_trace = (tv && tv[0]) ? atoi(tv) : 0;
+    }
     int is_cls_msg = (is_class_ptr(self) || find_by_guest_class_ptr(self) != NULL) ? 1 : 0;
     cm_i32 idx = (cm_i32)(cls - &g_classes[0]);
     const objc_method_rec_t *rec = lookup_method_rec_scoped(idx, sel, is_cls_msg);
@@ -1046,16 +1253,28 @@ static cm_id dispatch_on_class(cm_id self, const objc_class_rec_t *cls, cm_SEL s
         strcmp(sel, "setObject:forKey:") != 0 && strcmp(sel, "addObject:") != 0 &&
         strcmp(sel, "dictionary") != 0 && strcmp(sel, "array") != 0 &&
         strncmp(sel, "numberWith", 10) != 0) {
-        objc_ring_ent_t *re = &g_objc_ring[(g_objc_ring_pos++) % OBJC_RING_SZ];
+        cm_u32 seq = g_objc_ring_pos++;
+        objc_ring_ent_t *re = &g_objc_ring[seq % OBJC_RING_SZ];
         re->sign = is_cls_msg ? '+' : '-';
         re->cls_name = cls->name;
         re->sel_name = sel;
         re->kind = !rec ? "MISS" : (rec->is_guest_imp ? "GUEST" : "HOST");
+        if ((g_trace == 2 && seq < 4000) || (g_trace == 3 && seq >= 4000 && seq < 12000) ||
+            (g_trace == 4 && seq >= 12000 && seq < 16000) ||
+            (g_trace == 5 && seq >= 16000 && seq < 22000) ||
+            (g_trace == 9 && g_in_draw_rect) ||
+            (g_trace >= 2 && g_trace != 9 && (seq % 20000u) == 0u)) {
+            fprintf(stderr, "  [objc #%u] %c[%s %s] -> %s\n", seq, re->sign, re->cls_name, re->sel_name, re->kind);
+            if (g_trace >= 5) fflush(stderr);
+        }
     }
-    if (!rec || !rec->imp) return NULL;
+    if (!rec || !rec->imp) {
+        if (extra) { extra->ret_fp = 0.0; extra->ret_fp1 = 0.0; extra->ret_rdx = 0; }
+        return NULL;
+    }
 
     if (rec->is_guest_imp) {
-        if (extra) extra->ret_fp = 0.0;
+        if (extra) { extra->ret_fp = 0.0; extra->ret_fp1 = 0.0; extra->ret_rdx = 0; }
         if (rec->is_arm64_imp) {
             return (cm_id)(cm_usize)coxnu_arm64_call_fn(
                 g_coxnu, rec->guest_img, (void *)rec->imp,
@@ -1063,15 +1282,15 @@ static cm_id dispatch_on_class(cm_id self, const objc_class_rec_t *cls, cm_SEL s
                 (cm_u64)a0, (cm_u64)a1, (cm_u64)a2, 0,
                 extra ? extra->fp : NULL, extra ? 4 : 0);
         }
-        return (cm_id)comac_call_sysv_imp3((void *)rec->imp, self, sel, a0, a1, a2);
+        return (cm_id)comac_call_sysv_imp_extra((void *)rec->imp, self, sel, a0, a1, a2, extra);
     }
 
     const void *prev_stack = g_cur_stack_args;
     objc_call_extra_t *prev_extra = g_cur_extra;
     g_cur_stack_args = stack_args;
     g_cur_extra = extra;
-    if (extra) extra->ret_fp = 0.0;
-    cm_id res = rec->imp(self, sel, a0, a1, a2, 0);
+    if (extra) { extra->ret_fp = 0.0; extra->ret_fp1 = 0.0; extra->ret_rdx = 0; }
+    cm_id res = rec->imp(self, sel, a0, a1, a2, extra ? extra->in_r9 : 0);
     g_cur_stack_args = prev_stack;
     g_cur_extra = prev_extra;
     return res;
@@ -1088,11 +1307,43 @@ static const objc_class_rec_t *resolve_receiver_class(cm_id self) {
 
 cm_id cm_objc_msgSend_sysv(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, objc_call_extra_t *extra) {
     if (!self || !sel) {
-        if (extra) extra->ret_fp = 0.0;
+        if (extra) { extra->ret_fp = 0.0; extra->ret_fp1 = 0.0; extra->ret_rdx = 0; }
         return NULL;
     }
     return dispatch_on_class(self, resolve_receiver_class(self), sel, a0, a1, a2,
                              extra ? extra->stack_args : NULL, extra);
+}
+
+cm_id cm_objc_msgSend_stret_sysv(cm_id sret_buf, cm_SEL self_as_sel, cm_usize sel_as_a0,
+                                 cm_usize a0, cm_usize a1, objc_call_extra_t *extra) {
+    cm_id  self = (cm_id)self_as_sel;
+    cm_SEL sel  = (cm_SEL)sel_as_a0;
+    if (!self || !sel) {
+        if (sret_buf) memset(sret_buf, 0, 32);
+        return sret_buf;
+    }
+    const objc_class_rec_t *cls = resolve_receiver_class(self);
+    if (!cls) {
+        if (sret_buf) memset(sret_buf, 0, 32);
+        return sret_buf;
+    }
+    int is_cls_msg = (is_class_ptr(self) || find_by_guest_class_ptr(self) != NULL) ? 1 : 0;
+    cm_i32 idx = (cm_i32)(cls - &g_classes[0]);
+    const objc_method_rec_t *rec = lookup_method_rec_scoped(idx, sel, is_cls_msg);
+    if (!rec || !rec->imp) {
+        if (sret_buf) memset(sret_buf, 0, 32);
+        return sret_buf;
+    }
+    if (rec->is_guest_imp) {
+        return comac_call_sysv_imp_extra((void *)rec->imp, sret_buf, (const char *)self, (cm_usize)sel, a0, a1, extra);
+    }
+    void *prev_sret = g_cur_sret_buf;
+    g_cur_sret_buf = (void *)sret_buf;
+    if (sret_buf) memset(sret_buf, 0, 32);
+    dispatch_on_class(self, cls, sel, a0, a1, 0,
+                      extra ? extra->stack_args : NULL, extra);
+    g_cur_sret_buf = prev_sret;
+    return sret_buf;
 }
 
 cm_id cm_objc_msgSend_ex(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, const void *stack_args) {

@@ -784,9 +784,38 @@ cg_rect_t cm_CGRectUnion(cg_rect_t a, cg_rect_t b) {
     return o;
 }
 void cm_CGRectDivide(cg_rect_t r, cg_rect_t *slice, cg_rect_t *rem, double amount, cm_u32 edge) {
-    (void)edge;
-    if (slice) { *slice = r; slice->size.width = amount; }
-    if (rem)   { *rem = r; rem->origin.x += amount; rem->size.width -= amount; }
+    if (amount < 0.0) amount = 0.0;
+    cg_rect_t s = r, m = r;
+    switch (edge) {
+    case 0:
+        if (amount > r.size.width) amount = r.size.width;
+        s.size.width = amount;
+        m.origin.x = r.origin.x + amount;
+        m.size.width = r.size.width - amount;
+        break;
+    case 1:
+        if (amount > r.size.height) amount = r.size.height;
+        s.size.height = amount;
+        m.origin.y = r.origin.y + amount;
+        m.size.height = r.size.height - amount;
+        break;
+    case 2:
+        if (amount > r.size.width) amount = r.size.width;
+        s.origin.x = r.origin.x + (r.size.width - amount);
+        s.size.width = amount;
+        m.size.width = r.size.width - amount;
+        break;
+    case 3:
+        if (amount > r.size.height) amount = r.size.height;
+        s.origin.y = r.origin.y + (r.size.height - amount);
+        s.size.height = amount;
+        m.size.height = r.size.height - amount;
+        break;
+    default:
+        break;
+    }
+    if (slice) *slice = s;
+    if (rem)   *rem = m;
 }
 void *cm_CGRectCreateDictionaryRepresentation(cg_rect_t r) {
     (void)r;
@@ -855,24 +884,24 @@ static const ns_export_t g_netsec_exports[] = {
     { "_CADynamicRangeStandard",                 (void *)&cm_CADynamicRangeStandard, 1 },
     { "_CGRectNull",                             (void *)&cm_CGRectNull, 1 },
     { "_CGRectInfinite",                         (void *)&cm_CGRectInfinite, 1 },
-    { "_CGRectGetMinX",                          (void *)cm_CGRectGetMinX, 0 },
-    { "_CGRectGetMidX",                          (void *)cm_CGRectGetMidX, 0 },
-    { "_CGRectGetMaxX",                          (void *)cm_CGRectGetMaxX, 0 },
-    { "_CGRectGetMinY",                          (void *)cm_CGRectGetMinY, 0 },
-    { "_CGRectGetMidY",                          (void *)cm_CGRectGetMidY, 0 },
-    { "_CGRectGetMaxY",                          (void *)cm_CGRectGetMaxY, 0 },
-    { "_CGRectGetWidth",                         (void *)cm_CGRectGetWidth, 0 },
-    { "_CGRectGetHeight",                        (void *)cm_CGRectGetHeight, 0 },
-    { "_CGRectIsEmpty",                          (void *)cm_CGRectIsEmpty, 0 },
-    { "_CGRectIsNull",                           (void *)cm_CGRectIsNull, 0 },
-    { "_CGRectIsInfinite",                       (void *)cm_CGRectIsInfinite, 0 },
-    { "_CGRectContainsRect",                     (void *)cm_CGRectContainsRect, 0 },
-    { "_CGRectInset",                            (void *)cm_CGRectInset, 0 },
-    { "_CGRectOffset",                           (void *)cm_CGRectOffset, 0 },
-    { "_CGRectIntersection",                     (void *)cm_CGRectIntersection, 0 },
-    { "_CGRectUnion",                            (void *)cm_CGRectUnion, 0 },
-    { "_CGRectDivide",                           (void *)cm_CGRectDivide, 0 },
-    { "_CGRectCreateDictionaryRepresentation",   (void *)cm_CGRectCreateDictionaryRepresentation, 0 },
+    { "_CGRectGetMinX",                          (void *)cm_CGRectGetMinX, 8 },
+    { "_CGRectGetMidX",                          (void *)cm_CGRectGetMidX, 8 },
+    { "_CGRectGetMaxX",                          (void *)cm_CGRectGetMaxX, 8 },
+    { "_CGRectGetMinY",                          (void *)cm_CGRectGetMinY, 8 },
+    { "_CGRectGetMidY",                          (void *)cm_CGRectGetMidY, 8 },
+    { "_CGRectGetMaxY",                          (void *)cm_CGRectGetMaxY, 8 },
+    { "_CGRectGetWidth",                         (void *)cm_CGRectGetWidth, 8 },
+    { "_CGRectGetHeight",                        (void *)cm_CGRectGetHeight, 8 },
+    { "_CGRectIsEmpty",                          (void *)cm_CGRectIsEmpty, 8 },
+    { "_CGRectIsNull",                           (void *)cm_CGRectIsNull, 8 },
+    { "_CGRectIsInfinite",                       (void *)cm_CGRectIsInfinite, 8 },
+    { "_CGRectContainsRect",                     (void *)cm_CGRectContainsRect, 11 },
+    { "_CGRectInset",                            (void *)cm_CGRectInset, 9 },
+    { "_CGRectOffset",                           (void *)cm_CGRectOffset, 9 },
+    { "_CGRectIntersection",                     (void *)cm_CGRectIntersection, 10 },
+    { "_CGRectUnion",                            (void *)cm_CGRectUnion, 10 },
+    { "_CGRectDivide",                           (void *)cm_CGRectDivide, 12 },
+    { "_CGRectCreateDictionaryRepresentation",   (void *)cm_CGRectCreateDictionaryRepresentation, 8 },
 };
 
 void *network_security_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name) {

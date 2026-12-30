@@ -56,6 +56,22 @@ cm_i64 darwin_read(cm_i32 fd, void *buf, cm_usize count) {
                                        (cm_u64)fd, (cm_u64)(cm_usize)buf, (cm_u64)count, 0, 0, 0));
 }
 
+cm_i64 darwin_pread(cm_i32 fd, void *buf, cm_usize count, cm_i64 offset) {
+    cm_i64 saved = darwin_lseek(fd, 0, 1 /* SEEK_CUR */);
+    if (darwin_lseek(fd, offset, 0 /* SEEK_SET */) < 0) return -1;
+    cm_i64 n = darwin_read(fd, buf, count);
+    if (saved >= 0) darwin_lseek(fd, saved, 0 /* SEEK_SET */);
+    return n;
+}
+
+cm_i64 darwin_pwrite(cm_i32 fd, const void *buf, cm_usize count, cm_i64 offset) {
+    cm_i64 saved = darwin_lseek(fd, 0, 1 /* SEEK_CUR */);
+    if (darwin_lseek(fd, offset, 0 /* SEEK_SET */) < 0) return -1;
+    cm_i64 n = darwin_write(fd, buf, count);
+    if (saved >= 0) darwin_lseek(fd, saved, 0 /* SEEK_SET */);
+    return n;
+}
+
 cm_i32 darwin_open(const char *path, cm_u32 flags, cm_u32 mode) {
     return (cm_i32)set_posix_ret(coxnu_syscall(g_coxnu, DARWIN_UNIX_SYSCALL(DARWIN_SYS_open),
                                                (cm_u64)(cm_usize)path, flags, mode, 0, 0, 0));
@@ -357,20 +373,59 @@ cm_i32 darwin_fprintf(void *stream, const char *fmt, cm_usize a1, cm_usize a2, c
     return fprintf(fp, fmt, a1, a2, a3, a4);
 }
 
+static const char *normalize_win_printf_fmt(const char *fmt, char *out, cm_usize out_sz) {
+    if (!fmt || !out || out_sz < 4) return fmt;
+    cm_usize w = 0;
+    for (const char *p = fmt; *p && w + 4 < out_sz; ) {
+        if (*p == '%' && p[1] == '%') {
+            out[w++] = '%'; out[w++] = '%'; p += 2;
+            continue;
+        }
+        if (*p == '%') {
+            out[w++] = *p++;
+            /* Copy flags, width, precision */
+            while (*p && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' ||
+                          *p == '*' || (*p >= '0' && *p <= '9') || *p == '.') && w + 4 < out_sz) {
+                out[w++] = *p++;
+            }
+            if (p[0] == 'l' && p[1] == 'l') {
+                out[w++] = 'I'; out[w++] = '6'; out[w++] = '4';
+                p += 2;
+            } else if (*p == 'z' || *p == 't' || *p == 'j') {
+                if (sizeof(cm_usize) == 8) {
+                    out[w++] = 'I'; out[w++] = '6'; out[w++] = '4';
+                }
+                p++;
+            } else if (*p == 'q') {
+                out[w++] = 'I'; out[w++] = '6'; out[w++] = '4';
+                p++;
+            }
+            continue;
+        }
+        out[w++] = *p++;
+    }
+    out[w] = '\0';
+    return out;
+}
+
 cm_i32 darwin_sprintf(char *buf, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4) {
     if (!buf || !fmt) return -1;
-    return sprintf(buf, fmt, a1, a2, a3, a4);
+    char nfmt[512];
+    return sprintf(buf, normalize_win_printf_fmt(fmt, nfmt, sizeof(nfmt)), a1, a2, a3, a4);
 }
 
 cm_i32 darwin_snprintf(char *buf, cm_usize size, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3) {
     if (!buf || !fmt) return -1;
-    return snprintf(buf, size, fmt, a1, a2, a3);
+    char nfmt[512];
+    return snprintf(buf, size, normalize_win_printf_fmt(fmt, nfmt, sizeof(nfmt)), a1, a2, a3);
 }
 
-cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt,
-                            cm_usize int_a0, cm_usize int_a1, cm_usize int_a2,
-                            const cm_usize *stack_args, double fp0) {
+static cm_i32 darwin_snprintf_common(char *buf, cm_usize size, const char *fmt,
+                                     const cm_usize *reg_ints, int n_reg_ints,
+                                     const cm_usize *stack_args, double fp0) {
     if (!buf || !fmt) return -1;
+    char nfmt[512];
+    const char *use_fmt = normalize_win_printf_fmt(fmt, nfmt, sizeof(nfmt));
     cm_u64 fp0_bits = 0;
     memcpy(&fp0_bits, &fp0, sizeof(fp0_bits));
 
@@ -384,34 +439,70 @@ cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt,
         if (*p != '%') continue;
         p++;
         if (*p == '%') continue;
-        /* Flags, width, precision, length modifiers */
+        /* Flags, width (including *), precision (including .*), length modifiers */
         while (*p && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0' ||
-                      (*p >= '0' && *p <= '9') || *p == '.' ||
-                      *p == 'l' || *p == 'h' || *p == 'z' || *p == 't' || *p == 'j')) {
+                      *p == '*' || (*p >= '0' && *p <= '9') || *p == '.' ||
+                      *p == 'l' || *p == 'h' || *p == 'z' || *p == 't' || *p == 'j' || *p == 'q')) {
+            if (*p == '*' && slot_idx < 8) {
+                cm_usize v = (int_idx < n_reg_ints) ? reg_ints[int_idx]
+                           : (stack_args ? stack_args[int_idx - n_reg_ints] : 0);
+                slots[slot_idx++] = (cm_u64)v;
+                int_idx++;
+            }
             p++;
         }
-        if (!*p) break;
+        if (!*p || slot_idx >= 8) break;
         if (*p == 'f' || *p == 'g' || *p == 'e' || *p == 'F' || *p == 'G' || *p == 'E') {
             if (slot_idx == 0) first_is_fp = 1;
             slots[slot_idx++] = (fp_idx == 0) ? fp0_bits : 0;
             fp_idx++;
         } else {
-            cm_usize v = 0;
-            if (int_idx == 0) v = int_a0;
-            else if (int_idx == 1) v = int_a1;
-            else if (int_idx == 2) v = int_a2;
-            else if (stack_args) v = stack_args[int_idx - 3];
+            cm_usize v = (int_idx < n_reg_ints) ? reg_ints[int_idx]
+                       : (stack_args ? stack_args[int_idx - n_reg_ints] : 0);
             slots[slot_idx++] = (cm_u64)v;
             int_idx++;
         }
     }
 
     if (first_is_fp) {
-        return snprintf(buf, size, fmt, fp0,
+        return snprintf(buf, size, use_fmt, fp0,
                         slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
     }
-    return snprintf(buf, size, fmt,
+    return snprintf(buf, size, use_fmt,
                     slots[0], slots[1], slots[2], slots[3], slots[4], slots[5], slots[6], slots[7]);
+}
+
+cm_i32 darwin_snprintf_sysv(char *buf, cm_usize size, const char *fmt,
+                            cm_usize int_a0, cm_usize int_a1, cm_usize int_a2,
+                            const cm_usize *stack_args, double fp0) {
+    cm_usize regs[3] = { int_a0, int_a1, int_a2 };
+    return darwin_snprintf_common(buf, size, fmt, regs, 3, stack_args, fp0);
+}
+
+cm_i32 darwin_sprintf_chk_sysv(char *buf, cm_i32 flag, cm_usize objsize, const char *fmt,
+                               cm_usize a0, cm_usize a1, const cm_usize *stack_args, double fp0) {
+    (void)flag;
+    cm_usize regs[2] = { a0, a1 };
+    cm_usize cap = (objsize > 0 && objsize < (1u << 26)) ? objsize : 4096u;
+    return darwin_snprintf_common(buf, cap, fmt, regs, 2, stack_args, fp0);
+}
+
+cm_i32 darwin_snprintf_chk_sysv(char *buf, cm_usize maxlen, cm_i32 flag, cm_usize objsize,
+                                const char *fmt, cm_usize a0, const cm_usize *stack_args, double fp0) {
+    (void)flag; (void)objsize;
+    cm_usize regs[1] = { a0 };
+    return darwin_snprintf_common(buf, maxlen, fmt, regs, 1, stack_args, fp0);
+}
+
+cm_i32 darwin_sprintf_chk(char *buf, cm_i32 flag, cm_usize objsize, const char *fmt, cm_usize a0, cm_usize a1) {
+    (void)flag;
+    cm_usize cap = (objsize > 0 && objsize < (1u << 26)) ? objsize : 4096u;
+    return darwin_snprintf(buf, cap, fmt, a0, a1, 0);
+}
+
+cm_i32 darwin_snprintf_chk(char *buf, cm_usize maxlen, cm_i32 flag, cm_usize objsize, const char *fmt, cm_usize a0) {
+    (void)flag; (void)objsize;
+    return darwin_snprintf(buf, maxlen, fmt, a0, 0, 0);
 }
 
 cm_i32 darwin_sscanf(const char *str, const char *fmt, cm_usize a1, cm_usize a2, cm_usize a3, cm_usize a4) {

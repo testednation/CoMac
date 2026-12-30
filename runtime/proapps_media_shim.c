@@ -221,9 +221,253 @@ static cm_i32 pa_CGLCreateContext(void *pix, void *share, void **out_ctx) {
     return 0;
 }
 
+
+/* Additional real macOS / ObjC / OSAtomic / Foundation / Tcl runtime helpers (Hex Fiend & general AppKit) */
+static double   g_pa_cf_ver = 2600.0;
+static cm_u8    g_pa_ndr_record[8] = { 0, 0, 0, 1, 0, 0, 0, 0 };
+static cm_usize g_pa_empty_vtable[4] = { 0, 0, 0, 0 };
+static cm_id    g_pa_empty_nsarray = NULL;
+
+static cm_i64 pa_OSAtomicAdd64(cm_i64 amt, volatile cm_i64 *val) {
+    if (!val) return 0;
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    return InterlockedExchangeAdd64(val, amt) + amt;
+#else
+    *val += amt;
+    return *val;
+#endif
+}
+static cm_i32 pa_OSAtomicIncrement32(volatile cm_i32 *val) {
+    return val ? (cm_i32)InterlockedIncrement((volatile LONG *)val) : 0;
+}
+static cm_i32 pa_OSAtomicDecrement32(volatile cm_i32 *val) {
+    return val ? (cm_i32)InterlockedDecrement((volatile LONG *)val) : 0;
+}
+static cm_i64 pa_OSAtomicIncrement64Barrier(volatile cm_i64 *val) {
+    return pa_OSAtomicAdd64(1, val);
+}
+static cm_i64 pa_OSAtomicDecrement64(volatile cm_i64 *val) {
+    return pa_OSAtomicAdd64(-1, val);
+}
+static void pa_OSMemoryBarrier(void) {
+    MemoryBarrier();
+}
+static cm_usize pa_malloc_good_size(cm_usize sz) {
+    return (sz == 0) ? 16u : ((sz + 15u) & ~(cm_usize)15u);
+}
+static int pa_strcoll(const char *a, const char *b) {
+    return strcmp(a ? a : "", b ? b : "");
+}
+static int pa_fileno(FILE *f) {
+    return f ? _fileno(f) : -1;
+}
+static double pa_expm1(double x) {
+    return exp(x) - 1.0;
+}
+static cm_usize pa_strlcpy(char *dst, const char *src, cm_usize sz) {
+    if (!src) return 0;
+    cm_usize slen = strlen(src);
+    if (dst && sz > 0) {
+        cm_usize copy = (slen < sz - 1u) ? slen : (sz - 1u);
+        if (copy > 0) memcpy(dst, src, copy);
+        dst[copy] = '\0';
+    }
+    return slen;
+}
+static cm_usize pa_strlcpy_chk(char *dst, const char *src, cm_usize sz, cm_usize dstsz) {
+    (void)dstsz;
+    return pa_strlcpy(dst, src, sz);
+}
+static cm_usize pa_strlcat(char *dst, const char *src, cm_usize sz) {
+    if (!dst || !src) return 0;
+    cm_usize dlen = strlen(dst), slen = strlen(src);
+    if (dlen >= sz) return sz + slen;
+    cm_usize copy = sz - dlen - 1u;
+    if (slen < copy) copy = slen;
+    if (copy > 0) memcpy(dst + dlen, src, copy);
+    dst[dlen + copy] = '\0';
+    return dlen + slen;
+}
+static cm_usize pa_strlcat_chk(char *dst, const char *src, cm_usize sz, cm_usize dstsz) {
+    (void)dstsz;
+    return pa_strlcat(dst, src, sz);
+}
+static void *pa_memcpy_chk(void *dst, const void *src, cm_usize len, cm_usize dstlen) {
+    (void)dstlen;
+    if (!dst || !src || len == 0) return dst;
+    return memcpy(dst, src, len);
+}
+static void *pa_memmove_chk(void *dst, const void *src, cm_usize len, cm_usize dstlen) {
+    (void)dstlen;
+    if (!dst || !src || len == 0) return dst;
+    return memmove(dst, src, len);
+}
+static void *pa_memset_chk(void *dst, int c, cm_usize len, cm_usize dstlen) {
+    (void)dstlen;
+    if (!dst || len == 0) return dst;
+    return memset(dst, c, len);
+}
+static void pa_memset_pattern4(void *b, const void *pat4, cm_usize len) {
+    if (!b || !pat4 || len == 0) return;
+    cm_u8 *p = (cm_u8 *)b;
+    const cm_u8 *q = (const cm_u8 *)pat4;
+    for (cm_usize i = 0; i < len; ++i) p[i] = q[i & 3u];
+}
+static void pa_memset_pattern8(void *b, const void *pat8, cm_usize len) {
+    if (!b || !pat8 || len == 0) return;
+    cm_u8 *p = (cm_u8 *)b;
+    const cm_u8 *q = (const cm_u8 *)pat8;
+    for (cm_usize i = 0; i < len; ++i) p[i] = q[i & 7u];
+}
+static void pa_memset_pattern16(void *b, const void *pat16, cm_usize len) {
+    if (!b || !pat16 || len == 0) return;
+    cm_u8 *p = (cm_u8 *)b;
+    const cm_u8 *q = (const cm_u8 *)pat16;
+    for (cm_usize i = 0; i < len; ++i) p[i] = q[i & 15u];
+}
+static cm_SEL pa_sel_getUid(const char *name) {
+    return cm_sel_registerName(name);
+}
+static cm_id pa_objc_getRequiredClass(const char *name) {
+    return cm_objc_getClass(name);
+}
+static cm_usize pa_class_getInstanceSize(cm_id cls) {
+    (void)cls;
+    return 64u;
+}
+static int pa_class_respondsToSelector(cm_id cls, cm_SEL sel) {
+    if (!cls || !sel) return 0;
+    return cm_objc_msgSend(cls, cm_sel_registerName("instancesRespondToSelector:"), (cm_usize)sel, 0, 0, 0) != NULL ? 1 : 0;
+}
+static cm_u32 pa_CFStringConvertNSStringEncodingToEncoding(cm_usize enc) {
+    if (enc == 1u)  return 0x0600u;     /* NSASCIIStringEncoding -> kCFStringEncodingASCII */
+    if (enc == 2u)  return 0x0B01u;     /* NSNEXTSTEPStringEncoding */
+    if (enc == 4u)  return 0x08000100u; /* NSUTF8StringEncoding -> kCFStringEncodingUTF8 */
+    if (enc == 5u)  return 0x0201u;     /* NSISOLatin1StringEncoding */
+    if (enc == 10u) return 0x0100u;     /* NSUTF16StringEncoding */
+    if (enc == 12u) return 0x0500u;     /* NSWindowsCP1252StringEncoding */
+    if (enc == 30u) return 0x0000u;     /* NSMacOSRomanStringEncoding */
+    if (enc >= 0x80000000u) return (cm_u32)(enc & 0x7FFFFFFFu);
+    return 0x0600u;
+}
+static cm_id pa_CFStringGetNameOfEncoding(cm_u32 enc) {
+    if (enc == 0x08000100u) return pa_nsstr("Unicode (UTF-8)");
+    if (enc == 0x0600u)     return pa_nsstr("Western (ASCII)");
+    if (enc == 0x0201u)     return pa_nsstr("Western (ISO Latin 1)");
+    if (enc == 0x0500u)     return pa_nsstr("Western (Windows Latin 1)");
+    if (enc == 0x0000u)     return pa_nsstr("Western (Mac OS Roman)");
+    if (enc == 0x0100u)     return pa_nsstr("Unicode (UTF-16)");
+    char buf[48];
+    snprintf(buf, sizeof(buf), "Encoding 0x%X", (unsigned)enc);
+    return pa_nsstr(buf);
+}
+static void pa_CFArrayGetValues(cm_id arr, cm_usize loc, cm_usize len, cm_id *out) {
+    if (!arr || !out || len == 0) return;
+    for (cm_usize i = 0; i < len; ++i) {
+        out[i] = cm_objc_msgSend(arr, cm_sel_registerName("objectAtIndex:"), loc + i, 0, 0, 0);
+    }
+}
+static void *pa_Tcl_Alloc(cm_u32 n) { return calloc(1, n ? n : 1u); }
+static void *pa_Tcl_Realloc(void *p, cm_u32 n) { return realloc(p, n ? n : 1u); }
+static void  pa_Tcl_Free(void *p) { free(p); }
+static void *pa_Tcl_CreateInterp(void) { return calloc(1, 128); }
+static const char *pa_Tcl_GetStringResult(void *interp) { (void)interp; return ""; }
+static const char *pa_mach_error_string(int err) { (void)err; return "ok"; }
+
+static double pa_ctfont_size(void *font) {
+    if (!font) return 12.0;
+    const char *cn = cm_objc_className((cm_id)font);
+    if (cn && strcmp(cn, "NSFont") == 0) {
+        const double *szp = (const double *)cm_objc_instancePayload((cm_id)font);
+        if (szp && *szp >= 4.0 && *szp <= 256.0) return *szp;
+        return 12.0;
+    }
+    double sz = cm_CTFontGetSize(font);
+    return (sz >= 4.0 && sz <= 256.0) ? sz : 12.0;
+}
+static cm_u8 pa_CTFontGetGlyphsForCharacters(void *font, const cm_u16 *chars, cm_u16 *glyphs, cm_isize count) {
+    (void)font;
+    if (!chars || !glyphs || count <= 0) return 0;
+    for (cm_isize i = 0; i < count; ++i) glyphs[i] = chars[i];
+    return 1;
+}
+static double pa_CTFontGetAdvancesForGlyphs(void *font, cm_u32 orient, const cm_u16 *glyphs, cg_size_t *advances, cm_isize count) {
+    (void)orient; (void)glyphs;
+    if (count <= 0) return 0.0;
+    double adv = pa_ctfont_size(font) * 0.62;
+    if (adv < 4.0) adv = 7.0;
+    if (advances) {
+        for (cm_isize i = 0; i < count; ++i) {
+            advances[i].width = adv;
+            advances[i].height = 0.0;
+        }
+    }
+    return adv * (double)count;
+}
+static double pa_CTFontGetAscent(void *font)  { return pa_ctfont_size(font) * 0.85; }
+static double pa_CTFontGetDescent(void *font) { return pa_ctfont_size(font) * 0.25; }
+static void  *pa_CTFontCreateForString(void *font, void *str, cm_usize loc, cm_usize len) {
+    (void)str; (void)loc; (void)len;
+    return font ? (void *)cm_objc_retain((cm_id)font) : NULL;
+}
+static void  *pa_CTFontCopyCharacterSet(void *font) {
+    (void)font;
+    return (void *)cm_objc_allocInstance("NSCharacterSet", 16);
+}
+static void pa_CTFontDrawGlyphs(void *font, const cm_u16 *glyphs, const double *positions, cm_usize count, cg_context_t *ctx) {
+    appkit_gfx_draw_glyphs(ctx, glyphs, positions, count, pa_ctfont_size(font));
+}
+static void pa_CGContextShowGlyphsAtPositions(cg_context_t *ctx, const cm_u16 *glyphs, const double *positions, cm_usize count) {
+    appkit_gfx_draw_glyphs(ctx, glyphs, positions, count, 12.0);
+}
+static void pa_CGContextShowGlyphsWithAdvances(cg_context_t *ctx, const cm_u16 *glyphs, const cg_size_t *advances, cm_usize count) {
+    if (!glyphs || count == 0) return;
+    double pos[256 * 2];
+    cm_usize n = (count > 256u) ? 256u : count;
+    double x = 0.0, y = 12.0;
+    appkit_gfx_get_text_pos(&x, &y);
+    for (cm_usize i = 0; i < n; ++i) {
+        pos[i * 2] = x;
+        pos[i * 2 + 1] = y;
+        x += (advances ? advances[i].width : 7.5);
+    }
+    appkit_gfx_set_text_pos(x, y);
+    appkit_gfx_draw_glyphs(ctx, glyphs, pos, n, 12.0);
+}
+static void pa_CGContextSetTextPosition(cg_context_t *ctx, double x, double y) {
+    (void)ctx;
+    appkit_gfx_set_text_pos(x, y);
+}
+static void pa_CGContextTranslateCTM(cg_context_t *ctx, double tx, double ty) {
+    (void)ctx;
+    appkit_gfx_translate_ctm(tx, ty);
+}
+static void pa_CGContextSetGrayFillColor(cg_context_t *ctx, double gray, double alpha) {
+    if (gray < 0.0) gray = 0.0;
+    if (gray > 1.0) gray = 1.0;
+    if (alpha < 0.0) alpha = 0.0;
+    if (alpha > 1.0) alpha = 1.0;
+    cm_u32 g8 = (cm_u32)(gray * 255.0 + 0.5);
+    cm_u32 a8 = (cm_u32)(alpha * 255.0 + 0.5);
+    if (ctx) cm_CGContextSetRGBFillColor(ctx, g8, g8, g8, a8);
+    appkit_gfx_set_fill((a8 << 24) | (g8 << 16) | (g8 << 8) | g8);
+}
+static void pa_CGContextSetFillColorWithColor(cg_context_t *ctx, void *color) {
+    (void)ctx;
+    if (color) cm_objc_msgSend((cm_id)color, cm_sel_registerName("setFill"), 0, 0, 0, 0);
+}
+static void pa_CGContextSetStrokeColorWithColor(cg_context_t *ctx, void *color) {
+    (void)ctx;
+    if (color) cm_objc_msgSend((cm_id)color, cm_sel_registerName("setStroke"), 0, 0, 0, 0);
+}
+static void pa_CGContextFillRects(cg_context_t *ctx, const cg_rect_t *rects, cm_usize count) {
+    (void)ctx;
+    cm_NSRectFillList(rects, (cm_isize)count);
+}
+
 /* ==================== Real CFConstantString-Backed Framework Constants ==================== */
 
-#define PA_DATA_COUNT 938
+#define PA_DATA_COUNT 954
 static cf_constant_string_t g_pa_cfstrs[PA_DATA_COUNT];
 static void                *g_pa_str_ptrs[PA_DATA_COUNT];
 static cm_usize             g_pa_ivars[6];
@@ -1167,6 +1411,22 @@ static const char *g_pa_data_names[PA_DATA_COUNT] = {
     "kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder",
     "kVTVideoEncoderSpecification_EncoderID",
     "vm_page_size",
+    "NSAppleScriptErrorMessage",
+    "NSAppleScriptErrorNumber",
+    "NSColorPanelColorDidChangeNotification",
+    "NSImageNameStopProgressTemplate",
+    "NSPasteboardNameFind",
+    "NSWorkspaceDidWakeNotification",
+    "NSWorkspaceRecycleOperation",
+    "NSWorkspaceWillPowerOffNotification",
+    "kDADiskDescriptionBusNameKey",
+    "kDADiskDescriptionMediaBSDNameKey",
+    "kDADiskDescriptionMediaNameKey",
+    "kDADiskDescriptionMediaWholeKey",
+    "kDADiskDescriptionVolumeNameKey",
+    "kDADiskDescriptionVolumeNetworkKey",
+    "kUTTypeApplication",
+    "kUTTypeBundle",
 };
 
 typedef struct pa_export {
@@ -1324,8 +1584,13 @@ static const pa_export_t g_pa_exports[] = {
     { "_AudioUnitSetParameter", (void *)pa_ret_0, 0 },
     { "_AudioUnitSetProperty", (void *)pa_ret_0, 0 },
     { "_AudioUnitUninitialize", (void *)pa_ret_0, 0 },
+    { "_AuthorizationExecuteWithPrivileges", (void *)pa_ret_0, 0 },
+    { "_AuthorizationMakeExternalForm", (void *)pa_ret_0, 0 },
     { "_BNNSGraphCompileFromFile_v2", (void *)pa_ret_0, 0 },
     { "_BNNSGraphCompileOptionsDestroy", (void *)pa_ret_0, 0 },
+    { "_BZ2_bzRead", (void *)pa_ret_0, 0 },
+    { "_BZ2_bzReadClose", (void *)pa_ret_0, 0 },
+    { "_BZ2_bzReadOpen", (void *)pa_ret_0, 0 },
     { "_CAFrameRateRangeDefault", (void *)&g_pa_str_ptrs[39], 1 },
     { "_CATransform3DInvert", (void *)pa_ret_0, 0 },
     { "_CATransform3DIsIdentity", (void *)pa_ret_0, 0 },
@@ -1350,12 +1615,15 @@ static const pa_export_t g_pa_exports[] = {
     { "_CFAllocatorDeallocate", (void *)pa_ret_0, 0 },
     { "_CFAllocatorGetDefault", (void *)pa_ret_0, 0 },
     { "_CFArrayAppendArray", (void *)pa_ret_0, 0 },
+    { "_CFArrayBSearchValues", (void *)pa_ret_0, 0 },
     { "_CFArrayContainsValue", (void *)pa_ret_0, 0 },
     { "_CFArrayCreateCopy", (void *)pa_ret_0, 0 },
     { "_CFArrayCreateMutableCopy", (void *)pa_ret_0, 0 },
     { "_CFArrayGetFirstIndexOfValue", (void *)pa_ret_0, 0 },
+    { "_CFArrayGetValues", (void *)pa_CFArrayGetValues, 0 },
     { "_CFArrayInsertValueAtIndex", (void *)pa_ret_0, 0 },
     { "_CFArrayRemoveAllValues", (void *)pa_ret_0, 0 },
+    { "_CFArrayReplaceValues", (void *)pa_ret_0, 0 },
     { "_CFArraySetValueAtIndex", (void *)pa_ret_0, 0 },
     { "_CFArraySortValues", (void *)pa_ret_0, 0 },
     { "_CFAttributedStringCreate", (void *)pa_ret_0, 0 },
@@ -1478,6 +1746,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_CFStringCapitalize", (void *)pa_ret_0, 0 },
     { "_CFStringCompareWithOptions", (void *)pa_ret_0, 0 },
     { "_CFStringCompareWithOptionsAndLocale", (void *)pa_ret_0, 0 },
+    { "_CFStringConvertNSStringEncodingToEncoding", (void *)pa_CFStringConvertNSStringEncodingToEncoding, 0 },
     { "_CFStringCreateArrayBySeparatingStrings", (void *)pa_ret_0, 0 },
     { "_CFStringCreateByCombiningStrings", (void *)pa_ret_0, 0 },
     { "_CFStringCreateExternalRepresentation", (void *)pa_ret_0, 0 },
@@ -1507,6 +1776,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_CFStringGetListOfAvailableEncodings", (void *)pa_ret_0, 0 },
     { "_CFStringGetMaximumSizeForEncoding", (void *)pa_ret_0, 0 },
     { "_CFStringGetMaximumSizeOfFileSystemRepresentation", (void *)pa_ret_0, 0 },
+    { "_CFStringGetNameOfEncoding", (void *)pa_CFStringGetNameOfEncoding, 0 },
     { "_CFStringGetSystemEncoding", (void *)pa_ret_0, 0 },
     { "_CFStringHasPrefix", (void *)pa_ret_0, 0 },
     { "_CFStringHasSuffix", (void *)pa_ret_0, 0 },
@@ -1635,6 +1905,8 @@ static const pa_export_t g_pa_exports[] = {
     { "_CGContextAddRect", (void *)pa_ret_0, 0 },
     { "_CGContextBeginPath", (void *)pa_ret_0, 0 },
     { "_CGContextBeginTransparencyLayer", (void *)pa_ret_0, 0 },
+    { "_CGContextBeginTransparencyLayerWithRect", (void *)pa_ret_0, 0 },
+    { "_CGContextClearRect", (void *)cm_CGContextClearRect_apple, 9 },
     { "_CGContextClip", (void *)pa_ret_0, 0 },
     { "_CGContextClipToRect", (void *)pa_ret_0, 0 },
     { "_CGContextClipToRects", (void *)pa_ret_0, 0 },
@@ -1653,10 +1925,11 @@ static const pa_export_t g_pa_exports[] = {
     { "_CGContextEndTransparencyLayer", (void *)pa_ret_0, 0 },
     { "_CGContextFillEllipseInRect", (void *)pa_ret_0, 0 },
     { "_CGContextFillPath", (void *)pa_ret_0, 0 },
-    { "_CGContextFillRects", (void *)pa_ret_0, 0 },
+    { "_CGContextFillRects", (void *)pa_CGContextFillRects, 0 },
     { "_CGContextFlush", (void *)pa_ret_0, 0 },
     { "_CGContextGetCTM", (void *)pa_ret_0, 0 },
     { "_CGContextGetClipBoundingBox", (void *)pa_ret_0, 0 },
+    { "_CGContextGetTextMatrix", (void *)pa_ret_0, 0 },
     { "_CGContextGetTextPosition", (void *)pa_ret_0, 0 },
     { "_CGContextIsPathEmpty", (void *)pa_ret_0, 0 },
     { "_CGContextMoveToPoint", (void *)pa_ret_0, 0 },
@@ -1671,9 +1944,9 @@ static const pa_export_t g_pa_exports[] = {
     { "_CGContextSetBlendMode", (void *)pa_ret_0, 0 },
     { "_CGContextSetFillColor", (void *)pa_ret_0, 0 },
     { "_CGContextSetFillColorSpace", (void *)pa_ret_0, 0 },
-    { "_CGContextSetFillColorWithColor", (void *)pa_ret_0, 0 },
+    { "_CGContextSetFillColorWithColor", (void *)pa_CGContextSetFillColorWithColor, 0 },
     { "_CGContextSetFillPattern", (void *)pa_ret_0, 0 },
-    { "_CGContextSetGrayFillColor", (void *)pa_ret_0, 0 },
+    { "_CGContextSetGrayFillColor", (void *)pa_CGContextSetGrayFillColor, 13 },
     { "_CGContextSetLineCap", (void *)pa_ret_0, 0 },
     { "_CGContextSetLineDash", (void *)pa_ret_0, 0 },
     { "_CGContextSetLineJoin", (void *)pa_ret_0, 0 },
@@ -1684,18 +1957,19 @@ static const pa_export_t g_pa_exports[] = {
     { "_CGContextSetShouldSubpixelPositionFonts", (void *)pa_ret_0, 0 },
     { "_CGContextSetStrokeColor", (void *)pa_ret_0, 0 },
     { "_CGContextSetStrokeColorSpace", (void *)pa_ret_0, 0 },
-    { "_CGContextSetStrokeColorWithColor", (void *)pa_ret_0, 0 },
+    { "_CGContextSetStrokeColorWithColor", (void *)pa_CGContextSetStrokeColorWithColor, 0 },
     { "_CGContextSetStrokePattern", (void *)pa_ret_0, 0 },
     { "_CGContextSetTextDrawingMode", (void *)pa_ret_0, 0 },
     { "_CGContextSetTextMatrix", (void *)pa_ret_0, 0 },
-    { "_CGContextSetTextPosition", (void *)pa_ret_0, 0 },
-    { "_CGContextShowGlyphsWithAdvances", (void *)pa_ret_0, 0 },
+    { "_CGContextSetTextPosition", (void *)pa_CGContextSetTextPosition, 13 },
+    { "_CGContextShowGlyphsAtPositions", (void *)pa_CGContextShowGlyphsAtPositions, 0 },
+    { "_CGContextShowGlyphsWithAdvances", (void *)pa_CGContextShowGlyphsWithAdvances, 0 },
     { "_CGContextShowTextAtPoint", (void *)pa_ret_0, 0 },
     { "_CGContextStrokeEllipseInRect", (void *)pa_ret_0, 0 },
     { "_CGContextStrokeLineSegments", (void *)pa_ret_0, 0 },
     { "_CGContextStrokePath", (void *)pa_ret_0, 0 },
     { "_CGContextSynchronize", (void *)pa_ret_0, 0 },
-    { "_CGContextTranslateCTM", (void *)pa_ret_0, 0 },
+    { "_CGContextTranslateCTM", (void *)pa_CGContextTranslateCTM, 13 },
     { "_CGDataConsumerRelease", (void *)pa_ret_0, 0 },
     { "_CGDataConsumerRetain", (void *)pa_ret_0, 0 },
     { "_CGDataProviderCopyData", (void *)pa_ret_0, 0 },
@@ -2026,12 +2300,14 @@ static const pa_export_t g_pa_exports[] = {
     { "_CSBackupSetItemExcluded", (void *)pa_ret_0, 0 },
     { "_CSCopyMachineName", (void *)pa_ret_0, 0 },
     { "_CTFontCopyAttribute", (void *)pa_ret_0, 0 },
+    { "_CTFontCopyCharacterSet", (void *)pa_CTFontCopyCharacterSet, 0 },
     { "_CTFontCopyFamilyName", (void *)pa_ret_0, 0 },
     { "_CTFontCopyFeatures", (void *)pa_ret_0, 0 },
     { "_CTFontCopyFontDescriptor", (void *)pa_ret_0, 0 },
     { "_CTFontCopyName", (void *)pa_ret_0, 0 },
     { "_CTFontCopyPostScriptName", (void *)pa_ret_0, 0 },
     { "_CTFontCreateCopyWithAttributes", (void *)pa_ret_0, 0 },
+    { "_CTFontCreateForString", (void *)pa_CTFontCreateForString, 0 },
     { "_CTFontCreatePathForGlyph", (void *)pa_ret_0, 0 },
     { "_CTFontCreateUIFontForLanguage", (void *)pa_ret_0, 0 },
     { "_CTFontCreateWithFontDescriptor", (void *)pa_ret_0, 0 },
@@ -2039,12 +2315,12 @@ static const pa_export_t g_pa_exports[] = {
     { "_CTFontDescriptorCreateCopyWithFeature", (void *)pa_ret_0, 0 },
     { "_CTFontDescriptorCreateWithAttributes", (void *)pa_ret_0, 0 },
     { "_CTFontDescriptorCreateWithNameAndSize", (void *)pa_ret_0, 0 },
-    { "_CTFontDrawGlyphs", (void *)pa_ret_0, 0 },
-    { "_CTFontGetAdvancesForGlyphs", (void *)pa_ret_0, 0 },
-    { "_CTFontGetAscent", (void *)pa_ret_0, 0 },
+    { "_CTFontDrawGlyphs", (void *)pa_CTFontDrawGlyphs, 0 },
+    { "_CTFontGetAdvancesForGlyphs", (void *)pa_CTFontGetAdvancesForGlyphs, 0 },
+    { "_CTFontGetAscent", (void *)pa_CTFontGetAscent, 0 },
     { "_CTFontGetBoundingRectsForGlyphs", (void *)pa_ret_0, 0 },
-    { "_CTFontGetDescent", (void *)pa_ret_0, 0 },
-    { "_CTFontGetGlyphsForCharacters", (void *)pa_ret_0, 0 },
+    { "_CTFontGetDescent", (void *)pa_CTFontGetDescent, 0 },
+    { "_CTFontGetGlyphsForCharacters", (void *)pa_CTFontGetGlyphsForCharacters, 0 },
     { "_CTFontGetTypeID", (void *)pa_ret_0, 0 },
     { "_CTFontManagerRegisterFontURLs", (void *)pa_ret_0, 0 },
     { "_CTFontManagerRegisterFontsForURL", (void *)pa_ret_0, 0 },
@@ -2142,7 +2418,12 @@ static const pa_export_t g_pa_exports[] = {
     { "_DADiskCopyDescription", (void *)pa_ret_0, 0 },
     { "_DADiskCreateFromVolumePath", (void *)pa_ret_0, 0 },
     { "_DADiskGetBSDName", (void *)pa_ret_0, 0 },
+    { "_DARegisterDiskAppearedCallback", (void *)pa_ret_0, 0 },
+    { "_DARegisterDiskDisappearedCallback", (void *)pa_ret_0, 0 },
     { "_DASessionCreate", (void *)pa_ret_0, 0 },
+    { "_DASessionScheduleWithRunLoop", (void *)pa_ret_0, 0 },
+    { "_DASessionUnscheduleFromRunLoop", (void *)pa_ret_0, 0 },
+    { "_DAUnregisterCallback", (void *)pa_ret_0, 0 },
     { "_DisposeAUGraph", (void *)pa_ret_0, 0 },
     { "_DisposeMusicEventIterator", (void *)pa_ret_0, 0 },
     { "_DisposeMusicSequence", (void *)pa_ret_0, 0 },
@@ -2157,6 +2438,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_FMSongBundleAssetID", (void *)pa_ret_0, 0 },
     { "_FSCloseIterator", (void *)pa_ret_0, 0 },
     { "_FSCopyDADiskForVolume", (void *)pa_ret_0, 0 },
+    { "_FSCopyObjectSync", (void *)pa_ret_0, 0 },
     { "_FSCopyURLForVolume", (void *)pa_ret_0, 0 },
     { "_FSCreateStringFromHFSUniStr", (void *)pa_ret_0, 0 },
     { "_FSEjectVolumeSync", (void *)pa_ret_0, 0 },
@@ -2175,6 +2457,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_FSOpenIterator", (void *)pa_ret_0, 0 },
     { "_FSOpenResourceFile", (void *)pa_ret_0, 0 },
     { "_FSPathMakeRef", (void *)pa_ret_0, 0 },
+    { "_FSPathMakeRefWithOptions", (void *)pa_ret_0, 0 },
     { "_FSRefMakePath", (void *)pa_ret_0, 0 },
     { "_FSResolveAliasFile", (void *)pa_ret_0, 0 },
     { "_FSResolveNodeID", (void *)pa_ret_0, 0 },
@@ -2325,6 +2608,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_MusicSequenceGetIndTrack", (void *)pa_ret_0, 0 },
     { "_MusicSequenceGetTrackCount", (void *)pa_ret_0, 0 },
     { "_MusicTrackGetProperty", (void *)pa_ret_0, 0 },
+    { "_NDR_record", (void *)g_pa_ndr_record, 1 },
     { "_NSAccessibilityActionDescription", (void *)&g_pa_str_ptrs[49], 1 },
     { "_NSAccessibilityCancelAction", (void *)&g_pa_str_ptrs[50], 1 },
     { "_NSAccessibilityCellRole", (void *)&g_pa_str_ptrs[51], 1 },
@@ -2429,6 +2713,8 @@ static const pa_export_t g_pa_exports[] = {
     { "_NSAppKitVersionNumber", (void *)&g_pa_appkit_ver, 1 },
     { "_NSAppearanceNameVibrantDark", (void *)&g_pa_str_ptrs[139], 1 },
     { "_NSAppearanceNameVibrantLight", (void *)&g_pa_str_ptrs[140], 1 },
+    { "_NSAppleScriptErrorMessage", (void *)&g_pa_str_ptrs[938], 1 },
+    { "_NSAppleScriptErrorNumber", (void *)&g_pa_str_ptrs[939], 1 },
     { "_NSApplicationDidFinishLaunchingNotification", (void *)&g_pa_str_ptrs[141], 1 },
     { "_NSApplicationDidResignActiveNotification", (void *)&g_pa_str_ptrs[142], 1 },
     { "_NSApplicationDidUnhideNotification", (void *)&g_pa_str_ptrs[143], 1 },
@@ -2447,9 +2733,10 @@ static const pa_export_t g_pa_exports[] = {
     { "_NSClassFromString", (void *)pa_NSClassFromString, 0 },
     { "_NSCollectionElementKindSectionFooter", (void *)pa_ret_0, 0 },
     { "_NSCollectionElementKindSectionHeader", (void *)pa_ret_0, 0 },
+    { "_NSColorPanelColorDidChangeNotification", (void *)&g_pa_str_ptrs[940], 1 },
     { "_NSConditionallySetsEditableBindingOption", (void *)&g_pa_str_ptrs[155], 1 },
     { "_NSConditionallySetsEnabledBindingOption", (void *)&g_pa_str_ptrs[156], 1 },
-    { "_NSContainsRect", (void *)pa_ret_0, 0 },
+    { "_NSContainsRect", (void *)cm_CGRectContainsRect, 11 },
     { "_NSContentArrayBinding", (void *)&g_pa_str_ptrs[157], 1 },
     { "_NSContentBinding", (void *)&g_pa_str_ptrs[158], 1 },
     { "_NSContentObjectsBinding", (void *)&g_pa_str_ptrs[159], 1 },
@@ -2463,7 +2750,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_NSCreateMapTable", (void *)pa_ret_0, 0 },
     { "_NSDebugDescriptionErrorKey", (void *)&g_pa_str_ptrs[163], 1 },
     { "_NSDeviceRGBColorSpace", (void *)&g_pa_str_ptrs[164], 1 },
-    { "_NSDivideRect", (void *)pa_ret_0, 0 },
+    { "_NSDivideRect", (void *)cm_CGRectDivide, 12 },
     { "_NSDocumentTypeDocumentAttribute", (void *)&g_pa_str_ptrs[165], 1 },
     { "_NSDraggingImageComponentIconKey", (void *)&g_pa_str_ptrs[166], 1 },
     { "_NSDrawNinePartImage", (void *)pa_ret_0, 0 },
@@ -2539,6 +2826,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_NSImageNameGoRightTemplate", (void *)pa_ret_0, 0 },
     { "_NSImageNameNetwork", (void *)pa_ret_0, 0 },
     { "_NSImageNamePreferencesGeneral", (void *)pa_ret_0, 0 },
+    { "_NSImageNameStopProgressTemplate", (void *)&g_pa_str_ptrs[941], 1 },
     { "_NSImageNameTouchBarAudioOutputVolumeHighTemplate", (void *)pa_ret_0, 0 },
     { "_NSImageNameTouchBarAudioOutputVolumeLowTemplate", (void *)pa_ret_0, 0 },
     { "_NSImageNameTouchBarAudioOutputVolumeMediumTemplate", (void *)pa_ret_0, 0 },
@@ -2551,18 +2839,18 @@ static const pa_export_t g_pa_exports[] = {
     { "_NSImageNameTouchBarRewindTemplate", (void *)pa_ret_0, 0 },
     { "_NSInitialValueBinding", (void *)&g_pa_str_ptrs[192], 1 },
     { "_NSInsertedObjectsKey", (void *)&g_pa_str_ptrs[193], 1 },
-    { "_NSInsetRect", (void *)pa_ret_0, 0 },
+    { "_NSInsetRect", (void *)cm_CGRectInset, 9 },
     { "_NSIntegerMapKeyCallBacks", (void *)pa_ret_0, 0 },
     { "_NSIntegerMapValueCallBacks", (void *)pa_ret_0, 0 },
     { "_NSIntegralRect", (void *)pa_ret_0, 0 },
     { "_NSIntegralRectWithOptions", (void *)pa_ret_0, 0 },
     { "_NSInternalInconsistencyException", (void *)&g_pa_str_ptrs[194], 1 },
     { "_NSIntersectionRange", (void *)pa_ret_0, 0 },
-    { "_NSIntersectionRect", (void *)pa_ret_0, 0 },
-    { "_NSIntersectsRect", (void *)pa_ret_0, 0 },
+    { "_NSIntersectionRect", (void *)cm_CGRectIntersection, 10 },
+    { "_NSIntersectsRect", (void *)cm_CGRectIntersectsRect, 11 },
     { "_NSInvalidArgumentException", (void *)&g_pa_str_ptrs[195], 1 },
     { "_NSInvalidUnarchiveOperationException", (void *)&g_pa_str_ptrs[196], 1 },
-    { "_NSIsEmptyRect", (void *)pa_ret_0, 0 },
+    { "_NSIsEmptyRect", (void *)cm_CGRectIsEmpty, 8 },
     { "_NSKernAttributeName", (void *)&g_pa_str_ptrs[197], 1 },
     { "_NSKeyValueChangeIndexesKey", (void *)&g_pa_str_ptrs[198], 1 },
     { "_NSKeyValueChangeKindKey", (void *)&g_pa_str_ptrs[199], 1 },
@@ -2636,6 +2924,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_NSOutlineViewItemWillExpandNotification", (void *)&g_pa_str_ptrs[231], 1 },
     { "_NSOutlineViewSelectionDidChangeNotification", (void *)&g_pa_str_ptrs[232], 1 },
     { "_NSPasteboardNameDrag", (void *)pa_ret_0, 0 },
+    { "_NSPasteboardNameFind", (void *)&g_pa_str_ptrs[942], 1 },
     { "_NSPasteboardNameGeneral", (void *)pa_ret_0, 0 },
     { "_NSPasteboardTypeColor", (void *)&g_pa_str_ptrs[233], 1 },
     { "_NSPasteboardTypeFileURL", (void *)&g_pa_str_ptrs[234], 1 },
@@ -2656,9 +2945,12 @@ static const pa_export_t g_pa_exports[] = {
     { "_NSRangeException", (void *)&g_pa_str_ptrs[243], 1 },
     { "_NSRecoveryAttempterErrorKey", (void *)&g_pa_str_ptrs[244], 1 },
     { "_NSRectClip", (void *)pa_ret_0, 0 },
-    { "_NSRectFillList", (void *)pa_ret_0, 0 },
-    { "_NSRectFillListUsingOperation", (void *)pa_ret_0, 0 },
-    { "_NSRectFillUsingOperation", (void *)pa_ret_0, 0 },
+    { "_NSRectFillList", (void *)cm_NSRectFillList, 0 },
+    { "_NSRectFillListUsingOperation", (void *)cm_NSRectFillList, 0 },
+    { "_NSRectFillListWithColors", (void *)cm_NSRectFillListWithColors, 0 },
+    { "_NSRectFillListWithColorsUsingOperation", (void *)cm_NSRectFillListWithColorsUsingOperation, 0 },
+    { "_NSRectFillListWithGrays", (void *)cm_NSRectFillListWithGrays, 0 },
+    { "_NSRectFillUsingOperation", (void *)cm_NSRectFill, 8 },
     { "_NSRectFromString", (void *)pa_ret_0, 0 },
     { "_NSRefreshedObjectsKey", (void *)&g_pa_str_ptrs[245], 1 },
     { "_NSResetHashTable", (void *)pa_ret_0, 0 },
@@ -2815,9 +3107,12 @@ static const pa_export_t g_pa_exports[] = {
     { "_NSWorkspaceDidMountNotification", (void *)&g_pa_str_ptrs[335], 1 },
     { "_NSWorkspaceDidRenameVolumeNotification", (void *)&g_pa_str_ptrs[336], 1 },
     { "_NSWorkspaceDidUnmountNotification", (void *)&g_pa_str_ptrs[337], 1 },
+    { "_NSWorkspaceDidWakeNotification", (void *)&g_pa_str_ptrs[943], 1 },
+    { "_NSWorkspaceRecycleOperation", (void *)&g_pa_str_ptrs[944], 1 },
     { "_NSWorkspaceVolumeLocalizedNameKey", (void *)&g_pa_str_ptrs[338], 1 },
     { "_NSWorkspaceVolumeOldURLKey", (void *)&g_pa_str_ptrs[339], 1 },
     { "_NSWorkspaceVolumeURLKey", (void *)&g_pa_str_ptrs[340], 1 },
+    { "_NSWorkspaceWillPowerOffNotification", (void *)&g_pa_str_ptrs[945], 1 },
     { "_NSWorkspaceWillUnmountNotification", (void *)&g_pa_str_ptrs[341], 1 },
     { "_NSXMLParserErrorDomain", (void *)&g_pa_str_ptrs[342], 1 },
     { "_NSZeroPoint", (void *)&g_pa_str_ptrs[343], 1 },
@@ -2833,11 +3128,17 @@ static const pa_export_t g_pa_exports[] = {
     { "_OBJC_IVAR_$_NSSliderCell._trackRect", (void *)&g_pa_ivars[3], 1 },
     { "_OBJC_IVAR_$_NSTableView._tableColumns", (void *)&g_pa_ivars[4], 1 },
     { "_OBJC_IVAR_$_NSTokenAttachmentCell._tacFlags", (void *)&g_pa_ivars[5], 1 },
+    { "_OSAtomicAdd64", (void *)pa_OSAtomicAdd64, 0 },
+    { "_OSAtomicDecrement32", (void *)pa_OSAtomicDecrement32, 0 },
+    { "_OSAtomicDecrement64", (void *)pa_OSAtomicDecrement64, 0 },
     { "_OSAtomicDequeue", (void *)pa_ret_0, 0 },
     { "_OSAtomicEnqueue", (void *)pa_ret_0, 0 },
     { "_OSAtomicFifoDequeue", (void *)pa_ret_0, 0 },
     { "_OSAtomicFifoEnqueue", (void *)pa_ret_0, 0 },
+    { "_OSAtomicIncrement32", (void *)pa_OSAtomicIncrement32, 0 },
     { "_OSAtomicIncrement64", (void *)pa_ret_0, 0 },
+    { "_OSAtomicIncrement64Barrier", (void *)pa_OSAtomicIncrement64Barrier, 0 },
+    { "_OSMemoryBarrier", (void *)pa_OSMemoryBarrier, 0 },
     { "_PHAssetPropertySetGridMetadata", (void *)pa_ret_0, 0 },
     { "_PHImageErrorKey", (void *)pa_ret_0, 0 },
     { "_PHImageFileURLKey", (void *)pa_ret_0, 0 },
@@ -2857,9 +3158,14 @@ static const pa_export_t g_pa_exports[] = {
     { "_SCNetworkReachabilityScheduleWithRunLoop", (void *)pa_ret_0, 0 },
     { "_SCNetworkReachabilitySetCallback", (void *)pa_ret_0, 0 },
     { "_SCNetworkReachabilityUnscheduleFromRunLoop", (void *)pa_ret_0, 0 },
+    { "_SMJobBless", (void *)pa_ret_0, 0 },
+    { "_SMJobCopyDictionary", (void *)pa_ret_0, 0 },
     { "_SNClassifierIdentifierVersion1", (void *)pa_ret_0, 0 },
+    { "_SecCodeCopySigningInformation", (void *)pa_ret_0, 0 },
     { "_SecCopyErrorMessageString", (void *)pa_ret_0, 0 },
     { "_SecEncodeTransformCreate", (void *)pa_ret_0, 0 },
+    { "_SecRequirementCopyString", (void *)pa_ret_0, 0 },
+    { "_SecStaticCodeCheckValidityWithErrors", (void *)pa_ret_0, 0 },
     { "_SecTransformSetAttribute", (void *)pa_ret_0, 0 },
     { "_SetComponentInstanceStorage", (void *)pa_ret_0, 0 },
     { "_SetEventParameter", (void *)pa_ret_0, 0 },
@@ -2871,6 +3177,43 @@ static const pa_export_t g_pa_exports[] = {
     { "_TSMKeyTranslateWithInputSource", (void *)pa_ret_0, 0 },
     { "_TSMProcessRawKeyCode", (void *)pa_ret_0, 0 },
     { "_TSMSetDeadKeyState", (void *)pa_ret_0, 0 },
+    { "_TclFreeObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_AddErrorInfo", (void *)pa_ret_0, 0 },
+    { "_Tcl_Alloc", (void *)pa_Tcl_Alloc, 0 },
+    { "_Tcl_AppendPrintfToObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_AppendToObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_CreateInterp", (void *)pa_Tcl_CreateInterp, 0 },
+    { "_Tcl_CreateObjCommand", (void *)pa_ret_0, 0 },
+    { "_Tcl_DeleteInterp", (void *)pa_ret_0, 0 },
+    { "_Tcl_DictObjGet", (void *)pa_ret_0, 0 },
+    { "_Tcl_Eval", (void *)pa_ret_0, 0 },
+    { "_Tcl_EvalFile", (void *)pa_ret_0, 0 },
+    { "_Tcl_EvalObjEx", (void *)pa_ret_0, 0 },
+    { "_Tcl_Free", (void *)pa_Tcl_Free, 0 },
+    { "_Tcl_GetByteArrayFromObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_GetCommandInfo", (void *)pa_ret_0, 0 },
+    { "_Tcl_GetDoubleFromObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_GetIntFromObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_GetLongFromObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_GetReturnOptions", (void *)pa_ret_0, 0 },
+    { "_Tcl_GetString", (void *)pa_ret_0, 0 },
+    { "_Tcl_GetStringFromObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_GetStringResult", (void *)pa_Tcl_GetStringResult, 0 },
+    { "_Tcl_GetTime", (void *)pa_ret_0, 0 },
+    { "_Tcl_Init", (void *)pa_ret_0, 0 },
+    { "_Tcl_LimitSetTime", (void *)pa_ret_0, 0 },
+    { "_Tcl_LimitTypeSet", (void *)pa_ret_0, 0 },
+    { "_Tcl_NewBooleanObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_NewByteArrayObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_NewDoubleObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_NewIntObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_NewStringObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_NewWideIntObj", (void *)pa_ret_0, 0 },
+    { "_Tcl_ObjPrintf", (void *)pa_ret_0, 0 },
+    { "_Tcl_Realloc", (void *)pa_Tcl_Realloc, 0 },
+    { "_Tcl_SetErrno", (void *)pa_ret_0, 0 },
+    { "_Tcl_SetObjResult", (void *)pa_ret_0, 0 },
+    { "_Tcl_WrongNumArgs", (void *)pa_ret_0, 0 },
     { "_TickCount", (void *)pa_ret_0, 0 },
     { "_UCConvertCFAbsoluteTimeToSeconds", (void *)pa_ret_0, 0 },
     { "_UCConvertCFAbsoluteTimeToUTCDateTime", (void *)pa_ret_0, 0 },
@@ -2886,6 +3229,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_UTTypeConformsTo", (void *)&g_pa_str_ptrs[350], 1 },
     { "_UTTypeCopyPreferredTagWithClass", (void *)pa_ret_0, 0 },
     { "_UTTypeData", (void *)&g_pa_str_ptrs[351], 1 },
+    { "_UTTypeEqual", (void *)pa_ret_0, 0 },
     { "_UTTypeGIF", (void *)&g_pa_str_ptrs[352], 1 },
     { "_UTTypeHEIC", (void *)&g_pa_str_ptrs[353], 1 },
     { "_UTTypeICNS", (void *)&g_pa_str_ptrs[354], 1 },
@@ -2961,6 +3305,7 @@ static const pa_export_t g_pa_exports[] = {
     { "__SparseSpMV_Double", (void *)pa_ret_0, 0 },
     { "__SparseSymbolicFactorSymmetric", (void *)pa_ret_0, 0 },
     { "__SparseTrap", (void *)pa_ret_0, 0 },
+    { "___NSArray0__", (void *)&g_pa_empty_nsarray, 1 },
     { "___atomic_load", (void *)pa_ret_0, 0 },
     { "___atomic_store", (void *)pa_ret_0, 0 },
     { "___cospi", (void *)pa_ret_0, 0 },
@@ -2971,9 +3316,12 @@ static const pa_export_t g_pa_exports[] = {
     { "___cxa_rethrow", (void *)pa_ret_0, 0 },
     { "___divdc3", (void *)pa_ret_0, 0 },
     { "___divsc3", (void *)pa_ret_0, 0 },
+    { "___divti3", (void *)pa_ret_0, 0 },
     { "___dynamic_cast", (void *)pa_ret_0, 0 },
     { "___exp10", (void *)pa_ret_0, 0 },
     { "___exp10f", (void *)pa_ret_0, 0 },
+    { "___extendhfsf2", (void *)pa_ret_0, 0 },
+    { "___floatuntixf", (void *)pa_ret_0, 0 },
     { "___invert_d3", (void *)pa_ret_0, 0 },
     { "___invert_f3", (void *)pa_ret_0, 0 },
     { "___invert_f4", (void *)pa_ret_0, 0 },
@@ -2981,16 +3329,18 @@ static const pa_export_t g_pa_exports[] = {
     { "___isinff", (void *)pa_ret_0, 0 },
     { "___isnand", (void *)pa_ret_0, 0 },
     { "___maskrune", (void *)pa_ret_0, 0 },
-    { "___memcpy_chk", (void *)pa_ret_0, 0 },
-    { "___memmove_chk", (void *)pa_ret_0, 0 },
-    { "___memset_chk", (void *)pa_ret_0, 0 },
+    { "___memcpy_chk", (void *)pa_memcpy_chk, 0 },
+    { "___memmove_chk", (void *)pa_memmove_chk, 0 },
+    { "___memset_chk", (void *)pa_memset_chk, 0 },
     { "___muldc3", (void *)pa_ret_0, 0 },
     { "___mulsc3", (void *)pa_ret_0, 0 },
     { "___powidf2", (void *)pa_ret_0, 0 },
     { "___powisf2", (void *)pa_ret_0, 0 },
     { "___sincosf_stret", (void *)pa_ret_0, 0 },
     { "___sincospi_stret", (void *)pa_ret_0, 0 },
-    { "___strlcpy_chk", (void *)pa_ret_0, 0 },
+    { "___sprintf_chk", (void *)pa_ret_0, 0 },
+    { "___strlcat_chk", (void *)pa_strlcat_chk, 0 },
+    { "___strlcpy_chk", (void *)pa_strlcpy_chk, 0 },
     { "___tolower", (void *)pa_ret_0, 0 },
     { "___toupper", (void *)pa_ret_0, 0 },
     { "___udivti3", (void *)pa_ret_0, 0 },
@@ -3003,16 +3353,20 @@ static const pa_export_t g_pa_exports[] = {
     { "__dyld_get_image_name", (void *)pa_ret_0, 0 },
     { "__dyld_get_image_vmaddr_slide", (void *)pa_ret_0, 0 },
     { "__dyld_image_count", (void *)pa_ret_0, 0 },
+    { "__dyld_register_func_for_add_image", (void *)pa_ret_0, 0 },
     { "__objc_autoreleasePoolPop", (void *)pa_ret_0, 0 },
     { "__objc_autoreleasePoolPush", (void *)pa_ret_0, 0 },
+    { "__objc_empty_vtable", (void *)g_pa_empty_vtable, 1 },
     { "__objc_msgForward", (void *)pa_ret_0, 0 },
     { "__objc_msgForward_stret", (void *)pa_ret_0, 0 },
     { "__os_activity_create", (void *)pa_ret_0, 0 },
     { "__os_activity_label_useraction", (void *)pa_ret_0, 0 },
     { "__os_activity_none", (void *)pa_ret_0, 0 },
+    { "__os_log_create", (void *)pa_ret_0, 0 },
     { "__os_log_debug_impl", (void *)&g_pa_str_ptrs[379], 1 },
     { "__os_log_default", (void *)&g_pa_str_ptrs[380], 1 },
     { "__os_log_fault_impl", (void *)&g_pa_str_ptrs[381], 1 },
+    { "__os_log_internal", (void *)pa_ret_0, 0 },
     { "__os_signpost_emit_with_name_impl", (void *)pa_ret_0, 0 },
     { "__simd_exp2_f4", (void *)pa_ret_0, 0 },
     { "__simd_log2_f4", (void *)pa_ret_0, 0 },
@@ -3051,15 +3405,24 @@ static const pa_export_t g_pa_exports[] = {
     { "_cblas_dgemv$NEWLAPACK$ILP64", (void *)pa_ret_0, 0 },
     { "_cblas_scopy", (void *)pa_ret_0, 0 },
     { "_cbrt", (void *)pa_ret_0, 0 },
+    { "_ceill", (void *)comac_sysv_ceill, 1 },
+    { "_chmod", (void *)pa_ret_0, 0 },
     { "_clGetDeviceIDs", (void *)pa_ret_0, 0 },
+    { "_class_addProperty", (void *)pa_ret_0, 0 },
+    { "_class_addProtocol", (void *)pa_ret_0, 0 },
     { "_class_copyMethodList", (void *)pa_ret_0, 0 },
     { "_class_copyPropertyList", (void *)pa_ret_0, 0 },
     { "_class_createInstance", (void *)pa_ret_0, 0 },
     { "_class_getClassMethod", (void *)pa_ret_0, 0 },
     { "_class_getInstanceMethod", (void *)pa_ret_0, 0 },
+    { "_class_getInstanceSize", (void *)pa_class_getInstanceSize, 0 },
+    { "_class_getInstanceVariable", (void *)pa_ret_0, 0 },
+    { "_class_getIvarLayout", (void *)pa_ret_0, 0 },
     { "_class_getMethodImplementation", (void *)pa_ret_0, 0 },
     { "_class_getProperty", (void *)pa_ret_0, 0 },
+    { "_class_isMetaClass", (void *)pa_ret_0, 0 },
     { "_class_replaceMethod", (void *)pa_ret_0, 0 },
+    { "_class_respondsToSelector", (void *)pa_class_respondsToSelector, 0 },
     { "_clock", (void *)pa_ret_0, 0 },
     { "_compress", (void *)pa_ret_0, 0 },
     { "_compress2", (void *)pa_ret_0, 0 },
@@ -3079,6 +3442,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_deflateInit2_", (void *)pa_ret_0, 0 },
     { "_deflateInit_", (void *)pa_ret_0, 0 },
     { "_deflateReset", (void *)pa_ret_0, 0 },
+    { "_devname_r", (void *)pa_ret_0, 0 },
     { "_dgeev$NEWLAPACK$ILP64", (void *)pa_ret_0, 0 },
     { "_dgeev_", (void *)pa_ret_0, 0 },
     { "_dgesdd_", (void *)pa_ret_0, 0 },
@@ -3123,15 +3487,21 @@ static const pa_export_t g_pa_exports[] = {
     { "_exp2f", (void *)pa_ret_0, 0 },
     { "_exp2l", (void *)pa_ret_0, 0 },
     { "_expf", (void *)pa_ret_0, 0 },
+    { "_expm1", (void *)pa_expm1, 0 },
     { "_fclonefileat", (void *)pa_ret_0, 0 },
     { "_fcopyfile", (void *)pa_ret_0, 0 },
     { "_fdopen", (void *)pa_ret_0, 0 },
     { "_fegetround", (void *)pa_ret_0, 0 },
     { "_fesetround", (void *)pa_ret_0, 0 },
     { "_fgetattrlist", (void *)pa_ret_0, 0 },
+    { "_fileno", (void *)pa_fileno, 0 },
+    { "_fileport_makefd", (void *)pa_ret_0, 0 },
+    { "_floorl", (void *)comac_sysv_floorl, 1 },
     { "_fma", (void *)pa_ret_0, 0 },
+    { "_fmaxl", (void *)pa_ret_0, 0 },
+    { "_fminl", (void *)pa_ret_0, 0 },
     { "_fmodf", (void *)pa_ret_0, 0 },
-    { "_fmodl", (void *)pa_ret_0, 0 },
+    { "_fmodl", (void *)comac_sysv_fmodl, 1 },
     { "_fmtcheck", (void *)pa_ret_0, 0 },
     { "_fnmatch", (void *)pa_ret_0, 0 },
     { "_fpathconf", (void *)pa_ret_0, 0 },
@@ -3142,6 +3512,10 @@ static const pa_export_t g_pa_exports[] = {
     { "_fsgetpath", (void *)pa_ret_0, 0 },
     { "_fsync", (void *)pa_ret_0, 0 },
     { "_ftello", (void *)pa_ret_0, 0 },
+    { "_fts_close$INODE64", (void *)pa_ret_0, 0 },
+    { "_fts_open$INODE64", (void *)pa_ret_0, 0 },
+    { "_fts_read$INODE64", (void *)pa_ret_0, 0 },
+    { "_futimes", (void *)pa_ret_0, 0 },
     { "_getattrlist", (void *)pa_ret_0, 0 },
     { "_getattrlistbulk", (void *)pa_ret_0, 0 },
     { "_getfsstat$INODE64", (void *)pa_ret_0, 0 },
@@ -3154,6 +3528,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_getpwuid_r", (void *)pa_ret_0, 0 },
     { "_getrlimit", (void *)pa_ret_0, 0 },
     { "_getrusage", (void *)pa_ret_0, 0 },
+    { "_getsectiondata", (void *)pa_ret_0, 0 },
     { "_glActiveTexture", (void *)pa_ret_0, 0 },
     { "_glActiveTextureARB", (void *)pa_ret_0, 0 },
     { "_glAttachObjectARB", (void *)pa_ret_0, 0 },
@@ -3336,6 +3711,8 @@ static const pa_export_t g_pa_exports[] = {
     { "_gluTessProperty", (void *)pa_ret_0, 0 },
     { "_gluTessVertex", (void *)pa_ret_0, 0 },
     { "_gmtime", (void *)pa_ret_0, 0 },
+    { "_hash_create", (void *)pa_ret_0, 0 },
+    { "_hash_search", (void *)pa_ret_0, 0 },
     { "_host_info", (void *)pa_ret_0, 0 },
     { "_host_page_size", (void *)pa_ret_0, 0 },
     { "_host_statistics", (void *)pa_ret_0, 0 },
@@ -3353,7 +3730,10 @@ static const pa_export_t g_pa_exports[] = {
     { "_inflateReset", (void *)pa_ret_0, 0 },
     { "_inflateReset2", (void *)pa_ret_0, 0 },
     { "_inflateValidate", (void *)pa_ret_0, 0 },
+    { "_ioctl", (void *)pa_ret_0, 0 },
     { "_issetugid", (void *)pa_ret_0, 0 },
+    { "_ivar_getName", (void *)pa_ret_0, 0 },
+    { "_ivar_getOffset", (void *)pa_ret_0, 0 },
     { "_kAudioComponentInstanceInvalidationNotification", (void *)&g_pa_str_ptrs[382], 1 },
     { "_kCAAlignmentCenter", (void *)&g_pa_str_ptrs[383], 1 },
     { "_kCAAlignmentJustified", (void *)&g_pa_str_ptrs[384], 1 },
@@ -3417,6 +3797,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_kCFAllocatorSystemDefault", (void *)&g_pa_str_ptrs[442], 1 },
     { "_kCFCopyStringBagCallBacks", (void *)&g_pa_str_ptrs[443], 1 },
     { "_kCFCopyStringDictionaryKeyCallBacks", (void *)&g_pa_str_ptrs[444], 1 },
+    { "_kCFCoreFoundationVersionNumber", (void *)&g_pa_cf_ver, 1 },
     { "_kCFErrorLocalizedFailureReasonKey", (void *)&g_pa_str_ptrs[445], 1 },
     { "_kCFGregorianCalendar", (void *)&g_pa_str_ptrs[446], 1 },
     { "_kCFPreferencesAnyApplication", (void *)&g_pa_str_ptrs[447], 1 },
@@ -3711,6 +4092,12 @@ static const pa_export_t g_pa_exports[] = {
     { "_kColorSyncTransformSimplifiedConversionData", (void *)&g_pa_str_ptrs[736], 1 },
     { "_kColorSyncTransformTag", (void *)&g_pa_str_ptrs[737], 1 },
     { "_kColorSyncTransformUseITU709OETF", (void *)&g_pa_str_ptrs[738], 1 },
+    { "_kDADiskDescriptionBusNameKey", (void *)&g_pa_str_ptrs[946], 1 },
+    { "_kDADiskDescriptionMediaBSDNameKey", (void *)&g_pa_str_ptrs[947], 1 },
+    { "_kDADiskDescriptionMediaNameKey", (void *)&g_pa_str_ptrs[948], 1 },
+    { "_kDADiskDescriptionMediaWholeKey", (void *)&g_pa_str_ptrs[949], 1 },
+    { "_kDADiskDescriptionVolumeNameKey", (void *)&g_pa_str_ptrs[950], 1 },
+    { "_kDADiskDescriptionVolumeNetworkKey", (void *)&g_pa_str_ptrs[951], 1 },
     { "_kDADiskDescriptionVolumeUUIDKey", (void *)&g_pa_str_ptrs[739], 1 },
     { "_kIOMainPortDefault", (void *)&g_pa_str_ptrs[740], 1 },
     { "_kIOSurfaceAllocSize", (void *)&g_pa_str_ptrs[741], 1 },
@@ -3817,7 +4204,9 @@ static const pa_export_t g_pa_exports[] = {
     { "_kTISPropertyInputSourceLanguages", (void *)&g_pa_str_ptrs[842], 1 },
     { "_kTISPropertyKeyLayoutNumber", (void *)&g_pa_str_ptrs[843], 1 },
     { "_kUTTagClassOSType", (void *)&g_pa_str_ptrs[844], 1 },
+    { "_kUTTypeApplication", (void *)&g_pa_str_ptrs[952], 1 },
     { "_kUTTypeAudio", (void *)&g_pa_str_ptrs[845], 1 },
+    { "_kUTTypeBundle", (void *)&g_pa_str_ptrs[953], 1 },
     { "_kUTTypeFileURL", (void *)&g_pa_str_ptrs[846], 1 },
     { "_kUTTypeResolvable", (void *)&g_pa_str_ptrs[847], 1 },
     { "_kVTAlphaChannelMode_PremultipliedAlpha", (void *)&g_pa_str_ptrs[848], 1 },
@@ -3912,8 +4301,11 @@ static const pa_export_t g_pa_exports[] = {
     { "_kdebug_trace", (void *)pa_ret_0, 0 },
     { "_kevent64", (void *)pa_ret_0, 0 },
     { "_kqueue", (void *)pa_ret_0, 0 },
+    { "_lchmod", (void *)pa_ret_0, 0 },
     { "_ldexp", (void *)pa_ret_0, 0 },
     { "_ldexpf", (void *)pa_ret_0, 0 },
+    { "_ldexpl", (void *)pa_ret_0, 0 },
+    { "_listxattr", (void *)pa_ret_0, 0 },
     { "_localtime", (void *)pa_ret_0, 0 },
     { "_log10f", (void *)pa_ret_0, 0 },
     { "_log1p", (void *)pa_ret_0, 0 },
@@ -3924,8 +4316,11 @@ static const pa_export_t g_pa_exports[] = {
     { "_lround", (void *)pa_ret_0, 0 },
     { "_lroundf", (void *)pa_ret_0, 0 },
     { "_mach_approximate_time", (void *)pa_ret_0, 0 },
+    { "_mach_error_string", (void *)pa_mach_error_string, 0 },
     { "_mach_host_self", (void *)pa_ret_0, 0 },
     { "_mach_msg", (void *)pa_ret_0, 0 },
+    { "_mach_msg_destroy", (void *)pa_ret_0, 0 },
+    { "_mach_msg_send", (void *)pa_ret_0, 0 },
     { "_mach_port_allocate", (void *)pa_ret_0, 0 },
     { "_mach_port_deallocate", (void *)pa_ret_0, 0 },
     { "_mach_port_insert_right", (void *)pa_ret_0, 0 },
@@ -3937,6 +4332,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_madvise", (void *)pa_ret_0, 0 },
     { "_malloc_default_purgeable_zone", (void *)pa_ret_0, 0 },
     { "_malloc_default_zone", (void *)pa_ret_0, 0 },
+    { "_malloc_good_size", (void *)pa_malloc_good_size, 0 },
     { "_malloc_make_nonpurgeable", (void *)pa_ret_0, 0 },
     { "_malloc_make_purgeable", (void *)pa_ret_0, 0 },
     { "_malloc_zone_free", (void *)pa_ret_0, 0 },
@@ -3947,9 +4343,9 @@ static const pa_export_t g_pa_exports[] = {
     { "_matrix_identity_float4x4", (void *)pa_ret_0, 0 },
     { "_mblen", (void *)pa_ret_0, 0 },
     { "_memmem", (void *)pa_ret_0, 0 },
-    { "_memset_pattern16", (void *)pa_ret_0, 0 },
-    { "_memset_pattern4", (void *)pa_ret_0, 0 },
-    { "_memset_pattern8", (void *)pa_ret_0, 0 },
+    { "_memset_pattern16", (void *)pa_memset_pattern16, 0 },
+    { "_memset_pattern4", (void *)pa_memset_pattern4, 0 },
+    { "_memset_pattern8", (void *)pa_memset_pattern8, 0 },
     { "_mergesort_b", (void *)pa_ret_0, 0 },
     { "_method_exchangeImplementations", (void *)pa_ret_0, 0 },
     { "_method_getDescription", (void *)pa_ret_0, 0 },
@@ -3957,6 +4353,12 @@ static const pa_export_t g_pa_exports[] = {
     { "_method_getName", (void *)pa_ret_0, 0 },
     { "_method_getTypeEncoding", (void *)pa_ret_0, 0 },
     { "_method_invoke", (void *)pa_ret_0, 0 },
+    { "_method_setImplementation", (void *)pa_ret_0, 0 },
+    { "_mig_dealloc_reply_port", (void *)pa_ret_0, 0 },
+    { "_mig_get_reply_port", (void *)pa_ret_0, 0 },
+    { "_mig_put_reply_port", (void *)pa_ret_0, 0 },
+    { "_mig_strncpy", (void *)pa_ret_0, 0 },
+    { "_mig_strncpy_zerofill", (void *)pa_ret_0, 0 },
     { "_mkpath_np", (void *)pa_ret_0, 0 },
     { "_mkstemp", (void *)pa_ret_0, 0 },
     { "_mkstemps", (void *)pa_ret_0, 0 },
@@ -3967,6 +4369,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_notify_get_state", (void *)pa_ret_0, 0 },
     { "_notify_register_dispatch", (void *)pa_ret_0, 0 },
     { "_objc_constructInstance", (void *)pa_ret_0, 0 },
+    { "_objc_copyClassNamesForImage", (void *)pa_ret_0, 0 },
     { "_objc_copyCppObjectAtomic", (void *)pa_ret_0, 0 },
     { "_objc_copyStruct", (void *)pa_ret_0, 0 },
     { "_objc_ehtype_vtable", (void *)pa_ret_0, 0 },
@@ -3974,16 +4377,25 @@ static const pa_export_t g_pa_exports[] = {
     { "_objc_getAssociatedObject", (void *)pa_ret_0, 0 },
     { "_objc_getClassList", (void *)pa_ret_0, 0 },
     { "_objc_getMetaClass", (void *)pa_ret_0, 0 },
+    { "_objc_getProtocol", (void *)pa_ret_0, 0 },
+    { "_objc_getRequiredClass", (void *)pa_objc_getRequiredClass, 0 },
+    { "_objc_initializeClassPair", (void *)pa_ret_0, 0 },
+    { "_objc_loadClassref", (void *)pa_ret_0, 0 },
     { "_objc_loadWeak", (void *)pa_ret_0, 0 },
     { "_objc_moveWeak", (void *)pa_ret_0, 0 },
+    { "_objc_readClassPair", (void *)pa_ret_0, 0 },
     { "_objc_setAssociatedObject", (void *)pa_ret_0, 0 },
+    { "_objc_setHook_getClass", (void *)pa_ret_0, 0 },
     { "_objc_setProperty_nonatomic", (void *)pa_ret_0, 0 },
     { "_objc_terminate", (void *)pa_ret_0, 0 },
     { "_object_dispose", (void *)pa_ret_0, 0 },
     { "_object_getClassName", (void *)pa_ret_0, 0 },
     { "_object_getIndexedIvars", (void *)pa_ret_0, 0 },
+    { "_object_getIvar", (void *)pa_ret_0, 0 },
     { "_object_setClass", (void *)pa_ret_0, 0 },
+    { "_object_setIvar", (void *)pa_ret_0, 0 },
     { "_os_activity_apply", (void *)pa_ret_0, 0 },
+    { "_os_release", (void *)pa_ret_0, 0 },
     { "_os_signpost_enabled", (void *)pa_ret_0, 0 },
     { "_os_signpost_id_generate", (void *)pa_ret_0, 0 },
     { "_os_unfair_lock_lock", (void *)pa_ret_0, 0 },
@@ -3996,6 +4408,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_powf", (void *)pa_ret_0, 0 },
     { "_powl", (void *)pa_ret_0, 0 },
     { "_pread", (void *)pa_ret_0, 0 },
+    { "_property_copyAttributeList", (void *)pa_ret_0, 0 },
     { "_property_getAttributes", (void *)pa_ret_0, 0 },
     { "_property_getName", (void *)pa_ret_0, 0 },
     { "_protocol_getMethodDescription", (void *)pa_ret_0, 0 },
@@ -4049,6 +4462,7 @@ static const pa_export_t g_pa_exports[] = {
     { "_sched_get_priority_min", (void *)pa_ret_0, 0 },
     { "_sched_yield", (void *)pa_ret_0, 0 },
     { "_searchfs", (void *)pa_ret_0, 0 },
+    { "_sel_getUid", (void *)pa_sel_getUid, 0 },
     { "_sel_isEqual", (void *)pa_ret_0, 0 },
     { "_semaphore_create", (void *)pa_ret_0, 0 },
     { "_semaphore_destroy", (void *)pa_ret_0, 0 },
@@ -4107,16 +4521,18 @@ static const pa_export_t g_pa_exports[] = {
     { "_srandom", (void *)pa_ret_0, 0 },
     { "_ssyevd_", (void *)pa_ret_0, 0 },
     { "_strcasestr", (void *)pa_ret_0, 0 },
+    { "_strcoll", (void *)pa_strcoll, 0 },
     { "_strcspn", (void *)pa_ret_0, 0 },
     { "_strerror", (void *)pa_ret_0, 0 },
-    { "_strlcat", (void *)pa_ret_0, 0 },
-    { "_strlcpy", (void *)pa_ret_0, 0 },
+    { "_strlcat", (void *)pa_strlcat, 0 },
+    { "_strlcpy", (void *)pa_strlcpy, 0 },
     { "_strnstr", (void *)pa_ret_0, 0 },
     { "_strpbrk", (void *)pa_ret_0, 0 },
     { "_strsep", (void *)pa_ret_0, 0 },
     { "_strspn", (void *)pa_ret_0, 0 },
     { "_strtof", (void *)pa_ret_0, 0 },
     { "_strtok", (void *)pa_ret_0, 0 },
+    { "_strtold", (void *)pa_ret_0, 0 },
     { "_swift_conformsToProtocol2", (void *)pa_ret_0, 0 },
     { "_swift_continuation_resume", (void *)pa_ret_0, 0 },
     { "_swift_defaultActor_deallocate", (void *)pa_ret_0, 0 },
@@ -4357,6 +4773,8 @@ static const pa_export_t g_pa_exports[] = {
     { "_vm_purgable_control", (void *)pa_ret_0, 0 },
     { "_vm_region_64", (void *)pa_ret_0, 0 },
     { "_vm_region_recurse_64", (void *)pa_ret_0, 0 },
+    { "_voucher_adopt", (void *)pa_ret_0, 0 },
+    { "_voucher_mach_msg_set", (void *)pa_ret_0, 0 },
     { "_vprintf", (void *)pa_ret_0, 0 },
     { "_vsnprintf", (void *)pa_ret_0, 0 },
     { "_vsyslog", (void *)pa_ret_0, 0 },
@@ -4372,7 +4790,22 @@ static const pa_export_t g_pa_exports[] = {
     { "_vvsincosf", (void *)pa_ret_0, 0 },
     { "_vvsqrt", (void *)pa_ret_0, 0 },
     { "_vvsqrtf", (void *)pa_ret_0, 0 },
+    { "_waitpid", (void *)pa_ret_0, 0 },
+    { "_warn", (void *)pa_ret_0, 0 },
+    { "_warnx", (void *)pa_ret_0, 0 },
     { "_writev", (void *)pa_ret_0, 0 },
+    { "_xar_close", (void *)pa_ret_0, 0 },
+    { "_xar_extract_tofile", (void *)pa_ret_0, 0 },
+    { "_xar_file_first", (void *)pa_ret_0, 0 },
+    { "_xar_file_next", (void *)pa_ret_0, 0 },
+    { "_xar_get_path", (void *)pa_ret_0, 0 },
+    { "_xar_iter_new", (void *)pa_ret_0, 0 },
+    { "_xar_open", (void *)pa_ret_0, 0 },
+    { "_xar_prop_get", (void *)pa_ret_0, 0 },
+    { "_xar_subdoc_first", (void *)pa_ret_0, 0 },
+    { "_xar_subdoc_name", (void *)pa_ret_0, 0 },
+    { "_xar_subdoc_next", (void *)pa_ret_0, 0 },
+    { "_xar_subdoc_prop_get", (void *)pa_ret_0, 0 },
     { "_xmlAddChild", (void *)pa_ret_0, 0 },
     { "_xmlBufferCreate", (void *)pa_ret_0, 0 },
     { "_xmlBufferFree", (void *)pa_ret_0, 0 },
@@ -4545,6 +4978,7 @@ static const pa_cls_def_t g_pa_classes[] = {
     { "NSAppleEventDescriptor", "NSObject" },
     { "NSAppleEventManager", "NSObject" },
     { "NSAppleScript", "NSObject" },
+    { "NSArchiver", "NSObject" },
     { "NSArrayController", "NSObject" },
     { "NSBindingSelectionMarker", "NSObject" },
     { "NSBrowser", "NSObject" },
@@ -4590,6 +5024,7 @@ static const pa_cls_def_t g_pa_classes[] = {
     { "NSFileVersion", "NSObject" },
     { "NSFileWrapper", "NSObject" },
     { "NSFontDescriptor", "NSObject" },
+    { "NSFontPanel", "NSWindow" },
     { "NSFormatter", "NSObject" },
     { "NSGestureRecognizer", "NSObject" },
     { "NSGetCommand", "NSObject" },
@@ -4611,7 +5046,8 @@ static const pa_cls_def_t g_pa_classes[] = {
     { "NSLevelIndicator", "NSObject" },
     { "NSLevelIndicatorCell", "NSObject" },
     { "NSLinguisticTagger", "NSObject" },
-    { "NSMapTable", "NSObject" },
+    { "NSMachBootstrapServer", "NSObject" },
+    { "NSMachPort", "NSObject" },
     { "NSMappingModel", "NSObject" },
     { "NSMatrix", "NSObject" },
     { "NSMeasurement", "NSObject" },
@@ -4652,7 +5088,7 @@ static const pa_cls_def_t g_pa_classes[] = {
     { "NSRulerView", "NSView" },
     { "NSScanner", "NSObject" },
     { "NSScriptClassDescription", "NSObject" },
-    { "NSScroller", "NSObject" },
+    { "NSScroller", "NSControl" },
     { "NSSearchField", "NSObject" },
     { "NSSearchFieldCell", "NSObject" },
     { "NSSecureTextField", "NSObject" },

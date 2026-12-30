@@ -264,6 +264,215 @@ static cm_id imp_nsarr_removeAt(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a
     return NULL;
 }
 
+typedef struct cm_fast_enum_state {
+    cm_usize  state;
+    cm_id    *itemsPtr;
+    cm_usize *mutationsPtr;
+    cm_usize  extra[5];
+} cm_fast_enum_state_t;
+
+static cm_usize g_enum_mutation_sentinel = 1;
+
+static cm_id imp_nsarr_fastEnum(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    cm_fast_enum_state_t *st = (cm_fast_enum_state_t *)a0;
+    cm_id *buf = (cm_id *)a1;
+    cm_usize len = a2;
+    if (!a || !st || !buf || len == 0 || st->state >= a->count) return NULL;
+    cm_usize n = 0;
+    while (n < len && st->state < a->count) {
+        buf[n++] = a->items[st->state++];
+    }
+    st->itemsPtr = buf;
+    st->mutationsPtr = &g_enum_mutation_sentinel;
+    return (cm_id)n;
+}
+static cm_id imp_nsarr_contains(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    if (!a || !a0) return NULL;
+    for (cm_usize i = 0; i < a->count; ++i) {
+        if (a->items[i] == (cm_id)a0) return (cm_id)1;
+    }
+    return NULL;
+}
+static cm_id imp_nsarr_indexOf(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    if (a && a0) {
+        for (cm_usize i = 0; i < a->count; ++i) {
+            if (a->items[i] == (cm_id)a0) return (cm_id)i;
+        }
+    }
+    return (cm_id)((~(cm_usize)0) >> 1); /* NSNotFound = NSIntegerMax */
+}
+static cm_id imp_nsarr_first(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    return (a && a->count > 0) ? a->items[0] : NULL;
+}
+static cm_id imp_nsarr_last(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    return (a && a->count > 0) ? a->items[a->count - 1] : NULL;
+}
+static cm_id imp_nsarr_setAtSub(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    if (!a || !a0) return NULL;
+    if (a1 < a->count) { a->items[a1] = cm_objc_retain((cm_id)a0); }
+    else if (a1 == a->count) { nsarr_append(a, (cm_id)a0); }
+    return NULL;
+}
+static cm_id imp_nsarr_insertAt(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    if (!a || !a0) return NULL;
+    if (a1 >= a->count) { nsarr_append(a, (cm_id)a0); return NULL; }
+    nsarr_append(a, a->items[a->count - 1]);
+    for (cm_usize i = a->count - 1; i > a1; --i) a->items[i] = a->items[i - 1];
+    a->items[a1] = cm_objc_retain((cm_id)a0);
+    return NULL;
+}
+static cm_id imp_nsarr_removeObj(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    if (!a || !a0) return NULL;
+    cm_usize w = 0;
+    for (cm_usize i = 0; i < a->count; ++i) {
+        if (a->items[i] != (cm_id)a0) a->items[w++] = a->items[i];
+    }
+    a->count = w;
+    return NULL;
+}
+static cm_id imp_nsarr_withArray(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    cm_id arr = cm_objc_allocInstance(cm_objc_className(self), sizeof(ns_array_data_t));
+    ns_array_data_t *dst = (ns_array_data_t *)cm_objc_instancePayload(arr);
+    ns_array_data_t *src = (ns_array_data_t *)cm_objc_instancePayload((cm_id)a0);
+    if (dst && src) {
+        for (cm_usize i = 0; i < src->count; ++i) nsarr_append(dst, src->items[i]);
+    }
+    return arr;
+}
+static cm_id imp_nsarr_sortedFunc(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    cm_id arr = imp_nsarr_withArray(cm_objc_getClass("NSMutableArray"), NULL, (cm_usize)self, 0, 0, 0);
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(arr);
+    void *cmp_fn = (void *)a0;
+    if (!a || !cmp_fn || a->count < 2) return arr;
+    /* Simple insertion sort invoking guest SysV comparator: NSComparisonResult cmp(id a, id b, void *ctx) */
+    for (cm_usize i = 1; i < a->count; ++i) {
+        cm_id key = a->items[i];
+        cm_isize j = (cm_isize)i - 1;
+        while (j >= 0) {
+            cm_isize r = (cm_isize)(cm_usize)comac_call_sysv_imp(cmp_fn, a->items[j], (const char *)key, a1, 0);
+            if (r > 0) {
+                a->items[j + 1] = a->items[j];
+                j--;
+            } else {
+                break;
+            }
+        }
+        a->items[j + 1] = key;
+    }
+    return arr;
+}
+static cm_id imp_nsarr_copy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return imp_nsarr_withArray(cm_objc_getClass("NSArray"), NULL, (cm_usize)self, 0, 0, 0);
+}
+static cm_id imp_nsarr_mutCopy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return imp_nsarr_withArray(cm_objc_getClass("NSMutableArray"), NULL, (cm_usize)self, 0, 0, 0);
+}
+static cm_id imp_nsset_initWithArray(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *dst = (ns_array_data_t *)cm_objc_instancePayload(self);
+    ns_array_data_t *src = (ns_array_data_t *)cm_objc_instancePayload((cm_id)a0);
+    if (dst && src) {
+        for (cm_usize i = 0; i < src->count; ++i) {
+            int dup = 0;
+            for (cm_usize k = 0; k < dst->count; ++k) {
+                if (dst->items[k] == src->items[i]) { dup = 1; break; }
+            }
+            if (!dup) nsarr_append(dst, src->items[i]);
+        }
+    }
+    return self;
+}
+static cm_id imp_nsset_allObjects(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return imp_nsarr_withArray(cm_objc_getClass("NSArray"), NULL, (cm_usize)self, 0, 0, 0);
+}
+static cm_id imp_nsarr_sortSel(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    cm_SEL cmp_sel = (cm_SEL)a0;
+    if (!a || !cmp_sel || a->count < 2) return NULL;
+    for (cm_usize i = 1; i < a->count; ++i) {
+        cm_id key = a->items[i];
+        cm_isize j = (cm_isize)i - 1;
+        while (j >= 0) {
+            cm_isize r = (cm_isize)(cm_usize)cm_objc_msgSend(a->items[j], cmp_sel, (cm_usize)key, 0, 0, 0);
+            if (r > 0) {
+                a->items[j + 1] = a->items[j];
+                j--;
+            } else {
+                break;
+            }
+        }
+        a->items[j + 1] = key;
+    }
+    return NULL;
+}
+static cm_id imp_nsarr_enumBlock(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    struct { void *isa; int flags; int res; void *invoke; } *blk = (void *)a0;
+    if (!a || !blk || !blk->invoke) return NULL;
+    cm_u8 stop = 0;
+    for (cm_usize i = 0; i < a->count && !stop; ++i) {
+        comac_call_sysv_imp(blk->invoke, blk, (const char *)a->items[i], i, (cm_usize)&stop);
+    }
+    return NULL;
+}
+static cm_id imp_nsdata_empty(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return cm_objc_msgSend(cm_objc_getClass("NSData"), cm_sel_registerName("dataWithBytes:length:"),
+                           (cm_usize)"", 0, 0, 0);
+}
+
+typedef struct ns_enum_data {
+    cm_id    arr;
+    cm_usize idx;
+} ns_enum_data_t;
+
+static cm_id make_ns_enumerator(cm_id arr) {
+    cm_id e = cm_objc_allocInstance("NSEnumerator", sizeof(ns_enum_data_t));
+    ns_enum_data_t *ed = (ns_enum_data_t *)cm_objc_instancePayload(e);
+    if (ed) { ed->arr = cm_objc_retain(arr); ed->idx = 0; }
+    return e;
+}
+static cm_id imp_nsenum_next(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_enum_data_t *ed = (ns_enum_data_t *)cm_objc_instancePayload(self);
+    if (!ed || !ed->arr) return NULL;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(ed->arr);
+    if (!a || ed->idx >= a->count) return NULL;
+    return a->items[ed->idx++];
+}
+static cm_id imp_nsenum_all(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_enum_data_t *ed = (ns_enum_data_t *)cm_objc_instancePayload(self);
+    return (ed && ed->arr) ? ed->arr : cm_objc_allocInstance("NSArray", sizeof(ns_array_data_t));
+}
+static cm_id imp_nsarr_objEnum(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return make_ns_enumerator(self);
+}
+
 /* ==================== NSDictionary / NSMutableDictionary ==================== */
 
 typedef struct ns_dict_pair { cm_id key; cm_id val; } ns_dict_pair_t;
@@ -276,7 +485,21 @@ typedef struct ns_dict_data {
 static int nskey_eq(cm_id a, cm_id b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
-    return strcmp(cm_objc_stringUTF8(a), cm_objc_stringUTF8(b)) == 0;
+    if (cm_objc_isKindOfClassName(a, "NSNumber") && cm_objc_isKindOfClassName(b, "NSNumber")) {
+        const ns_number_data_t *na = (const ns_number_data_t *)cm_objc_instancePayload(a);
+        const ns_number_data_t *nb = (const ns_number_data_t *)cm_objc_instancePayload(b);
+        if (na && nb) return (na->ival == nb->ival && na->dval == nb->dval) ? 1 : 0;
+    }
+    if (cm_objc_isKindOfClassName(a, "NSString") && cm_objc_isKindOfClassName(b, "NSString")) {
+        return strcmp(cm_objc_stringUTF8(a), cm_objc_stringUTF8(b)) == 0;
+    }
+    /* Support CFConstantString literal keys whose isa is external */
+    const char *sa = cm_objc_stringUTF8(a);
+    const char *sb = cm_objc_stringUTF8(b);
+    if (sa && sb && (sa[0] != '\0' || sb[0] != '\0')) {
+        return strcmp(sa, sb) == 0;
+    }
+    return 0;
 }
 
 static cm_id imp_nsdict_new(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -354,6 +577,115 @@ static cm_id imp_nsdict_allValues(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize
     }
     return arr;
 }
+static cm_id imp_nsdict_fastEnum(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a3;
+    ns_dict_data_t *d = (ns_dict_data_t *)cm_objc_instancePayload(self);
+    cm_fast_enum_state_t *st = (cm_fast_enum_state_t *)a0;
+    cm_id *buf = (cm_id *)a1;
+    cm_usize len = a2;
+    if (!d || !st || !buf || len == 0 || st->state >= d->count) return NULL;
+    cm_usize n = 0;
+    while (n < len && st->state < d->count) {
+        buf[n++] = d->pairs[st->state++].key;
+    }
+    st->itemsPtr = buf;
+    st->mutationsPtr = &g_enum_mutation_sentinel;
+    return (cm_id)n;
+}
+static cm_id imp_nsdict_keyEnum(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    return make_ns_enumerator(imp_nsdict_allKeys(self, _cmd, a0, a1, a2, a3));
+}
+static cm_id imp_nsdict_objEnum(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    return make_ns_enumerator(imp_nsdict_allValues(self, _cmd, a0, a1, a2, a3));
+}
+static cm_id imp_nsdict_initObjsForKeysCnt(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a3;
+    const cm_id *objs = (const cm_id *)a0;
+    const cm_id *keys = (const cm_id *)a1;
+    cm_usize cnt = a2;
+    if (objs && keys && cnt > 0 && cnt < 4096) {
+        for (cm_usize i = 0; i < cnt; ++i) {
+            if (keys[i] && objs[i]) {
+                imp_nsdict_setObj(self, NULL, (cm_usize)objs[i], (cm_usize)keys[i], 0, 0);
+            }
+        }
+    }
+    return self;
+}
+static cm_id imp_nsdict_withObjsForKeysCnt(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    cm_id d = cm_objc_allocInstance(cm_objc_className(self), sizeof(ns_dict_data_t));
+    return imp_nsdict_initObjsForKeysCnt(d, _cmd, a0, a1, a2, a3);
+}
+static cm_id imp_nsarr_initObjsCnt(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    const cm_id *objs = (const cm_id *)a0;
+    cm_usize cnt = a1;
+    if (a && objs && cnt > 0 && cnt < 4096) {
+        for (cm_usize i = 0; i < cnt; ++i) {
+            if (objs[i]) nsarr_append(a, objs[i]);
+        }
+    }
+    return self;
+}
+static cm_id imp_nsarr_withObjsCnt(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    cm_id arr = cm_objc_allocInstance(cm_objc_className(self), sizeof(ns_array_data_t));
+    return imp_nsarr_initObjsCnt(arr, _cmd, a0, a1, a2, a3);
+}
+static cm_id imp_nsval_withNonretained(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    return make_nsnum_int((cm_i64)(cm_usize)a0);
+}
+static cm_id imp_nsval_nonretained(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_number_data_t *d = (ns_number_data_t *)cm_objc_instancePayload(self);
+    return d ? (cm_id)(cm_usize)d->ival : NULL;
+}
+static cm_id imp_nsset_addObj(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    if (!a || !a0) return NULL;
+    for (cm_usize i = 0; i < a->count; ++i) {
+        if (a->items[i] == (cm_id)a0) return NULL;
+    }
+    nsarr_append(a, (cm_id)a0);
+    return NULL;
+}
+static cm_id imp_nsset_makePerform(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_array_data_t *a = (ns_array_data_t *)cm_objc_instancePayload(self);
+    cm_SEL sel = (cm_SEL)a0;
+    if (a && sel) {
+        for (cm_usize i = 0; i < a->count; ++i) {
+            if (a->items[i]) cm_objc_msgSend(a->items[i], sel, 0, 0, 0, 0);
+        }
+    }
+    return NULL;
+}
+static cm_id imp_ud_doubleForKey(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    cm_id v = cm_objc_msgSend(self, cm_sel_registerName("objectForKey:"), a0, 0, 0, 0);
+    double dv = 0.0;
+    if (v && cm_objc_isKindOfClassName(v, "NSNumber")) {
+        ns_number_data_t *nd = (ns_number_data_t *)cm_objc_instancePayload(v);
+        if (nd) dv = nd->dval;
+    }
+    cm_objc_set_return_double(dv);
+    return NULL;
+}
+static cm_id imp_nsnum_initInt(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    ns_number_data_t *d = (ns_number_data_t *)cm_objc_instancePayload(self);
+    if (d) { d->is_float = 0; d->ival = (cm_i64)(cm_isize)a0; d->dval = (double)d->ival; }
+    return self;
+}
+static cm_id imp_nsnum_initDbl(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_number_data_t *d = (ns_number_data_t *)cm_objc_instancePayload(self);
+    double v = cm_objc_get_fp_arg(0);
+    if (d) { d->is_float = 1; d->dval = v; d->ival = (cm_i64)v; }
+    return self;
+}
 static cm_id imp_nsdict_withDict(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)_cmd; (void)a1; (void)a2; (void)a3;
     cm_id nd = cm_objc_allocInstance(cm_objc_className(self), sizeof(ns_dict_data_t));
@@ -364,6 +696,14 @@ static cm_id imp_nsdict_withDict(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize 
         }
     }
     return nd;
+}
+static cm_id imp_nsdict_copy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return imp_nsdict_withDict(cm_objc_getClass("NSDictionary"), NULL, (cm_usize)self, 0, 0, 0);
+}
+static cm_id imp_nsdict_mutCopy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return imp_nsdict_withDict(cm_objc_getClass("NSMutableDictionary"), NULL, (cm_usize)self, 0, 0, 0);
 }
 
 /* ==================== NSData / NSDate ==================== */
@@ -396,6 +736,51 @@ static cm_id imp_nsdata_length(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1
     (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
     ns_data_payload_t *d = (ns_data_payload_t *)cm_objc_instancePayload(self);
     return (cm_id)(d ? d->len : 0);
+}
+static cm_id imp_nsdata_initBytes(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    ns_data_payload_t *d = (ns_data_payload_t *)cm_objc_instancePayload(self);
+    if (!d) return imp_nsdata_withBytes(cm_objc_getClass("NSData"), NULL, a0, a1, 0, 0);
+    if (d->bytes) { free(d->bytes); d->bytes = NULL; d->len = 0; }
+    if (a1 > 0) {
+        d->bytes = (cm_u8 *)malloc(a1);
+        if (d->bytes) {
+            if (a0) memcpy(d->bytes, (const void *)a0, a1);
+            else memset(d->bytes, 0, a1);
+            d->len = a1;
+        }
+    }
+    return self;
+}
+static cm_id imp_nsdata_initBytesNoCopy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    return imp_nsdata_initBytes(self, NULL, a0, a1, 0, 0);
+}
+static cm_id imp_nsdata_copy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_data_payload_t *d = (ns_data_payload_t *)cm_objc_instancePayload(self);
+    if (!d) return cm_objc_retain(self);
+    return imp_nsdata_withBytes(cm_objc_getClass("NSData"), NULL, (cm_usize)d->bytes, d->len, 0, 0);
+}
+static cm_id imp_nsdata_subdata(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a2; (void)a3;
+    ns_data_payload_t *d = (ns_data_payload_t *)cm_objc_instancePayload(self);
+    cm_usize loc = a0, len = a1;
+    if (!d || !d->bytes || loc >= d->len || len == 0) {
+        return imp_nsdata_withBytes(cm_objc_getClass("NSData"), NULL, (cm_usize)"", 0, 0, 0);
+    }
+    if (loc + len > d->len) len = d->len - loc;
+    return imp_nsdata_withBytes(cm_objc_getClass("NSData"), NULL, (cm_usize)(d->bytes + loc), len, 0, 0);
+}
+static cm_id imp_nsdata_getBytesRange(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a3;
+    ns_data_payload_t *d = (ns_data_payload_t *)cm_objc_instancePayload(self);
+    void *dst = (void *)a0;
+    cm_usize loc = a1, len = a2;
+    if (!d || !d->bytes || !dst || loc >= d->len || len == 0) return NULL;
+    if (loc + len > d->len) len = d->len - loc;
+    memcpy(dst, d->bytes + loc, len);
+    return NULL;
 }
 
 typedef struct ns_date_payload { double unix_sec; } ns_date_payload_t;
@@ -461,16 +846,53 @@ static cm_id imp_ud_sync(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_u
     return (cm_id)1;
 }
 
-/* ==================== NSNotificationCenter ==================== */
+/* ==================== NSNotification & NSNotificationCenter ==================== */
+
+typedef struct ns_notif_data {
+    cm_id name;
+    cm_id object;
+    cm_id user_info;
+} ns_notif_data_t;
+
+static cm_id make_nsnotif(cm_id name, cm_id object, cm_id user_info) {
+    cm_id o = cm_objc_allocInstance("NSNotification", sizeof(ns_notif_data_t));
+    ns_notif_data_t *d = (ns_notif_data_t *)cm_objc_instancePayload(o);
+    if (d) {
+        d->name = name ? cm_objc_retain(name) : make_nsstr("");
+        d->object = object;
+        d->user_info = user_info;
+    }
+    return o;
+}
+static cm_id imp_notif_create(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a3;
+    return make_nsnotif((cm_id)a0, (cm_id)a1, (cm_id)a2);
+}
+static cm_id imp_notif_name(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_notif_data_t *d = (ns_notif_data_t *)cm_objc_instancePayload(self);
+    return d ? d->name : make_nsstr("");
+}
+static cm_id imp_notif_obj(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_notif_data_t *d = (ns_notif_data_t *)cm_objc_instancePayload(self);
+    return d ? d->object : NULL;
+}
+static cm_id imp_notif_info(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    ns_notif_data_t *d = (ns_notif_data_t *)cm_objc_instancePayload(self);
+    return d ? d->user_info : NULL;
+}
 
 typedef struct notif_observer {
     cm_id  observer;
     cm_SEL sel;
+    cm_id  filter_obj;
     char   name[96];
 } notif_observer_t;
 
 static cm_id            g_notif_center = NULL;
-static notif_observer_t g_observers[64];
+static notif_observer_t g_observers[256];
 static cm_u32           g_observer_count = 0;
 
 static cm_id imp_nc_default(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
@@ -479,29 +901,48 @@ static cm_id imp_nc_default(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, c
     return g_notif_center;
 }
 static cm_id imp_nc_add(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
-    (void)self; (void)_cmd; (void)a3;
-    if (g_observer_count >= 64 || !a0 || !a1) return NULL;
+    (void)self; (void)_cmd;
+    if (g_observer_count >= 256 || !a0 || !a1) return NULL;
     g_observers[g_observer_count].observer = (cm_id)a0;
     g_observers[g_observer_count].sel = (cm_SEL)a1;
+    g_observers[g_observer_count].filter_obj = (cm_id)a3;
     snprintf(g_observers[g_observer_count].name, sizeof(g_observers[g_observer_count].name),
              "%s", a2 ? cm_objc_stringUTF8((cm_id)a2) : "");
     g_observer_count++;
     return NULL;
 }
 static cm_id imp_nc_post(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
-    (void)self; (void)_cmd; (void)a2; (void)a3;
+    (void)self; (void)_cmd; (void)a3;
     const char *name = a0 ? cm_objc_stringUTF8((cm_id)a0) : "";
-    for (cm_u32 i = 0; i < g_observer_count; ++i) {
-        if (g_observers[i].name[0] == '\0' || strcmp(g_observers[i].name, name) == 0) {
-            cm_objc_msgSend(g_observers[i].observer, g_observers[i].sel, a1, 0, 0, 0);
+    cm_id sender = (cm_id)a1;
+    cm_id note = make_nsnotif((cm_id)a0, sender, (cm_id)a2);
+    /* Snapshot matching targets first in case observers mutate registration during dispatch */
+    cm_id  targets[64];
+    cm_SEL sels[64];
+    cm_u32 n_hit = 0;
+    for (cm_u32 i = 0; i < g_observer_count && n_hit < 64u; ++i) {
+        int name_ok = (g_observers[i].name[0] == '\0' || strcmp(g_observers[i].name, name) == 0);
+        int obj_ok  = (g_observers[i].filter_obj == NULL || g_observers[i].filter_obj == sender);
+        if (name_ok && obj_ok) {
+            targets[n_hit] = g_observers[i].observer;
+            sels[n_hit] = g_observers[i].sel;
+            n_hit++;
         }
+    }
+    for (cm_u32 i = 0; i < n_hit; ++i) {
+        cm_objc_msgSend(targets[i], sels[i], (cm_usize)note, 0, 0, 0);
     }
     return NULL;
 }
 static cm_id imp_nc_remove(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
-    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    (void)self; (void)_cmd; (void)a3;
+    const char *name = a1 ? cm_objc_stringUTF8((cm_id)a1) : NULL;
+    cm_id obj = (cm_id)a2;
     for (cm_u32 i = 0; i < g_observer_count; ) {
-        if (g_observers[i].observer == (cm_id)a0) {
+        int match = (g_observers[i].observer == (cm_id)a0);
+        if (match && name && name[0] && strcmp(g_observers[i].name, name) != 0) match = 0;
+        if (match && obj && g_observers[i].filter_obj != obj) match = 0;
+        if (match) {
             for (cm_u32 j = i; j + 1 < g_observer_count; ++j) g_observers[j] = g_observers[j + 1];
             g_observer_count--;
         } else {
@@ -981,6 +1422,81 @@ static cm_id imp_nsstr_upper(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, 
     free(b);
     return res;
 }
+static cm_id imp_nsstr_subFrom(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    const char *s = cm_objc_stringUTF8(self);
+    if (!s) return make_nsstr("");
+    cm_usize n = strlen(s);
+    if (a0 >= n) return make_nsstr("");
+    return make_nsstr(s + a0);
+}
+static cm_id imp_nsstr_subTo(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    const char *s = cm_objc_stringUTF8(self);
+    if (!s || a0 == 0) return make_nsstr("");
+    cm_usize n = strlen(s);
+    if (a0 >= n) return make_nsstr(s);
+    char *b = (char *)malloc(a0 + 1);
+    if (!b) return make_nsstr("");
+    memcpy(b, s, a0);
+    b[a0] = '\0';
+    cm_id res = make_nsstr(b);
+    free(b);
+    return res;
+}
+static cm_id imp_nsstr_charAt(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    const char *s = cm_objc_stringUTF8(self);
+    if (!s) return NULL;
+    cm_usize n = strlen(s);
+    return (a0 < n) ? (cm_id)(cm_usize)(unsigned char)s[a0] : NULL;
+}
+static cm_id imp_nsstr_getCharsRange(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a3;
+    cm_u16 *buf = (cm_u16 *)a0;
+    cm_usize loc = a1;
+    cm_usize len = a2;
+    const char *s = cm_objc_stringUTF8(self);
+    if (!buf || !s || len == 0) return NULL;
+    cm_usize n = strlen(s);
+    for (cm_usize i = 0; i < len; ++i) {
+        buf[i] = (loc + i < n) ? (cm_u16)(unsigned char)s[loc + i] : 0u;
+    }
+    return NULL;
+}
+static cm_id imp_nsstr_getChars(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a1; (void)a2; (void)a3;
+    cm_u16 *buf = (cm_u16 *)a0;
+    const char *s = cm_objc_stringUTF8(self);
+    if (!buf || !s) return NULL;
+    cm_usize n = strlen(s);
+    for (cm_usize i = 0; i < n; ++i) buf[i] = (cm_u16)(unsigned char)s[i];
+    return NULL;
+}
+static cm_id imp_nsstr_initBytes(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a2; (void)a3;
+    const char *bytes = (const char *)a0;
+    cm_usize len = a1;
+    if (!bytes || len == 0) return make_nsstr("");
+    if (len > 262144u) len = 262144u;
+    char *buf = (char *)malloc(len + 1);
+    if (!buf) return make_nsstr("");
+    memcpy(buf, bytes, len);
+    buf[len] = '\0';
+    cm_id res = make_nsstr(buf);
+    free(buf);
+    return res;
+}
+static cm_id imp_nsstr_initBytesNoCopy(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a2;
+    cm_id res = imp_nsstr_initBytes(self, _cmd, a0, a1, a2, 0);
+    if ((a3 & 0xFFu) && a0) free((void *)a0);
+    return res;
+}
+static cm_id imp_nsstr_fsRep(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    return (cm_id)(cm_usize)cm_objc_stringUTF8(self);
+}
 static cm_id imp_nsstr_lastPath(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
     const char *s = cm_objc_stringUTF8(self);
@@ -1123,6 +1639,14 @@ void foundation_register_objc_classes(void) {
     cm_objc_registerMethod("NSString", "decomposedStringWithCompatibilityMapping", imp_nsstr_self);
     cm_objc_registerMethod("NSString", "lowercaseString", imp_nsstr_lower);
     cm_objc_registerMethod("NSString", "uppercaseString", imp_nsstr_upper);
+    cm_objc_registerMethod("NSString", "substringFromIndex:", imp_nsstr_subFrom);
+    cm_objc_registerMethod("NSString", "substringToIndex:", imp_nsstr_subTo);
+    cm_objc_registerMethod("NSString", "characterAtIndex:", imp_nsstr_charAt);
+    cm_objc_registerMethod("NSString", "getCharacters:", imp_nsstr_getChars);
+    cm_objc_registerMethod("NSString", "getCharacters:range:", imp_nsstr_getCharsRange);
+    cm_objc_registerMethod("NSString", "initWithBytes:length:encoding:", imp_nsstr_initBytes);
+    cm_objc_registerMethod("NSString", "initWithBytesNoCopy:length:encoding:freeWhenDone:", imp_nsstr_initBytesNoCopy);
+    cm_objc_registerMethod("NSString", "fileSystemRepresentation", imp_nsstr_fsRep);
     cm_objc_registerMethod("NSString", "lastPathComponent", imp_nsstr_lastPath);
     cm_objc_registerMethod("NSString", "stringByDeletingLastPathComponent", imp_nsstr_delLastPath);
     cm_objc_registerMethod("NSString", "pathExtension", imp_nsstr_pathExt);
@@ -1133,47 +1657,142 @@ void foundation_register_objc_classes(void) {
     cm_objc_registerMethod("NSString", "integerValue", imp_nsstr_intValue);
     cm_objc_registerMethod("NSString", "doubleValue", imp_nsstr_doubleValue);
 
+    cm_objc_registerMethod("NSNumber", "numberWithChar:", imp_nsnum_withInt);
+    cm_objc_registerMethod("NSNumber", "numberWithUnsignedChar:", imp_nsnum_withInteger);
+    cm_objc_registerMethod("NSNumber", "numberWithShort:", imp_nsnum_withInt);
+    cm_objc_registerMethod("NSNumber", "numberWithUnsignedShort:", imp_nsnum_withInteger);
     cm_objc_registerMethod("NSNumber", "numberWithInt:", imp_nsnum_withInt);
+    cm_objc_registerMethod("NSNumber", "numberWithUnsignedInt:", imp_nsnum_withInteger);
+    cm_objc_registerMethod("NSNumber", "numberWithLong:", imp_nsnum_withInteger);
+    cm_objc_registerMethod("NSNumber", "numberWithUnsignedLong:", imp_nsnum_withInteger);
     cm_objc_registerMethod("NSNumber", "numberWithInteger:", imp_nsnum_withInteger);
+    cm_objc_registerMethod("NSNumber", "numberWithUnsignedInteger:", imp_nsnum_withInteger);
     cm_objc_registerMethod("NSNumber", "numberWithLongLong:", imp_nsnum_withInteger);
+    cm_objc_registerMethod("NSNumber", "numberWithUnsignedLongLong:", imp_nsnum_withInteger);
+    cm_objc_registerMethod("NSNumber", "numberWithFloat:", imp_nsnum_withDouble);
     cm_objc_registerMethod("NSNumber", "numberWithDouble:", imp_nsnum_withDouble);
     cm_objc_registerMethod("NSNumber", "numberWithBool:", imp_nsnum_withBool);
     cm_objc_registerMethod("NSNumber", "intValue", imp_nsnum_intVal);
     cm_objc_registerMethod("NSNumber", "integerValue", imp_nsnum_intVal);
     cm_objc_registerMethod("NSNumber", "longLongValue", imp_nsnum_intVal);
     cm_objc_registerMethod("NSNumber", "boolValue", imp_nsnum_boolVal);
+    cm_objc_registerMethod("NSNumber", "initWithInt:", imp_nsnum_initInt);
+    cm_objc_registerMethod("NSNumber", "initWithInteger:", imp_nsnum_initInt);
+    cm_objc_registerMethod("NSNumber", "initWithUnsignedInteger:", imp_nsnum_initInt);
+    cm_objc_registerMethod("NSNumber", "initWithUnsignedInt:", imp_nsnum_initInt);
+    cm_objc_registerMethod("NSNumber", "initWithLongLong:", imp_nsnum_initInt);
+    cm_objc_registerMethod("NSNumber", "initWithUnsignedLongLong:", imp_nsnum_initInt);
+    cm_objc_registerMethod("NSNumber", "initWithBool:", imp_nsnum_initInt);
+    cm_objc_registerMethod("NSNumber", "initWithDouble:", imp_nsnum_initDbl);
+    cm_objc_registerMethod("NSNumber", "initWithFloat:", imp_nsnum_initDbl);
+    cm_objc_registerMethod("NSNumber", "unsignedIntValue", imp_nsnum_intVal);
+    cm_objc_registerMethod("NSNumber", "unsignedIntegerValue", imp_nsnum_intVal);
+    cm_objc_registerMethod("NSNumber", "unsignedLongLongValue", imp_nsnum_intVal);
+    cm_objc_registerMethod("NSNumber", "floatValue", imp_nsnum_dblVal);
     cm_objc_registerMethod("NSNumber", "doubleValue", imp_nsnum_dblVal);
     cm_objc_registerMethod("NSNumber", "stringValue", imp_nsnum_strVal);
+
+    cm_objc_registerSubclass("NSValue", "NSObject");
+    cm_objc_registerMethod("NSValue", "valueWithNonretainedObject:", imp_nsval_withNonretained);
+    cm_objc_registerMethod("NSValue", "nonretainedObjectValue", imp_nsval_nonretained);
+
+    cm_objc_registerSubclass("NSSet", "NSObject");
+    cm_objc_registerSubclass("NSMutableSet", "NSSet");
+    cm_objc_registerMethod("NSSet", "set", imp_nsarr_array);
+    cm_objc_registerMethod("NSSet", "setWithArray:", imp_nsarr_withArray);
+    cm_objc_registerMethod("NSSet", "initWithArray:", imp_nsset_initWithArray);
+    cm_objc_registerMethod("NSSet", "count", imp_nsarr_count);
+    cm_objc_registerMethod("NSSet", "containsObject:", imp_nsarr_contains);
+    cm_objc_registerMethod("NSSet", "allObjects", imp_nsset_allObjects);
+    cm_objc_registerMethod("NSSet", "objectEnumerator", imp_nsarr_objEnum);
+    cm_objc_registerMethod("NSSet", "countByEnumeratingWithState:objects:count:", imp_nsarr_fastEnum);
+    cm_objc_registerMethod("NSSet", "makeObjectsPerformSelector:", imp_nsset_makePerform);
+    cm_objc_registerMethod("NSMutableSet", "setWithCapacity:", imp_nsarr_array);
+    cm_objc_registerMethod("NSMutableSet", "initWithCapacity:", imp_coll_initCap);
+    cm_objc_registerMethod("NSMutableSet", "addObject:", imp_nsset_addObj);
+    cm_objc_registerMethod("NSMutableSet", "removeObject:", imp_nsarr_removeObj);
+    cm_objc_registerMethod("NSMutableSet", "removeAllObjects", imp_nsarr_removeAll);
+
+    cm_objc_registerSubclass("NSEnumerator", "NSObject");
+    cm_objc_registerMethod("NSEnumerator", "nextObject", imp_nsenum_next);
+    cm_objc_registerMethod("NSEnumerator", "allObjects", imp_nsenum_all);
+    cm_objc_registerMethod("NSEnumerator", "countByEnumeratingWithState:objects:count:", imp_nsarr_fastEnum);
 
     cm_objc_registerMethod("NSArray", "array", imp_nsarr_array);
     cm_objc_registerMethod("NSArray", "arrayWithCapacity:", imp_nsarr_array);
     cm_objc_registerMethod("NSArray", "arrayWithObject:", imp_nsarr_withObj);
+    cm_objc_registerMethod("NSArray", "arrayWithObjects:count:", imp_nsarr_withObjsCnt);
+    cm_objc_registerMethod("NSArray", "initWithObjects:count:", imp_nsarr_initObjsCnt);
+    cm_objc_registerMethod("NSArray", "arrayWithArray:", imp_nsarr_withArray);
     cm_objc_registerMethod("NSArray", "count", imp_nsarr_count);
     cm_objc_registerMethod("NSArray", "objectAtIndex:", imp_nsarr_objAt);
+    cm_objc_registerMethod("NSArray", "objectAtIndexedSubscript:", imp_nsarr_objAt);
+    cm_objc_registerMethod("NSArray", "containsObject:", imp_nsarr_contains);
+    cm_objc_registerMethod("NSArray", "indexOfObject:", imp_nsarr_indexOf);
+    cm_objc_registerMethod("NSArray", "firstObject", imp_nsarr_first);
+    cm_objc_registerMethod("NSArray", "lastObject", imp_nsarr_last);
+    cm_objc_registerMethod("NSArray", "objectEnumerator", imp_nsarr_objEnum);
+    cm_objc_registerMethod("NSArray", "sortedArrayUsingFunction:context:", imp_nsarr_sortedFunc);
+    cm_objc_registerMethod("NSArray", "enumerateObjectsUsingBlock:", imp_nsarr_enumBlock);
+    cm_objc_registerMethod("NSArray", "countByEnumeratingWithState:objects:count:", imp_nsarr_fastEnum);
+    cm_objc_registerMethod("NSArray", "copy", imp_nsarr_copy);
+    cm_objc_registerMethod("NSArray", "copyWithZone:", imp_nsarr_copy);
+    cm_objc_registerMethod("NSArray", "mutableCopy", imp_nsarr_mutCopy);
+    cm_objc_registerMethod("NSArray", "mutableCopyWithZone:", imp_nsarr_mutCopy);
     cm_objc_registerMethod("NSMutableArray", "initWithCapacity:", imp_coll_initCap);
     cm_objc_registerMethod("NSMutableArray", "addObject:", imp_nsarr_addObj);
     cm_objc_registerMethod("NSMutableArray", "addObjectsFromArray:", imp_nsarr_addFromArr);
+    cm_objc_registerMethod("NSMutableArray", "setObject:atIndexedSubscript:", imp_nsarr_setAtSub);
+    cm_objc_registerMethod("NSMutableArray", "insertObject:atIndex:", imp_nsarr_insertAt);
+    cm_objc_registerMethod("NSMutableArray", "removeObject:", imp_nsarr_removeObj);
     cm_objc_registerMethod("NSMutableArray", "removeAllObjects", imp_nsarr_removeAll);
     cm_objc_registerMethod("NSMutableArray", "removeObjectAtIndex:", imp_nsarr_removeAt);
+    cm_objc_registerMethod("NSMutableArray", "sortUsingSelector:", imp_nsarr_sortSel);
 
     cm_objc_registerMethod("NSDictionary", "dictionary", imp_nsdict_new);
     cm_objc_registerMethod("NSDictionary", "dictionaryWithCapacity:", imp_nsdict_new);
     cm_objc_registerMethod("NSDictionary", "dictionaryWithDictionary:", imp_nsdict_withDict);
     cm_objc_registerMethod("NSDictionary", "dictionaryWithObject:forKey:", imp_nsdict_withObjKey);
     cm_objc_registerMethod("NSDictionary", "dictionaryWithObjectsAndKeys:", imp_nsdict_withObjsAndKeys);
+    cm_objc_registerMethod("NSDictionary", "dictionaryWithObjects:forKeys:count:", imp_nsdict_withObjsForKeysCnt);
+    cm_objc_registerMethod("NSDictionary", "initWithObjects:forKeys:count:", imp_nsdict_initObjsForKeysCnt);
     cm_objc_registerMethod("NSDictionary", "count", imp_nsdict_count);
     cm_objc_registerMethod("NSDictionary", "objectForKey:", imp_nsdict_objForKey);
     cm_objc_registerMethod("NSDictionary", "objectForKeyedSubscript:", imp_nsdict_objForKey);
     cm_objc_registerMethod("NSDictionary", "valueForKey:", imp_nsdict_objForKey);
     cm_objc_registerMethod("NSDictionary", "allKeys", imp_nsdict_allKeys);
     cm_objc_registerMethod("NSDictionary", "allValues", imp_nsdict_allValues);
+    cm_objc_registerMethod("NSDictionary", "keyEnumerator", imp_nsdict_keyEnum);
+    cm_objc_registerMethod("NSDictionary", "objectEnumerator", imp_nsdict_objEnum);
+    cm_objc_registerMethod("NSDictionary", "countByEnumeratingWithState:objects:count:", imp_nsdict_fastEnum);
+    cm_objc_registerMethod("NSDictionary", "copy", imp_nsdict_copy);
+    cm_objc_registerMethod("NSDictionary", "copyWithZone:", imp_nsdict_copy);
+    cm_objc_registerMethod("NSDictionary", "mutableCopy", imp_nsdict_mutCopy);
+    cm_objc_registerMethod("NSDictionary", "mutableCopyWithZone:", imp_nsdict_mutCopy);
     cm_objc_registerMethod("NSMutableDictionary", "initWithCapacity:", imp_coll_initCap);
     cm_objc_registerMethod("NSMutableDictionary", "setObject:forKey:", imp_nsdict_setObj);
     cm_objc_registerMethod("NSMutableDictionary", "setObject:forKeyedSubscript:", imp_nsdict_setObj);
     cm_objc_registerMethod("NSMutableDictionary", "removeObjectForKey:", imp_nsdict_removeKey);
     cm_objc_registerMethod("NSMutableDictionary", "removeAllObjects", imp_nsdict_removeAll);
 
+    cm_objc_registerSubclass("NSMapTable", "NSMutableDictionary");
+    cm_objc_registerMethod("NSMapTable", "strongToWeakObjectsMapTable", imp_nsdict_new);
+    cm_objc_registerMethod("NSMapTable", "strongToStrongObjectsMapTable", imp_nsdict_new);
+    cm_objc_registerMethod("NSMapTable", "weakToStrongObjectsMapTable", imp_nsdict_new);
+    cm_objc_registerMethod("NSMapTable", "weakToWeakObjectsMapTable", imp_nsdict_new);
+    cm_objc_registerMethod("NSMapTable", "mapTableWithKeyOptions:valueOptions:", imp_nsdict_new);
+    cm_objc_registerMethod("NSMapTable", "initWithKeyOptions:valueOptions:capacity:", imp_coll_initCap);
+
+    cm_objc_registerMethod("NSData", "data", imp_nsdata_empty);
     cm_objc_registerMethod("NSData", "dataWithBytes:length:", imp_nsdata_withBytes);
+    cm_objc_registerMethod("NSData", "dataWithBytesNoCopy:length:freeWhenDone:", imp_nsdata_withBytes);
+    cm_objc_registerMethod("NSData", "initWithBytes:length:", imp_nsdata_initBytes);
+    cm_objc_registerMethod("NSData", "initWithBytesNoCopy:length:", imp_nsdata_initBytesNoCopy);
+    cm_objc_registerMethod("NSData", "initWithBytesNoCopy:length:freeWhenDone:", imp_nsdata_initBytesNoCopy);
+    cm_objc_registerMethod("NSData", "copy", imp_nsdata_copy);
+    cm_objc_registerMethod("NSData", "copyWithZone:", imp_nsdata_copy);
+    cm_objc_registerMethod("NSData", "subdataWithRange:", imp_nsdata_subdata);
+    cm_objc_registerMethod("NSData", "getBytes:range:", imp_nsdata_getBytesRange);
     cm_objc_registerMethod("NSData", "bytes", imp_nsdata_bytes);
     cm_objc_registerMethod("NSData", "length", imp_nsdata_length);
 
@@ -1187,15 +1806,26 @@ void foundation_register_objc_classes(void) {
     cm_objc_registerMethod("NSUserDefaults", "stringForKey:", imp_ud_objForKey);
     cm_objc_registerMethod("NSUserDefaults", "integerForKey:", imp_ud_intForKey);
     cm_objc_registerMethod("NSUserDefaults", "boolForKey:", imp_ud_boolForKey);
+    cm_objc_registerMethod("NSUserDefaults", "doubleForKey:", imp_ud_doubleForKey);
+    cm_objc_registerMethod("NSUserDefaults", "floatForKey:", imp_ud_doubleForKey);
     cm_objc_registerMethod("NSUserDefaults", "setObject:forKey:", imp_ud_setObj);
     cm_objc_registerMethod("NSUserDefaults", "setInteger:forKey:", imp_ud_setInt);
     cm_objc_registerMethod("NSUserDefaults", "setBool:forKey:", imp_ud_setInt);
     cm_objc_registerMethod("NSUserDefaults", "synchronize", imp_ud_sync);
 
+    cm_objc_registerSubclass("NSNotification", "NSObject");
+    cm_objc_registerMethod("NSNotification", "notificationWithName:object:", imp_notif_create);
+    cm_objc_registerMethod("NSNotification", "notificationWithName:object:userInfo:", imp_notif_create);
+    cm_objc_registerMethod("NSNotification", "name", imp_notif_name);
+    cm_objc_registerMethod("NSNotification", "object", imp_notif_obj);
+    cm_objc_registerMethod("NSNotification", "userInfo", imp_notif_info);
+
     cm_objc_registerMethod("NSNotificationCenter", "defaultCenter", imp_nc_default);
     cm_objc_registerMethod("NSNotificationCenter", "addObserver:selector:name:object:", imp_nc_add);
     cm_objc_registerMethod("NSNotificationCenter", "postNotificationName:object:", imp_nc_post);
+    cm_objc_registerMethod("NSNotificationCenter", "postNotificationName:object:userInfo:", imp_nc_post);
     cm_objc_registerMethod("NSNotificationCenter", "removeObserver:", imp_nc_remove);
+    cm_objc_registerMethod("NSNotificationCenter", "removeObserver:name:object:", imp_nc_remove);
 
     cm_objc_registerMethod("NSTimer", "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:", imp_nstimer_sched);
     cm_objc_registerMethod("NSTimer", "invalidate", imp_nstimer_invalidate);

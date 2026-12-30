@@ -24,6 +24,12 @@
 #define DYLD_KIND_CMTIME_2_RET  5
 #define DYLD_KIND_CMTIME_2_INT  6
 #define DYLD_KIND_CMTIME_SEC    7
+#define DYLD_KIND_CGRECT_1      8
+#define DYLD_KIND_CGRECT_1_SRET 9
+#define DYLD_KIND_CGRECT_2_RET  10
+#define DYLD_KIND_CGRECT_2_INT  11
+#define DYLD_KIND_CGRECT_DIVIDE 12
+#define DYLD_KIND_PTR_FP4       13
 
 typedef struct dyld_export {
     const char *name;
@@ -39,6 +45,10 @@ static const dyld_export_t g_exports[] = {
     /* libSystem.B.dylib — BSD / POSIX / VFS / I/O */
     { "_write",                       (void *)darwin_write,                DYLD_KIND_FUNC },
     { "_read",                        (void *)darwin_read,                 DYLD_KIND_FUNC },
+    { "_pread",                       (void *)darwin_pread,                DYLD_KIND_FUNC },
+    { "_pread$NOCANCEL",              (void *)darwin_pread,                DYLD_KIND_FUNC },
+    { "_pwrite",                      (void *)darwin_pwrite,               DYLD_KIND_FUNC },
+    { "_pwrite$NOCANCEL",             (void *)darwin_pwrite,               DYLD_KIND_FUNC },
     { "_open",                        (void *)darwin_open,                 DYLD_KIND_FUNC },
     { "_close",                       (void *)darwin_close,                DYLD_KIND_FUNC },
     { "_lseek",                       (void *)darwin_lseek,                DYLD_KIND_FUNC },
@@ -87,8 +97,9 @@ static const dyld_export_t g_exports[] = {
     { "_printf",                      (void *)darwin_printf,               DYLD_KIND_FUNC },
     { "_fprintf",                     (void *)darwin_fprintf,              DYLD_KIND_FUNC },
     { "_sprintf",                     (void *)darwin_sprintf,              DYLD_KIND_FUNC },
+    { "___sprintf_chk",               (void *)darwin_sprintf_chk_sysv,     DYLD_KIND_SNPRINTF },
     { "_snprintf",                    (void *)darwin_snprintf_sysv,        DYLD_KIND_SNPRINTF },
-    { "___snprintf_chk",              (void *)darwin_snprintf_sysv,        DYLD_KIND_SNPRINTF },
+    { "___snprintf_chk",              (void *)darwin_snprintf_chk_sysv,    DYLD_KIND_SNPRINTF },
     { "_sscanf",                      (void *)darwin_sscanf,               DYLD_KIND_FUNC },
     { "_fopen",                       (void *)darwin_fopen,                DYLD_KIND_FUNC },
     { "_fclose",                      (void *)darwin_fclose,               DYLD_KIND_FUNC },
@@ -239,7 +250,7 @@ static const dyld_export_t g_exports[] = {
     { "_objc_registerClassPair",      (void *)cm_objc_registerClassPair,   DYLD_KIND_FUNC },
     { "_class_addMethod",             (void *)cm_class_addMethod,          DYLD_KIND_FUNC },
     { "_objc_msgSend",                (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
-    { "_objc_msgSend_stret",          (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
+    { "_objc_msgSend_stret",          (void *)cm_objc_msgSend_stret_sysv,  DYLD_KIND_OBJC_SEND },
     { "_objc_msgSend_fpret",          (void *)cm_objc_msgSend_sysv,        DYLD_KIND_OBJC_SEND },
     { "_objc_msgSendSuper2",          (void *)cm_objc_msgSendSuper2_sysv,  DYLD_KIND_OBJC_SEND },
     { "__objc_empty_cache",           (void *)&cm_objc_empty_cache[0],     DYLD_KIND_DATA },
@@ -353,10 +364,10 @@ static const dyld_export_t g_exports[] = {
     { "_CGRectZero",                  (void *)&cm_CGRectZero,              DYLD_KIND_DATA },
     { "_CGPointZero",                 (void *)&cm_CGPointZero,             DYLD_KIND_DATA },
     { "_CGSizeZero",                  (void *)&cm_CGSizeZero,              DYLD_KIND_DATA },
-    { "_CGContextSetRGBFillColor",    (void *)cm_CGContextSetRGBFillColor, DYLD_KIND_FUNC },
-    { "_CGContextSetRGBStrokeColor",  (void *)cm_CGContextSetRGBStrokeColor, DYLD_KIND_FUNC },
-    { "_CGContextFillRect",           (void *)cm_CGContextFillRect,        DYLD_KIND_FUNC },
-    { "_CGContextStrokeRect",         (void *)cm_CGContextStrokeRect,      DYLD_KIND_FUNC },
+    { "_CGContextSetRGBFillColor",    (void *)cm_CGContextSetRGBFillColor_apple, DYLD_KIND_PTR_FP4 },
+    { "_CGContextSetRGBStrokeColor",  (void *)cm_CGContextSetRGBStrokeColor_apple, DYLD_KIND_PTR_FP4 },
+    { "_CGContextFillRect",           (void *)cm_CGContextFillRect_apple,  DYLD_KIND_CGRECT_1_SRET },
+    { "_CGContextStrokeRect",         (void *)cm_CGContextStrokeRect_apple,DYLD_KIND_CGRECT_1_SRET },
     { "_CGContextFillRoundedRect",    (void *)cm_CGContextFillRoundedRect, DYLD_KIND_FUNC },
     { "_CGContextStrokeRoundedRect",  (void *)cm_CGContextStrokeRoundedRect, DYLD_KIND_FUNC },
     { "_CGContextFillCircle",         (void *)cm_CGContextFillCircle,      DYLD_KIND_FUNC },
@@ -373,10 +384,10 @@ static const dyld_export_t g_exports[] = {
     { "_CGBitmapContextGetBytesPerRow",(void *)cm_CGBitmapContextGetBytesPerRow, DYLD_KIND_FUNC },
     { "_CGBitmapContextCreateImage",  (void *)cm_CGBitmapContextCreateImage, DYLD_KIND_FUNC },
     { "_CGContextRelease",            (void *)cm_CGContextRelease,         DYLD_KIND_FUNC },
-    { "_CGContextSaveGState",         (void *)cm_CGContextSaveGState,      DYLD_KIND_FUNC },
-    { "_CGContextRestoreGState",      (void *)cm_CGContextRestoreGState,   DYLD_KIND_FUNC },
-    { "_CGContextSetAlpha",           (void *)cm_CGContextSetAlpha,        DYLD_KIND_FUNC },
-    { "_CGContextSetLineWidth",       (void *)cm_CGContextSetLineWidth,    DYLD_KIND_FUNC },
+    { "_CGContextSaveGState",         (void *)appkit_gfx_save_gstate,      DYLD_KIND_FUNC },
+    { "_CGContextRestoreGState",      (void *)appkit_gfx_restore_gstate,   DYLD_KIND_FUNC },
+    { "_CGContextSetAlpha",           (void *)cm_CGContextSetAlpha,        DYLD_KIND_PTR_FP4 },
+    { "_CGContextSetLineWidth",       (void *)cm_CGContextSetLineWidth,    DYLD_KIND_PTR_FP4 },
     { "_CGImageGetWidth",             (void *)cm_CGImageGetWidth,          DYLD_KIND_FUNC },
     { "_CGImageGetHeight",            (void *)cm_CGImageGetHeight,         DYLD_KIND_FUNC },
     { "_CGImageGetBytesPerRow",       (void *)cm_CGImageGetBytesPerRow,    DYLD_KIND_FUNC },
@@ -389,8 +400,8 @@ static const dyld_export_t g_exports[] = {
     { "_CGPathCloseSubpath",          (void *)cm_CGPathCloseSubpath,       DYLD_KIND_FUNC },
     { "_CGPathRelease",               (void *)cm_CGPathRelease,            DYLD_KIND_FUNC },
     { "_CGRectContainsPoint",         (void *)cm_CGRectContainsPoint,      DYLD_KIND_FUNC },
-    { "_CGRectIntersectsRect",        (void *)cm_CGRectIntersectsRect,     DYLD_KIND_FUNC },
-    { "_CGRectEqualToRect",           (void *)cm_CGRectEqualToRect,        DYLD_KIND_FUNC },
+    { "_CGRectIntersectsRect",        (void *)cm_CGRectIntersectsRect,     DYLD_KIND_CGRECT_2_INT },
+    { "_CGRectEqualToRect",           (void *)cm_CGRectEqualToRect,        DYLD_KIND_CGRECT_2_INT },
     { "_CGMainDisplayID",             (void *)cm_CGMainDisplayID,          DYLD_KIND_FUNC },
     { "_CGDisplayPixelsWide",         (void *)cm_CGDisplayPixelsWide,      DYLD_KIND_FUNC },
     { "_CGDisplayPixelsHigh",         (void *)cm_CGDisplayPixelsHigh,      DYLD_KIND_FUNC },
@@ -403,7 +414,7 @@ static const dyld_export_t g_exports[] = {
 
     /* AppKit.framework */
     { "_NSApplicationMain",           (void *)cm_NSApplicationMain,        DYLD_KIND_FUNC },
-    { "_NSRectFill",                  (void *)cm_NSRectFill,               DYLD_KIND_FUNC },
+    { "_NSRectFill",                  (void *)cm_NSRectFill,               DYLD_KIND_CGRECT_1 },
     { "_NSWindow_Create",             (void *)cm_NSWindow_Create,          DYLD_KIND_FUNC },
     { "_NSWindow_SetTitle",           (void *)cm_NSWindow_SetTitle,        DYLD_KIND_FUNC },
     { "_NSWindow_Resize",             (void *)cm_NSWindow_Resize,          DYLD_KIND_FUNC },
@@ -597,8 +608,8 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
     if (kind == DYLD_KIND_OBJC_SEND) {
         /* lea r10, [rsp+8]          (SysV caller stack args, e.g. 32B NSRect) */
         p[o++] = 0x4C; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x08;
-        /* sub rsp, 0x68             (104B -> 16B aligned; extra at [rsp+0x30..0x5F]) */
-        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x68;
+        /* sub rsp, 0x88             (136B -> 16B aligned; extra at [rsp+0x30..0x77]) */
+        p[o++] = 0x48; p[o++] = 0x81; p[o++] = 0xEC; p[o++] = 0x88; p[o++] = 0x00; p[o++] = 0x00; p[o++] = 0x00;
         /* movsd [rsp+0x30..0x48], xmm0..xmm3 */
         p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x30;
         p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x38;
@@ -606,6 +617,8 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
         p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x48;
         /* mov [rsp+0x50], r10       (extra.stack_args) */
         p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x50;
+        /* mov [rsp+0x70], r9        (extra.in_r9 = SysV 6th int arg) */
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x70;
         /* lea r11, [rsp+0x30]       (&extra) */
         p[o++] = 0x4C; p[o++] = 0x8D; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x30;
         /* mov [rsp+0x20], r8        (Win64 arg5 = SysV r8 = a2) */
@@ -621,10 +634,12 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
         p[o++] = 0x48; p[o++] = 0xB8;
         memcpy(p + o, &addr, 8); o += 8;
         p[o++] = 0xFF; p[o++] = 0xD0;
-        /* movsd xmm0, [rsp+0x58]    (load extra.ret_fp into XMM0 without clobbering RAX!) */
+        /* movsd xmm0, [rsp+0x58]; movsd xmm1, [rsp+0x60]; mov rdx, [rsp+0x68] */
         p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x10; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x58;
-        /* add rsp, 0x68; ret */
-        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x68;
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x10; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x60;
+        p[o++] = 0x48; p[o++] = 0x8B; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x68;
+        /* add rsp, 0x88; ret */
+        p[o++] = 0x48; p[o++] = 0x81; p[o++] = 0xC4; p[o++] = 0x88; p[o++] = 0x00; p[o++] = 0x00; p[o++] = 0x00;
         p[o++] = 0xC3;
     } else if (kind == DYLD_KIND_SNPRINTF) {
         /* lea r10, [rsp+8]          (SysV caller stack args a3, a4, a5, ...) */
@@ -688,6 +703,76 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
         p[o++] = 0xFF; p[o++] = 0xD0;
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
         p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CGRECT_1) {
+        /* lea rcx, [rsp+8]; mov rdx, rdi; sub rsp, 0x28; call; add rsp, 0x28; ret */
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x08;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xFA;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CGRECT_1_SRET) {
+        /* mov rcx, rdi; lea rdx, [rsp+8]; movapd xmm2, xmm0; movapd xmm3, xmm1; sub rsp, 0x28; call; add rsp, 0x28; ret */
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x08;
+        p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x28; p[o++] = 0xD0;
+        p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x28; p[o++] = 0xD9;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CGRECT_2_RET) {
+        /* mov rcx, rdi; lea rdx, [rsp+8]; lea r8, [rsp+40]; sub rsp, 0x28; call; add rsp, 0x28; ret */
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x08;
+        p[o++] = 0x4C; p[o++] = 0x8D; p[o++] = 0x44; p[o++] = 0x24; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CGRECT_2_INT) {
+        /* lea rcx, [rsp+8]; lea rdx, [rsp+40]; sub rsp, 0x28; call; add rsp, 0x28; ret */
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x4C; p[o++] = 0x24; p[o++] = 0x08;
+        p[o++] = 0x48; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x28;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x28;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_CGRECT_DIVIDE) {
+        /* lea r10, [rsp+8]; sub rsp, 0x38; mov [rsp+0x20], rdx; movapd xmm3, xmm0; mov r8, rsi; mov rdx, rdi; mov rcx, r10; call; add rsp, 0x38; ret */
+        p[o++] = 0x4C; p[o++] = 0x8D; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x08;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x38;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0x54; p[o++] = 0x24; p[o++] = 0x20;
+        p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x28; p[o++] = 0xD8;
+        p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xF0;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xFA;
+        p[o++] = 0x4C; p[o++] = 0x89; p[o++] = 0xD1;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x38;
+        p[o++] = 0xC3;
+    } else if (kind == DYLD_KIND_PTR_FP4) {
+        /* sub rsp, 0x38; movsd [rsp+0x20], xmm3; movapd xmm3, xmm2; movapd xmm2, xmm1; movapd xmm1, xmm0; mov rcx, rdi; call; add rsp, 0x38; ret */
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x38;
+        p[o++] = 0xF2; p[o++] = 0x0F; p[o++] = 0x11; p[o++] = 0x5C; p[o++] = 0x24; p[o++] = 0x20;
+        p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x28; p[o++] = 0xDA;
+        p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x28; p[o++] = 0xD1;
+        p[o++] = 0x66; p[o++] = 0x0F; p[o++] = 0x28; p[o++] = 0xC8;
+        p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
+        p[o++] = 0x48; p[o++] = 0xB8;
+        memcpy(p + o, &addr, 8); o += 8;
+        p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x38;
+        p[o++] = 0xC3;
     } else {
         /* sub rsp, 56 */
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xEC; p[o++] = 0x38;
@@ -741,6 +826,8 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
             return emit_sysv_trampoline(ds, g_exports[i].name, g_exports[i].ptr, g_exports[i].kind);
 #else
             if (g_exports[i].kind == DYLD_KIND_SNPRINTF) {
+                if (g_exports[i].ptr == (void *)darwin_sprintf_chk_sysv) return (void *)darwin_sprintf_chk;
+                if (g_exports[i].ptr == (void *)darwin_snprintf_chk_sysv) return (void *)darwin_snprintf_chk;
                 return (void *)darwin_snprintf;
             }
             if (g_exports[i].kind == DYLD_KIND_OBJC_SEND) {
@@ -788,6 +875,8 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
             else if (sub_kind == 3) tk = DYLD_KIND_CMTIME_2_RET;
             else if (sub_kind == 4) tk = DYLD_KIND_CMTIME_2_INT;
             else if (sub_kind == 5) tk = DYLD_KIND_CMTIME_SEC;
+        } else if (sub_kind >= DYLD_KIND_CGRECT_1 && sub_kind <= DYLD_KIND_PTR_FP4) {
+            tk = sub_kind;
         }
         return emit_sysv_trampoline(ds, canon_name ? canon_name : sym_name, sub_ptr, tk);
 #else
@@ -822,7 +911,11 @@ void *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym
                 if (out_is_data) *out_is_data = 1;
                 return g_exports[i].ptr;
             }
-            if (g_exports[i].kind == DYLD_KIND_SNPRINTF) return (void *)darwin_snprintf;
+            if (g_exports[i].kind == DYLD_KIND_SNPRINTF) {
+                if (g_exports[i].ptr == (void *)darwin_sprintf_chk_sysv) return (void *)darwin_sprintf_chk;
+                if (g_exports[i].ptr == (void *)darwin_snprintf_chk_sysv) return (void *)darwin_snprintf_chk;
+                return (void *)darwin_snprintf;
+            }
             return g_exports[i].ptr;
         }
     }

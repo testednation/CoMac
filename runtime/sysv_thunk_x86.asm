@@ -14,6 +14,7 @@ g_comac_exit_ebp DWORD 0
 
 PUBLIC comac_enter_macho_main
 PUBLIC comac_call_sysv_imp3
+PUBLIC comac_call_sysv_imp_extra
 PUBLIC comac_call_sysv_imp_rect
 PUBLIC comac_unwind_exit
 
@@ -44,6 +45,10 @@ comac_exit_epilog_x86::
     pop  ebp
     ret
 comac_enter_macho_main ENDP
+
+comac_call_sysv_imp_extra PROC
+    jmp  comac_call_sysv_imp3
+comac_call_sysv_imp_extra ENDP
 
 comac_call_sysv_imp3 PROC
     push ebp
@@ -105,5 +110,50 @@ comac_unwind_exit PROC
     mov  ebp, dword ptr [g_comac_exit_ebp]
     jmp  comac_exit_epilog_x86
 comac_unwind_exit ENDP
+
+PUBLIC comac_sysv_ceill
+comac_sysv_ceill PROC
+    sub  esp, 8
+    fld  tbyte ptr [esp + 12]
+    fnstcw word ptr [esp + 0]
+    movzx eax, word ptr [esp + 0]
+    and  eax, 0F3FFh
+    or   eax, 0800h
+    mov  word ptr [esp + 4], ax
+    fldcw word ptr [esp + 4]
+    frndint
+    fldcw word ptr [esp + 0]
+    add  esp, 8
+    ret
+comac_sysv_ceill ENDP
+
+PUBLIC comac_sysv_floorl
+comac_sysv_floorl PROC
+    sub  esp, 8
+    fld  tbyte ptr [esp + 12]
+    fnstcw word ptr [esp + 0]
+    movzx eax, word ptr [esp + 0]
+    and  eax, 0F3FFh
+    or   eax, 0400h
+    mov  word ptr [esp + 4], ax
+    fldcw word ptr [esp + 4]
+    frndint
+    fldcw word ptr [esp + 0]
+    add  esp, 8
+    ret
+comac_sysv_floorl ENDP
+
+PUBLIC comac_sysv_fmodl
+comac_sysv_fmodl PROC
+    fld  tbyte ptr [esp + 16]
+    fld  tbyte ptr [esp + 4]
+fmodl_loop_x86:
+    fprem
+    fnstsw ax
+    test ax, 0400h
+    jnz  fmodl_loop_x86
+    fstp st(1)
+    ret
+comac_sysv_fmodl ENDP
 
 END
