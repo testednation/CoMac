@@ -28,10 +28,17 @@ typedef void *(*coxnu_resolve_raw_sym_fn)(void *ctx, const char *dylib_hint, con
 #define COXNU_ARM64_IMPORT_BASE   0xFFFF000000000000ull
 #define COXNU_ARM64_EXIT_SENTINEL 0xFFFF0000FFFF0000ull
 
+/* Host ABI of an ARM64 import: plain C (x0..x7 -> x0) or the full register frame
+ * (cm_arm64_frame_t, see darwin_runtime.h) for Swift-convention calls that use x8/x20/x21
+ * or return two registers (MetadataResponse, MetadataDependency, String). */
+#define COXNU_ARM64_ABI_C     0u
+#define COXNU_ARM64_ABI_FRAME 1u
+
 typedef struct coxnu_arm64_import {
-    char   name[160];
+    char   name[256];
     void  *host_fn;
     cm_i64 addend;
+    cm_u32 abi;
 } coxnu_arm64_import_t;
 
 typedef struct coxnu_mach_port {
@@ -179,6 +186,10 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path);
 
 /* Apple Silicon (ARM64 / AArch64) Mach-O execution engine (kernel/coxnu_arm64.c) */
 cm_u64 coxnu_arm64_register_import(coxnu_image_t *img, const char *sym_name, void *raw_host_fn, cm_i64 addend);
+cm_u64 coxnu_arm64_register_import_abi(coxnu_image_t *img, const char *sym_name, void *raw_host_fn,
+                                       cm_i64 addend, cm_u32 abi);
+/* argc/argv of the running ARM64 guest (CommandLine, _NSGetArgv) */
+char **coxnu_arm64_argv(int *out_argc);
 cm_i32 coxnu_arm64_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,
                               int argc, char **argv, char **envp, char **apple);
 cm_u64 coxnu_arm64_exec_code(coxnu_kernel_t *k, const cm_u32 *code, cm_usize insn_count,
@@ -186,6 +197,10 @@ cm_u64 coxnu_arm64_exec_code(coxnu_kernel_t *k, const cm_u32 *code, cm_usize ins
 cm_u64 coxnu_arm64_call_fn(coxnu_kernel_t *k, const coxnu_image_t *img, void *fn,
                            cm_u64 x0, cm_u64 x1, cm_u64 x2, cm_u64 x3, cm_u64 x4, cm_u64 x5,
                            const double *fp_args, int nfp);
+/* Call guest ARM64 code with the Swift calling convention: x0..x7 = args[0..7], x20 = swiftself,
+ * x8 = indirect result. Returns x0 and stores x0/x1 in out_pair (may be NULL). Re-entrant. */
+cm_u64 coxnu_arm64_call_swift(coxnu_kernel_t *k, const coxnu_image_t *img, void *fn,
+                              const cm_u64 args[8], cm_u64 x20, cm_u64 x8, cm_u64 out_pair[2]);
 void   coxnu_arm64_reset_stats(void);
 void   coxnu_arm64_get_stats(cm_u64 *out_steps, cm_u64 *out_imports);
 

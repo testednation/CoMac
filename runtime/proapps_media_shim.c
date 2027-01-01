@@ -1588,6 +1588,8 @@ static const pa_export_t g_pa_exports[] = {
     { "_AuthorizationMakeExternalForm", (void *)pa_ret_0, 0 },
     { "_BNNSGraphCompileFromFile_v2", (void *)pa_ret_0, 0 },
     { "_BNNSGraphCompileOptionsDestroy", (void *)pa_ret_0, 0 },
+    { "_BNNSGraphCompileOptionsMakeDefault", (void *)pa_ret_0, 0 },
+    { "_BNNSGraphCompileOptionsSetTargetSingleThread", (void *)pa_ret_0, 0 },
     { "_BZ2_bzRead", (void *)pa_ret_0, 0 },
     { "_BZ2_bzReadClose", (void *)pa_ret_0, 0 },
     { "_BZ2_bzReadOpen", (void *)pa_ret_0, 0 },

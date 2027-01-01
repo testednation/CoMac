@@ -1095,9 +1095,88 @@ static LONG CALLBACK comac_guest_veh(PEXCEPTION_POINTERS ep) {
             (unsigned long)code, (unsigned long long)ip);
 #endif
     veh_describe_addr(ip);
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    if (ip < 0x10000u && sp >= 0x10000u) {
+        const cm_usize *stk = (const cm_usize *)sp;
+        fprintf(stderr, "  caller [RSP+0]: ");
+        veh_describe_addr(stk[0]);
+        for (int k = 1; k < 24; ++k) {
+            cm_usize v = stk[k];
+            int in_img = 0;
+            for (cm_u32 i = 0; g_veh_kernel && !in_img && i < g_veh_kernel->loaded_image_count; ++i) {
+                const coxnu_image_t *im = g_veh_kernel->loaded_images[i];
+                if (im && im->mapped_base && v >= (cm_usize)im->mapped_base &&
+                    v < (cm_usize)im->mapped_base + im->mapped_size) in_img = 1;
+            }
+            if (!in_img && g_veh_main_img && g_veh_main_img->mapped_base &&
+                v >= (cm_usize)g_veh_main_img->mapped_base &&
+                v < (cm_usize)g_veh_main_img->mapped_base + g_veh_main_img->mapped_size) in_img = 1;
+            if (in_img) {
+                fprintf(stderr, "  stack[+%d]:", k * 8);
+                veh_describe_addr(v);
+            }
+        }
+    }
+#endif
     if (getenv("COMAC_OBJC_TRACE") != NULL) cm_objc_dump_recent_calls();
     fflush(stderr);
+    if (getenv("COMAC_WATCHDOG_MS") != NULL || getenv("COMAC_OBJC_TRACE") != NULL) {
+        ExitProcess(139);
+    }
     return EXCEPTION_CONTINUE_SEARCH;
+}
+
+typedef struct comac_watchdog_args {
+    HANDLE main_thread;
+    DWORD  timeout_ms;
+} comac_watchdog_args_t;
+
+static DWORD WINAPI comac_watchdog_thread(LPVOID param) {
+    comac_watchdog_args_t *wa = (comac_watchdog_args_t *)param;
+    if (!wa) return 0;
+    Sleep(wa->timeout_ms);
+    SuspendThread(wa->main_thread);
+    CONTEXT ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+    if (GetThreadContext(wa->main_thread, &ctx)) {
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+        fprintf(stderr, "\n[CoMac Watchdog] Main thread stalled after %lu ms: RIP=0x%llx RSP=0x%llx RBP=0x%llx\n",
+                (unsigned long)wa->timeout_ms, (unsigned long long)ctx.Rip,
+                (unsigned long long)ctx.Rsp, (unsigned long long)ctx.Rbp);
+        veh_describe_addr((cm_usize)ctx.Rip);
+        const cm_usize *sp = (const cm_usize *)(cm_usize)ctx.Rsp;
+        cm_usize exe_base = (cm_usize)GetModuleHandleA(NULL);
+        int shown = 0;
+        for (int s = 0; s < 512 && shown < 18; ++s) {
+            cm_usize v = sp[s];
+            int hit = 0;
+            if (exe_base && v >= exe_base && v < exe_base + 0x400000u) hit = 1;
+            else if (g_veh_main_img && v >= (cm_usize)g_veh_main_img->mapped_base &&
+                     v < (cm_usize)g_veh_main_img->mapped_base + g_veh_main_img->mapped_size) hit = 1;
+            else if (g_veh_kernel) {
+                for (cm_u32 i = 0; i < g_veh_kernel->loaded_image_count; ++i) {
+                    coxnu_image_t *im = g_veh_kernel->loaded_images[i];
+                    if (im && v >= (cm_usize)im->mapped_base &&
+                        v < (cm_usize)im->mapped_base + im->mapped_size) { hit = 1; break; }
+                }
+            }
+            if (hit) {
+                fprintf(stderr, "  stack[+0x%x]: 0x%llx", s * 8, (unsigned long long)v);
+                veh_describe_addr(v);
+                shown++;
+            }
+        }
+#else
+        fprintf(stderr, "\n[CoMac Watchdog] Main thread stalled after %lu ms: EIP=0x%lx\n",
+                (unsigned long)wa->timeout_ms, (unsigned long)ctx.Eip);
+        veh_describe_addr((cm_usize)ctx.Eip);
+#endif
+    }
+    cm_objc_dump_recent_calls();
+    fflush(stderr);
+    ExitProcess(124);
+    return 0;
 }
 
 int main(int argc, char **argv) {
@@ -1253,6 +1332,20 @@ int main(int argc, char **argv) {
                     g_veh_kernel = &host.kernel;
                     g_veh_main_img = &img;
                     PVOID veh = AddVectoredExceptionHandler(1, comac_guest_veh);
+                    const char *wd_env = getenv("COMAC_WATCHDOG_MS");
+                    if (wd_env && atoi(wd_env) > 0) {
+                        HANDLE hmain = NULL;
+                        if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(),
+                                            GetCurrentProcess(), &hmain, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+                            comac_watchdog_args_t *wa = (comac_watchdog_args_t *)calloc(1, sizeof(*wa));
+                            if (wa) {
+                                wa->main_thread = hmain;
+                                wa->timeout_ms  = (DWORD)atoi(wd_env);
+                                HANDLE hw = CreateThread(NULL, 0, comac_watchdog_thread, wa, 0, NULL);
+                                if (hw) CloseHandle(hw);
+                            }
+                        }
+                    }
                     double t_exec0 = qpc_now_ms();
                     exit_code = coxnu_exec_image(&host.kernel, &img,
                                                  argc - argi, &argv[argi], guest_env);

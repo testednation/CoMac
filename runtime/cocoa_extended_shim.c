@@ -22,6 +22,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <malloc.h>
 #include "darwin_runtime.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -1055,7 +1056,11 @@ static cm_i32 cx_availability_version_check(cm_u32 count, const void *versions) 
     (void)count; (void)versions;
     return 1; /* Report modern macOS 15 availability */
 }
-static cm_usize cx_malloc_size(const void *p) { return p ? 64u : 0u; }
+static cm_usize cx_malloc_size(const void *p) {
+    if (!p) return 0u;
+    size_t sz = _msize((void *)p);
+    return (sz == (size_t)-1) ? 0u : (cm_usize)sz;
+}
 static char *cx_mkdtemp(char *tmpl) {
     if (!tmpl) return NULL;
     cm_usize len = strlen(tmpl);

@@ -1371,7 +1371,7 @@ static cm_id dispatch_on_class(cm_id self, const objc_class_rec_t *cls, cm_SEL s
             (g_trace == 9 && g_in_draw_rect) ||
             (g_trace >= 2 && g_trace != 9 && (seq % 20000u) == 0u)) {
             fprintf(stderr, "  [objc #%u] %c[%s %s] -> %s\n", seq, re->sign, re->cls_name, re->sel_name, re->kind);
-            if (g_trace >= 5) fflush(stderr);
+            if (g_trace >= 3) fflush(stderr);
         }
     }
     if (!rec || !rec->imp) {
@@ -1468,6 +1468,9 @@ cm_id cm_objc_msgSendSuper2_sysv(objc_super_t *super_info, cm_SEL sel, cm_usize 
         return NULL;
     }
     cm_id super_cls = cm_class_getSuperclass(super_info->super_class);
+    if (!is_class_ptr(super_cls)) {
+        super_cls = cm_objc_getClass("NSObject");
+    }
     if (!is_class_ptr(super_cls)) {
         if (extra) extra->ret_fp = 0.0;
         return NULL;

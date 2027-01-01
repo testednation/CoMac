@@ -49,6 +49,24 @@ void   dyld_shutdown(dyld_state_t *ds);
 void  *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_name);
 void  *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym_name, int *out_is_data);
 
+/* ARM64 guest register frame for COXNU_ARM64_ABI_FRAME host functions (out_is_data == 2 from
+ * the raw resolver). The host reads arguments and writes results in place; the interpreter copies
+ * x0..x8, x20, x21 and d0..d7 back. Used for the Swift calling convention. */
+typedef struct cm_arm64_frame {
+    cm_u64 x[31];
+    cm_u64 sp;
+    double d[8];
+} cm_arm64_frame_t;
+typedef void (*cm_arm64_frame_fn)(cm_arm64_frame_t *f);
+
+/* Swift ABI runtime for ARM64 guests (runtime/swift_abi.c): ABI-laid-out metadata, VWTs and the
+ * metadata-instantiation entry points. Returns NULL when the symbol is not one of its own. */
+void  *swift_abi_resolve_arm64(const char *sym_name, int *out_kind);
+
+/* Non-zero when addr lies inside CoMac's own executable image (host code reached by a guest
+ * through a function pointer stored in host data, e.g. a value-witness entry). */
+int    cm_host_image_contains(cm_u64 addr);
+
 /* Architecture-specific Win64 -> SysV guest callout (ObjC IMP / pthread / dispatch / qsort) */
 struct objc_call_extra;
 extern void *comac_call_sysv_imp3(void *imp, void *self, const char *sel, cm_usize a0, cm_usize a1, cm_usize a2);
@@ -273,6 +291,10 @@ extern darwin_rune_locale_t darwin_DefaultRuneLocale;
 cm_i32 darwin_maskrune(cm_i32 c, cm_usize mask);
 cm_i32 darwin_tolower_rune(cm_i32 c);
 cm_i32 darwin_toupper_rune(cm_i32 c);
+cm_i32 darwin_getpagesize(void);
+void  *darwin_getpwuid(cm_u32 uid);
+void  *darwin_getpwnam(const char *name);
+cm_i32 darwin_getpwuid_r(cm_u32 uid, void *pwd, char *buf, cm_usize bufsize, void **result);
 
 /* ==================== libobjc.A.dylib ==================== */
 typedef void *cm_id;
@@ -356,6 +378,7 @@ cm_id  cm_objc_alloc(cm_id cls);
 cm_id  cm_objc_alloc_init(cm_id cls);
 void  *cm_objc_autoreleasePoolPush(void);
 void   cm_objc_autoreleasePoolPop(void *pool);
+void  *cm_swift_initStaticObject(void *metadata, void *object);
 cm_id  cm_objc_msgSend(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3);
 cm_id  cm_objc_msgSend_ex(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, const void *stack_args);
 cm_id  cm_objc_msgSend_sysv(cm_id self, cm_SEL sel, cm_usize a0, cm_usize a1, cm_usize a2, objc_call_extra_t *extra);
@@ -820,6 +843,8 @@ void         *proapps_media_shim_resolve_symbol(const char *sym_name, int *out_i
 void          proapps_register_objc_classes(void);
 void         *proapps_swift_cxx_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name);
 void          proapps_swift_cxx_init(void);
+void         *proapps_swift_default_metadata(void);
+void          swift_string_extract_cstr(cm_u64 w0, cm_u64 w1, char *buf, cm_usize cap);
 cm_id         cm_plist_parse_file(const char *host_path);
 const char   *cm_objc_classImagePath(cm_id cls);
 void         *cm_objc_guestClassPtr(cm_id obj_or_cls);

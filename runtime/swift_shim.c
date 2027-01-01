@@ -143,18 +143,9 @@ DEFINE_SWIFT_META(g_meta_AnyHashable, "Swift.AnyHashable", 24,               0x2
 DEFINE_SWIFT_META(g_meta_Never,       "Swift.Never",       0,                0x201);
 DEFINE_SWIFT_META(g_meta_NativeObj,   "Builtin.NativeObject", sizeof(void *), 0x0);
 DEFINE_SWIFT_META(g_meta_ObjCObj,     "Swift.ObjCObject",  sizeof(void *),   0x300);
-DEFINE_SWIFT_META(g_meta_Optional,    "Swift.Optional",    16,               0x201);
 DEFINE_SWIFT_META(g_meta_Array,       "Swift.Array",       sizeof(void *),   0x200);
 DEFINE_SWIFT_META(g_meta_Dictionary,  "Swift.Dictionary",  sizeof(void *),   0x200);
 DEFINE_SWIFT_META(g_meta_Set,         "Swift.Set",         sizeof(void *),   0x200);
-DEFINE_SWIFT_META(g_meta_DispatchTime,"Dispatch.DispatchTime", 8,            0x200);
-DEFINE_SWIFT_META(g_meta_DispatchQoS, "Dispatch.DispatchQoS",  8,            0x200);
-DEFINE_SWIFT_META(g_meta_DispatchWork,"Dispatch.DispatchWorkItem", sizeof(void *), 0x0);
-DEFINE_SWIFT_META(g_meta_URL,         "Foundation.URL",    sizeof(void *),   0x200);
-DEFINE_SWIFT_META(g_meta_Data,        "Foundation.Data",   16,               0x200);
-DEFINE_SWIFT_META(g_meta_Date,        "Foundation.Date",   8,                0x200);
-DEFINE_SWIFT_META(g_meta_Notification,"Foundation.Notification", 24,         0x200);
-DEFINE_SWIFT_META(g_meta_MainActor,   "_Concurrency.MainActor", sizeof(void *), 0x0);
 
 /* Generic protocol/witness descriptors */
 static cm_usize g_swift_proto_desc[32];
@@ -210,25 +201,37 @@ void *cm_swift_initStaticObject(void *metadata, void *object) {
     return object;
 }
 
+static int swift_is_valid_heap_ptr(const void *p) {
+    cm_usize v = (cm_usize)p;
+    if (v < 0x10000u || (v & 3u) != 0u) return 0;
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    if ((v & 0xFFFF000000000000ULL) != 0ULL) return 0;
+#endif
+    return 1;
+}
+
 void *cm_swift_retain(void *object) {
+    if (!swift_is_valid_heap_ptr(object)) return object;
     swift_heap_object_t *obj = (swift_heap_object_t *)object;
-    if (obj && obj->strong_rc > 0 && obj->strong_rc < 0x3FFFFFFF) {
+    if (obj->strong_rc > 0 && obj->strong_rc < 0x3FFFFFFF) {
         InterlockedIncrement(&obj->strong_rc);
     }
     return object;
 }
 
 void *cm_swift_retain_n(void *object, cm_u32 n) {
+    if (!swift_is_valid_heap_ptr(object) || n == 0) return object;
     swift_heap_object_t *obj = (swift_heap_object_t *)object;
-    if (obj && n > 0 && obj->strong_rc > 0 && obj->strong_rc < 0x3FFFFFFF) {
+    if (obj->strong_rc > 0 && obj->strong_rc < 0x3FFFFFFF) {
         InterlockedExchangeAdd(&obj->strong_rc, (LONG)n);
     }
     return object;
 }
 
 void cm_swift_release(void *object) {
+    if (!swift_is_valid_heap_ptr(object)) return;
     swift_heap_object_t *obj = (swift_heap_object_t *)object;
-    if (!obj || obj->strong_rc <= 0 || obj->strong_rc >= 0x3FFFFFFF) return;
+    if (obj->strong_rc <= 0 || obj->strong_rc >= 0x3FFFFFFF) return;
     if (InterlockedDecrement(&obj->strong_rc) == 0) {
         swift_clear_weaks_for(object);
         free(obj);
@@ -236,8 +239,9 @@ void cm_swift_release(void *object) {
 }
 
 void cm_swift_release_n(void *object, cm_u32 n) {
+    if (!swift_is_valid_heap_ptr(object) || n == 0) return;
     swift_heap_object_t *obj = (swift_heap_object_t *)object;
-    if (!obj || n == 0 || obj->strong_rc <= 0 || obj->strong_rc >= 0x3FFFFFFF) return;
+    if (obj->strong_rc <= 0 || obj->strong_rc >= 0x3FFFFFFF) return;
     LONG prev = InterlockedExchangeAdd(&obj->strong_rc, -(LONG)n);
     if (prev - (LONG)n <= 0) {
         swift_clear_weaks_for(object);
@@ -246,13 +250,14 @@ void cm_swift_release_n(void *object, cm_u32 n) {
 }
 
 void cm_swift_setDeallocating(void *object) {
+    if (!swift_is_valid_heap_ptr(object)) return;
     swift_heap_object_t *obj = (swift_heap_object_t *)object;
-    if (obj) obj->strong_rc = 0;
+    obj->strong_rc = 0;
 }
 
 void cm_swift_deallocObject(void *object, cm_usize alloc_size, cm_usize align_mask) {
     (void)alloc_size; (void)align_mask;
-    if (!object) return;
+    if (!swift_is_valid_heap_ptr(object)) return;
     swift_clear_weaks_for(object);
     free(object);
 }
@@ -415,8 +420,7 @@ void *cm_swift_coroFrameAlloc(cm_usize bytes, cm_usize align_mask) {
 }
 
 swift_box_pair_t cm_swift_allocBox(void *type_meta) {
-    swift_type_metadata_t *m = (swift_type_metadata_t *)type_meta;
-    cm_usize payload_sz = (m && m->size > 0 && m->size <= 65536) ? m->size : 32;
+    cm_usize payload_sz = 256u;
     cm_u8 *obj = (cm_u8 *)cm_swift_allocObject(type_meta, sizeof(swift_heap_object_t) + payload_sz, 7);
     swift_box_pair_t r;
     r.object = (void *)obj;
@@ -435,21 +439,22 @@ void *cm_swift_projectBox(void *box) {
 swift_box_pair_t cm_swift_makeBoxUnique(void *buffer, void *type_meta, cm_usize align_mask) {
     (void)align_mask;
     swift_box_pair_t r = cm_swift_allocBox(type_meta);
-    swift_type_metadata_t *m = (swift_type_metadata_t *)type_meta;
-    cm_usize payload_sz = (m && m->size > 0 && m->size <= 65536) ? m->size : 32;
-    if (r.buffer && buffer) memcpy(r.buffer, buffer, payload_sz);
+    if (r.buffer && buffer) memcpy(r.buffer, buffer, 256u);
     return r;
 }
 
 swift_error_pair_t cm_swift_allocError(void *type_meta, void *conformance, void *initial_val, cm_u8 is_take) {
-    (void)conformance; (void)is_take;
-    swift_type_metadata_t *m = (swift_type_metadata_t *)type_meta;
-    cm_usize sz = (m && m->size > 0 && m->size <= 4096) ? m->size : 32;
-    cm_u8 *err = (cm_u8 *)cm_swift_allocObject(type_meta, sizeof(swift_heap_object_t) + sz, 7);
+    (void)is_take;
+    cm_usize sz = 256u;
+    cm_u8 *err = (cm_u8 *)cm_swift_allocObject(type_meta, 32u + sz, 7);
     swift_error_pair_t r;
     r.error_obj = err;
-    r.value_ptr = err ? (void *)(err + sizeof(swift_heap_object_t)) : NULL;
-    if (r.value_ptr && initial_val) memcpy(r.value_ptr, initial_val, sz);
+    r.value_ptr = err ? (void *)(err + 32u) : NULL;
+    if (err) {
+        ((void **)err)[2] = type_meta;
+        ((void **)err)[3] = conformance;
+        if (initial_val) memcpy(r.value_ptr, initial_val, sz);
+    }
     return r;
 }
 
@@ -457,9 +462,9 @@ void *cm_swift_errorRetain(void *err) { return cm_swift_retain(err); }
 void cm_swift_errorRelease(void *err) { cm_swift_release(err); }
 void cm_swift_getErrorValue(void *err, void **scratch, void **out_val, void **out_type, void **out_witness) {
     (void)scratch;
-    if (out_val) *out_val = err ? (void *)((cm_u8 *)err + sizeof(swift_heap_object_t)) : NULL;
-    if (out_type) *out_type = err ? ((swift_heap_object_t *)err)->metadata : (void *)&g_meta_Any;
-    if (out_witness) *out_witness = (void *)g_swift_witness_table;
+    if (out_val) *out_val = err ? (void *)((cm_u8 *)err + 32u) : NULL;
+    if (out_type) *out_type = err ? ((void **)err)[2] : proapps_swift_default_metadata();
+    if (out_witness) *out_witness = (err && ((void **)err)[3]) ? ((void **)err)[3] : (void *)g_swift_witness_table;
 }
 void cm_swift_willThrow(void *err) { (void)err; }
 
@@ -542,22 +547,19 @@ void *cm_swift_getObjectType(void *object) {
 #endif
 }
 
-swift_metadata_response_t cm_swift_getForeignTypeMetadata(cm_usize req, void *non_unique) {
+void *cm_swift_getForeignTypeMetadata(cm_usize req, void *non_unique) {
     (void)req;
-    swift_metadata_response_t r = { non_unique ? non_unique : (void *)&g_meta_Any, 0 };
-    return r;
+    return non_unique ? non_unique : proapps_swift_default_metadata();
 }
 
-swift_metadata_response_t cm_swift_getSingletonMetadata(cm_usize req, void *desc) {
-    (void)req;
-    swift_metadata_response_t r = { desc ? desc : (void *)&g_meta_Any, 0 };
-    return r;
+void *cm_swift_getSingletonMetadata(cm_usize req, void *desc) {
+    (void)req; (void)desc;
+    return proapps_swift_default_metadata();
 }
 
-swift_metadata_response_t cm_swift_getGenericMetadata(cm_usize req, const void *const *args, void *desc) {
-    (void)req; (void)args;
-    swift_metadata_response_t r = { desc ? desc : (void *)&g_meta_Any, 0 };
-    return r;
+void *cm_swift_getGenericMetadata(cm_usize req, const void *const *args, void *desc) {
+    (void)req; (void)args; (void)desc;
+    return proapps_swift_default_metadata();
 }
 
 void *cm_swift_allocateGenericClassMetadata(void *desc, const void *const *args, const void *pattern) {
@@ -571,7 +573,7 @@ void *cm_swift_allocateGenericClassMetadata(void *desc, const void *const *args,
         m->stride = sizeof(void *);
         m->super_meta = desc;
     }
-    return m;
+    return m ? (void *)&m->kind : proapps_swift_default_metadata();
 }
 
 void *cm_swift_allocateGenericValueMetadata(void *desc, const void *const *args, const void *pattern, cm_usize extra) {
@@ -584,7 +586,7 @@ void *cm_swift_allocateGenericValueMetadata(void *desc, const void *const *args,
         m->size = 16;
         m->stride = 16;
     }
-    return m;
+    return m ? (void *)&m->kind : proapps_swift_default_metadata();
 }
 
 void *cm_swift_initClassMetadata2(void *self_meta, cm_usize flags, cm_usize num_fields,
@@ -621,31 +623,27 @@ void cm_swift_initEnumMetadataMultiPayload(void *self_meta, cm_usize flags, cm_u
     (void)self_meta; (void)flags; (void)num_payloads; (void)payloads;
 }
 
-swift_metadata_response_t cm_swift_checkMetadataState(cm_usize req, void *meta) {
+void *cm_swift_checkMetadataState(cm_usize req, void *meta) {
     (void)req;
-    swift_metadata_response_t r = { meta ? meta : (void *)&g_meta_Any, 0 };
-    return r;
+    return meta ? meta : proapps_swift_default_metadata();
 }
 
-swift_metadata_response_t cm_swift_getTupleTypeMetadata(cm_usize req, cm_usize flags, void *const *elts,
-                                                        const char *labels, void *vwt) {
+void *cm_swift_getTupleTypeMetadata(cm_usize req, cm_usize flags, void *const *elts,
+                                    const char *labels, void *vwt) {
     (void)req; (void)flags; (void)elts; (void)labels; (void)vwt;
-    swift_metadata_response_t r = { (void *)&g_meta_Any, 0 };
-    return r;
+    return proapps_swift_default_metadata();
 }
 
-swift_metadata_response_t cm_swift_getTupleTypeMetadata2(cm_usize req, void *e0, void *e1,
-                                                         const char *labels, void *vwt) {
+void *cm_swift_getTupleTypeMetadata2(cm_usize req, void *e0, void *e1,
+                                     const char *labels, void *vwt) {
     (void)req; (void)e0; (void)e1; (void)labels; (void)vwt;
-    swift_metadata_response_t r = { (void *)&g_meta_Any, 0 };
-    return r;
+    return proapps_swift_default_metadata();
 }
 
-swift_metadata_response_t cm_swift_getTupleTypeMetadata3(cm_usize req, void *e0, void *e1, void *e2,
-                                                         const char *labels, void *vwt) {
+void *cm_swift_getTupleTypeMetadata3(cm_usize req, void *e0, void *e1, void *e2,
+                                     const char *labels, void *vwt) {
     (void)req; (void)e0; (void)e1; (void)e2; (void)labels; (void)vwt;
-    swift_metadata_response_t r = { (void *)&g_meta_Any, 0 };
-    return r;
+    return proapps_swift_default_metadata();
 }
 
 void *cm_swift_getWitnessTable(void *conformance, void *type_meta, const void *const *inst_args) {
@@ -658,11 +656,10 @@ void *cm_swift_conformsToProtocol(void *type_meta, void *proto_desc) {
     return (void *)g_swift_witness_table;
 }
 
-swift_metadata_response_t cm_swift_getOpaqueTypeMetadata2(cm_usize req, const void *const *args,
-                                                          void *desc, cm_usize idx) {
+void *cm_swift_getOpaqueTypeMetadata2(cm_usize req, const void *const *args,
+                                      void *desc, cm_usize idx) {
     (void)req; (void)args; (void)desc; (void)idx;
-    swift_metadata_response_t r = { (void *)&g_meta_Any, 0 };
-    return r;
+    return proapps_swift_default_metadata();
 }
 
 void *cm_swift_getOpaqueTypeConformance2(const void *const *args, void *desc, cm_usize idx) {
@@ -671,15 +668,8 @@ void *cm_swift_getOpaqueTypeConformance2(const void *const *args, void *desc, cm
 }
 
 void *cm_swift_getTypeByMangledNameInContext2(const char *name, cm_usize len, void *ctx, const void *const *args) {
-    (void)ctx; (void)args;
-    if (name && len > 0) {
-        if (len == 2 && memcmp(name, "Si", 2) == 0) return &g_meta_Int;
-        if (len == 2 && memcmp(name, "SS", 2) == 0) return &g_meta_String;
-        if (len == 2 && memcmp(name, "Sb", 2) == 0) return &g_meta_Bool;
-        if (len == 2 && memcmp(name, "Sd", 2) == 0) return &g_meta_Double;
-        if (len == 2 && memcmp(name, "Sf", 2) == 0) return &g_meta_Float;
-    }
-    return &g_meta_Any;
+    (void)name; (void)len; (void)ctx; (void)args;
+    return proapps_swift_default_metadata();
 }
 
 void *cm_swift_getTypeByMangledNameInContextInMetadataState2(cm_usize state, const char *name, cm_usize len,
@@ -763,7 +753,7 @@ typedef struct swift_string_val {
     cm_u64 word1;
 } swift_string_val_t;
 
-static void swift_string_extract(cm_u64 w0, cm_u64 w1, char *buf, cm_usize cap) {
+void swift_string_extract_cstr(cm_u64 w0, cm_u64 w1, char *buf, cm_usize cap) {
     if (!buf || cap == 0) return;
     buf[0] = '\0';
     cm_u8 top = (cm_u8)(w1 >> 56);
@@ -779,9 +769,9 @@ static void swift_string_extract(cm_u64 w0, cm_u64 w1, char *buf, cm_usize cap) 
         buf[len] = '\0';
         return;
     }
-    /* Bridged NSString* or raw C string pointer in w1 */
     cm_usize ptr_val = (cm_usize)(w1 & 0x0000FFFFFFFFFFFFULL);
-    if (ptr_val) {
+    if ((top & 0x40u) != 0 && ptr_val >= 0x10000u) {
+        /* Bridged NSString* */
         const char *cs = (const char *)cm_objc_msgSend((cm_id)ptr_val,
                                                        cm_sel_registerName("UTF8String"),
                                                        0, 0, 0, 0);
@@ -790,8 +780,19 @@ static void swift_string_extract(cm_u64 w0, cm_u64 w1, char *buf, cm_usize cap) 
             return;
         }
     }
+    if (ptr_val >= 0x10000u) {
+        /* Immortal static literal (bit 63 set) or native _StringStorage: UTF-8 starts at ptr + 32 */
+        cm_usize len = (cm_usize)(w0 & 0x0000FFFFFFFFFFFFULL);
+        if (len > 0 && len < 65536u) {
+            const char *src = (const char *)(ptr_val + 32u);
+            if (len >= cap) len = cap - 1;
+            memcpy(buf, src, len);
+            buf[len] = '\0';
+            return;
+        }
+    }
     /* Fallback: treat w0 as C string pointer if non-null and w1 == 0 */
-    if (w0 && !w1) {
+    if (w0 >= 0x10000u && !w1) {
         snprintf(buf, cap, "%s", (const char *)(cm_usize)w0);
     }
 }
@@ -830,7 +831,7 @@ swift_string_val_t cm_swift_string_init_builtin(const char *start, cm_isize byte
 
 cm_id cm_swift_string_bridge_to_objc(cm_u64 w0, cm_u64 w1) {
     char buf[1024];
-    swift_string_extract(w0, w1, buf, sizeof(buf));
+    swift_string_extract_cstr(w0, w1, buf, sizeof(buf));
     return cm_objc_msgSend(cm_objc_getClass("NSString"),
                            cm_sel_registerName("stringWithUTF8String:"),
                            (cm_usize)buf, 0, 0, 0);
@@ -844,28 +845,28 @@ swift_string_val_t cm_swift_string_uncond_bridge_from_objc(cm_id ns_str) {
 
 cm_isize cm_swift_string_count(cm_u64 w0, cm_u64 w1) {
     char buf[1024];
-    swift_string_extract(w0, w1, buf, sizeof(buf));
+    swift_string_extract_cstr(w0, w1, buf, sizeof(buf));
     return (cm_isize)strlen(buf);
 }
 
 swift_string_val_t cm_swift_string_lowercased(cm_u64 w0, cm_u64 w1) {
     char buf[1024];
-    swift_string_extract(w0, w1, buf, sizeof(buf));
+    swift_string_extract_cstr(w0, w1, buf, sizeof(buf));
     for (cm_usize i = 0; buf[i]; ++i) buf[i] = (char)tolower((unsigned char)buf[i]);
     return cm_swift_string_make_utf8(buf, (cm_usize)-1);
 }
 
 cm_u8 cm_swift_string_has_prefix(cm_u64 p0, cm_u64 p1, cm_u64 s0, cm_u64 s1) {
     char pref[512], str[1024];
-    swift_string_extract(p0, p1, pref, sizeof(pref));
-    swift_string_extract(s0, s1, str, sizeof(str));
+    swift_string_extract_cstr(p0, p1, pref, sizeof(pref));
+    swift_string_extract_cstr(s0, s1, str, sizeof(str));
     cm_usize plen = strlen(pref);
     return (strncmp(str, pref, plen) == 0) ? 1 : 0;
 }
 
 cm_isize cm_swift_string_hash_value(cm_u64 w0, cm_u64 w1) {
     char buf[1024];
-    swift_string_extract(w0, w1, buf, sizeof(buf));
+    swift_string_extract_cstr(w0, w1, buf, sizeof(buf));
     cm_u64 h = 1469598103934665603ULL;
     for (cm_usize i = 0; buf[i]; ++i) {
         h ^= (cm_u8)buf[i];
@@ -922,49 +923,19 @@ cm_i32 cm_swift_appkit_nsapplicationmain(cm_i32 argc, const char **argv) {
 }
 
 /* Metadata accessor helpers ($s...Ma) */
-static swift_metadata_response_t ma_optional(cm_usize req, void *t) {
-    (void)req; (void)t;
-    swift_metadata_response_t r = { &g_meta_Optional, 0 }; return r;
-}
-static swift_metadata_response_t ma_array(cm_usize req, void *t) {
-    (void)req; (void)t;
-    swift_metadata_response_t r = { &g_meta_Array, 0 }; return r;
-}
-static swift_metadata_response_t ma_dict(cm_usize req, void *k, void *v) {
-    (void)req; (void)k; (void)v;
-    swift_metadata_response_t r = { &g_meta_Dictionary, 0 }; return r;
-}
-static swift_metadata_response_t ma_set(cm_usize req, void *t) {
-    (void)req; (void)t;
-    swift_metadata_response_t r = { &g_meta_Set, 0 }; return r;
-}
-static swift_metadata_response_t ma_dispatch_time(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_DispatchTime, 0 }; return r;
-}
-static swift_metadata_response_t ma_dispatch_qos(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_DispatchQoS, 0 }; return r;
-}
-static swift_metadata_response_t ma_dispatch_work(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_DispatchWork, 0 }; return r;
-}
-static swift_metadata_response_t ma_url(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_URL, 0 }; return r;
-}
-static swift_metadata_response_t ma_data(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_Data, 0 }; return r;
-}
-static swift_metadata_response_t ma_date(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_Date, 0 }; return r;
-}
-static swift_metadata_response_t ma_notif(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_Notification, 0 }; return r;
-}
-static swift_metadata_response_t ma_main_actor(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_MainActor, 0 }; return r;
-}
-static swift_metadata_response_t ma_generic_any(cm_usize req) {
-    (void)req; swift_metadata_response_t r = { &g_meta_Any, 0 }; return r;
-}
+static void *ma_optional(cm_usize req, void *t) { (void)req; (void)t; return proapps_swift_default_metadata(); }
+static void *ma_array(cm_usize req, void *t) { (void)req; (void)t; return proapps_swift_default_metadata(); }
+static void *ma_dict(cm_usize req, void *k, void *v) { (void)req; (void)k; (void)v; return proapps_swift_default_metadata(); }
+static void *ma_set(cm_usize req, void *t) { (void)req; (void)t; return proapps_swift_default_metadata(); }
+static void *ma_dispatch_time(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
+static void *ma_dispatch_qos(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
+static void *ma_dispatch_work(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
+static void *ma_url(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
+static void *ma_data(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
+static void *ma_date(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
+static void *ma_notif(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
+static void *ma_main_actor(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
+static void *ma_generic_any(cm_usize req) { (void)req; return proapps_swift_default_metadata(); }
 
 /* ==================== 4. Explicit Swift 5 Symbol Export Table ==================== */
 
@@ -1190,37 +1161,50 @@ static const swift_export_t g_swift_exports[] = {
 };
 
 #if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
-static void sw_out_init_builtin(swift_string_val_t *out, const char *start, cm_isize byte_size, cm_u8 is_ascii) {
+static void sw_out_init_builtin(swift_string_val_t *out, const char *start, cm_isize byte_size, cm_u8 is_ascii, cm_usize a3) {
+    (void)a3;
     if (out) *out = cm_swift_string_init_builtin(start, byte_size, is_ascii);
 }
-static void sw_out_uncond_bridge(swift_string_val_t *out, cm_id ns_str, cm_usize a1, cm_usize a2) {
-    (void)a1; (void)a2;
+static void sw_out_uncond_bridge(swift_string_val_t *out, cm_id ns_str, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)a1; (void)a2; (void)a3;
     if (out) *out = cm_swift_string_uncond_bridge_from_objc(ns_str);
 }
-static void sw_out_lowercased(swift_string_val_t *out, cm_u64 w0, cm_u64 w1, cm_usize a2) {
-    (void)a2;
+static void sw_out_lowercased(swift_string_val_t *out, cm_u64 w0, cm_u64 w1, cm_usize a2, cm_usize a3) {
+    (void)a2; (void)a3;
     if (out) *out = cm_swift_string_lowercased(w0, w1);
+}
+static void sw_out_alloc_box(swift_box_pair_t *out, void *type_meta, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)a1; (void)a2; (void)a3;
+    if (out) *out = cm_swift_allocBox(type_meta);
+}
+static void sw_out_make_box_unique(swift_box_pair_t *out, void *buffer, void *type_meta, cm_usize align_mask, cm_usize a3) {
+    (void)a3;
+    if (out) *out = cm_swift_makeBoxUnique(buffer, type_meta, align_mask);
+}
+static void sw_out_alloc_error(swift_error_pair_t *out, void *type_meta, void *conformance, void *initial_val, cm_usize is_take) {
+    if (out) *out = cm_swift_allocError(type_meta, conformance, initial_val, (cm_u8)is_take);
 }
 
 static cm_u8 *g_sw_str_stubs = NULL;
 static void emit_sysv_ret16_stub(cm_u8 *p, void *win64_out_fn) {
-    /* SysV (rdi, rsi, rdx) -> Win64 (rcx=&out[16], rdx=rdi, r8=rsi, r9=rdx); return out in rax:rdx */
+    /* SysV (rdi, rsi, rdx, rcx) -> Win64 (rcx=&out[16], rdx=rdi, r8=rsi, r9=rdx, [rsp+0x20]=rcx); return out in rax:rdx */
     static const cm_u8 tmpl[] = {
         0x48, 0x83, 0xEC, 0x48,             /* sub rsp, 0x48 (16-byte aligned) */
+        0x48, 0x89, 0x4C, 0x24, 0x20,       /* mov [rsp+0x20], rcx */
         0x49, 0x89, 0xD1,                   /* mov r9, rdx */
         0x49, 0x89, 0xF0,                   /* mov r8, rsi */
         0x48, 0x89, 0xFA,                   /* mov rdx, rdi */
-        0x48, 0x8D, 0x4C, 0x24, 0x28,       /* lea rcx, [rsp+0x28] */
-        0x48, 0xB8, 0,0,0,0,0,0,0,0,        /* movabs rax, win64_out_fn (+20) */
+        0x48, 0x8D, 0x4C, 0x24, 0x30,       /* lea rcx, [rsp+0x30] */
+        0x48, 0xB8, 0,0,0,0,0,0,0,0,        /* movabs rax, win64_out_fn (+25) */
         0xFF, 0xD0,                         /* call rax */
-        0x48, 0x8B, 0x44, 0x24, 0x28,       /* mov rax, [rsp+0x28] */
-        0x48, 0x8B, 0x54, 0x24, 0x30,       /* mov rdx, [rsp+0x30] */
+        0x48, 0x8B, 0x44, 0x24, 0x30,       /* mov rax, [rsp+0x30] */
+        0x48, 0x8B, 0x54, 0x24, 0x38,       /* mov rdx, [rsp+0x38] */
         0x48, 0x83, 0xC4, 0x48,             /* add rsp, 0x48 */
         0xC3                                /* ret */
     };
     cm_u64 addr = (cm_u64)(cm_usize)win64_out_fn;
     memcpy(p, tmpl, sizeof(tmpl));
-    memcpy(p + 20, &addr, 8);
+    memcpy(p + 25, &addr, 8);
 }
 
 static void *swift_get_sysv_ret16_stub(const char *sym_name) {
@@ -1230,6 +1214,9 @@ static void *swift_get_sysv_ret16_stub(const char *sym_name) {
             emit_sysv_ret16_stub(g_sw_str_stubs + 0,   (void *)sw_out_init_builtin);
             emit_sysv_ret16_stub(g_sw_str_stubs + 64,  (void *)sw_out_uncond_bridge);
             emit_sysv_ret16_stub(g_sw_str_stubs + 128, (void *)sw_out_lowercased);
+            emit_sysv_ret16_stub(g_sw_str_stubs + 192, (void *)sw_out_alloc_box);
+            emit_sysv_ret16_stub(g_sw_str_stubs + 256, (void *)sw_out_make_box_unique);
+            emit_sysv_ret16_stub(g_sw_str_stubs + 320, (void *)sw_out_alloc_error);
         }
     }
     if (!g_sw_str_stubs) return NULL;
@@ -1240,6 +1227,12 @@ static void *swift_get_sysv_ret16_stub(const char *sym_name) {
         return (void *)(g_sw_str_stubs + 64);
     if (strcmp(sym_name, "_$sSS10lowercasedSSyF") == 0)
         return (void *)(g_sw_str_stubs + 128);
+    if (strcmp(sym_name, "_swift_allocBox") == 0)
+        return (void *)(g_sw_str_stubs + 192);
+    if (strcmp(sym_name, "_swift_makeBoxUnique") == 0)
+        return (void *)(g_sw_str_stubs + 256);
+    if (strcmp(sym_name, "_swift_allocError") == 0)
+        return (void *)(g_sw_str_stubs + 320);
     return NULL;
 }
 #endif

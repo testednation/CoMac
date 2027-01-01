@@ -45,6 +45,7 @@ typedef struct arm64_cpu {
 
 static cm_u64 g_arm64_total_steps   = 0;
 static cm_u64 g_arm64_total_imports = 0;
+static int    g_arm64_trace         = -1;
 
 void coxnu_arm64_reset_stats(void) {
     g_arm64_total_steps   = 0;
@@ -60,6 +61,11 @@ void coxnu_arm64_get_stats(cm_u64 *out_steps, cm_u64 *out_imports) {
 
 cm_u64 coxnu_arm64_register_import(coxnu_image_t *img, const char *sym_name,
                                    void *raw_host_fn, cm_i64 addend) {
+    return coxnu_arm64_register_import_abi(img, sym_name, raw_host_fn, addend, COXNU_ARM64_ABI_C);
+}
+
+cm_u64 coxnu_arm64_register_import_abi(coxnu_image_t *img, const char *sym_name,
+                                       void *raw_host_fn, cm_i64 addend, cm_u32 abi) {
     if (!img || !sym_name) return 0;
     for (cm_u32 i = 0; i < img->arm64_import_count; ++i) {
         if (strcmp(img->arm64_imports[i].name, sym_name) == 0 &&
@@ -79,6 +85,7 @@ cm_u64 coxnu_arm64_register_import(coxnu_image_t *img, const char *sym_name,
     snprintf(img->arm64_imports[idx].name, sizeof(img->arm64_imports[idx].name), "%s", sym_name);
     img->arm64_imports[idx].host_fn = raw_host_fn;
     img->arm64_imports[idx].addend  = addend;
+    img->arm64_imports[idx].abi     = abi;
     return COXNU_ARM64_IMPORT_BASE + (cm_u64)idx;
 }
 
@@ -156,7 +163,7 @@ static cm_u64 add_with_carry(arm64_cpu_t *cpu, cm_u64 a, cm_u64 b, cm_u32 cin, i
 }
 
 /* ARMv8-A DecodeBitMasks(N, imms, immr) */
-static int decode_bitmasks(cm_u32 N, cm_u32 imms, cm_u32 immr, int sf,
+static int decode_bitmasks(cm_u32 N, cm_u32 imms, cm_u32 immr, int sf, int immediate,
                            cm_u64 *wmask_out, cm_u64 *tmask_out) {
     cm_u32 comb = (N << 6) | ((~imms) & 0x3Fu);
     int len = -1;
@@ -169,7 +176,9 @@ static int decode_bitmasks(cm_u32 N, cm_u32 imms, cm_u32 immr, int sf,
     cm_u32 levels = esize - 1u;
     cm_u32 s = imms & levels;
     cm_u32 r = immr & levels;
-    if (s == levels) return 0;
+    /* All-ones element is reserved only for logical immediates; bitfield moves (SBFM/UBFM/BFM,
+     * e.g. `asr x0, x1, #63`) use it legitimately. */
+    if (immediate && s == levels) return 0;
 
     cm_u64 emask = (esize == 64u) ? ~0ull : ((1ull << esize) - 1ull);
     cm_u64 welem = (s + 1u == 64u) ? ~0ull : ((1ull << (s + 1u)) - 1ull);
@@ -322,9 +331,32 @@ typedef double   (*arm64_fp1_fn_t)(double);
 typedef double   (*arm64_fp2_fn_t)(double, double);
 typedef double   (*arm64_fp0_fn_t)(void);
 
+/* Run a COXNU_ARM64_ABI_FRAME host function on a copy of the guest registers and copy back the
+ * registers the Swift convention may change (x0..x8 results and indirect result, x20 self,
+ * x21 error, d0..d7). */
+static void arm64_call_frame_fn(arm64_cpu_t *cpu, cm_arm64_frame_fn fn) {
+    cm_arm64_frame_t f;
+    memcpy(f.x, cpu->x, sizeof(f.x));
+    f.sp = cpu->sp;
+    for (int i = 0; i < 8; ++i) f.d[i] = cpu->vreg[i].d[0];
+    fn(&f);
+    for (int i = 0; i <= 8; ++i) cpu->x[i] = f.x[i];
+    cpu->x[20] = f.x[20];
+    cpu->x[21] = f.x[21];
+    for (int i = 0; i < 8; ++i) cpu->vreg[i].d[0] = f.d[i];
+}
+
 static void arm64_dispatch_import(arm64_cpu_t *cpu, const coxnu_arm64_import_t *imp) {
-    if (!cpu || !imp || !imp->host_fn) {
-        cpu->x[0] = 0;
+    if (!cpu || !imp) return;
+    if (!imp->host_fn) {
+        fprintf(stderr, "[CoMac ARM64] Call to unimplemented import %s (LR=0x%llX)\n",
+                imp->name, (unsigned long long)cpu->x[30]);
+        cpu->halted = 1;
+        cpu->exit_code = 127;
+        return;
+    }
+    if (imp->abi == COXNU_ARM64_ABI_FRAME) {
+        arm64_call_frame_fn(cpu, (cm_arm64_frame_fn)imp->host_fn);
         return;
     }
     const char *nm = imp->name;
@@ -510,6 +542,15 @@ static void arm64_dispatch_import(arm64_cpu_t *cpu, const coxnu_arm64_import_t *
                     (cm_usize)cpu->x[4], (cm_usize)cpu->x[5],
                     (cm_usize)cpu->x[6], (cm_usize)cpu->x[7]);
     cpu->x[0] = (cm_u64)r;
+    /* A Swift metadata accessor (`_$s...Ma`) returns MetadataResponse {metadata, state} in x0:x1.
+     * C shims return the metadata only: report it complete instead of a stale x1. */
+    {
+        cm_usize nl = strlen(nm);
+        if (nl > 5 && nm[0] == '_' && nm[1] == '$' && nm[2] == 's' &&
+            nm[nl - 2] == 'M' && nm[nl - 1] == 'a') {
+            cpu->x[1] = 0;
+        }
+    }
 }
 
 /* ==================== AArch64 Instruction Executor ==================== */
@@ -517,9 +558,17 @@ static void arm64_dispatch_import(arm64_cpu_t *cpu, const coxnu_arm64_import_t *
 static int arm64_step(arm64_cpu_t *cpu) {
     g_arm64_total_steps++;
     /* Check exit sentinel */
-    if (cpu->pc == COXNU_ARM64_EXIT_SENTINEL || cpu->pc == 0ull) {
+    if (cpu->pc == COXNU_ARM64_EXIT_SENTINEL) {
         cpu->halted = 1;
         cpu->exit_code = (cm_i32)cpu->x[0];
+        return 0;
+    }
+    if (cpu->pc == 0ull) {
+        fprintf(stderr, "[CoMac ARM64] Branch to NULL (LR=0x%llX, x0=0x%llX, steps=%llu)\n",
+                (unsigned long long)cpu->x[30], (unsigned long long)cpu->x[0],
+                (unsigned long long)cpu->steps);
+        cpu->halted = 1;
+        cpu->exit_code = 139;
         return 0;
     }
 
@@ -528,6 +577,16 @@ static int arm64_step(arm64_cpu_t *cpu) {
         cm_u64 idx = cpu->pc - COXNU_ARM64_IMPORT_BASE;
         if (cpu->img && idx < cpu->img->arm64_import_count) {
             g_arm64_total_imports++;
+            if (g_arm64_trace < 0) {
+                const char *te = getenv("COMAC_ARM64_TRACE");
+                g_arm64_trace = (te && te[0] == '1') ? 1 : 0;
+            }
+            if (g_arm64_trace) {
+                fprintf(stderr, "[ARM64 #%llu] %s(0x%llX, 0x%llX, 0x%llX) LR=0x%llX\n",
+                        (unsigned long long)g_arm64_total_imports, cpu->img->arm64_imports[idx].name,
+                        (unsigned long long)cpu->x[0], (unsigned long long)cpu->x[1],
+                        (unsigned long long)cpu->x[2], (unsigned long long)cpu->x[30]);
+            }
             arm64_dispatch_import(cpu, &cpu->img->arm64_imports[idx]);
             if (!cpu->halted) {
                 cpu->pc = cpu->x[30];
@@ -538,6 +597,24 @@ static int arm64_step(arm64_cpu_t *cpu) {
         cpu->halted = 1;
         cpu->exit_code = 1;
         return 0;
+    }
+
+    /* A guest branch into CoMac's own code (a host function pointer stored in host data, such as
+     * a value-witness entry of a runtime-provided type) is a plain C call: x0..x7 -> x0. */
+    if (cm_host_image_contains(cpu->pc)) {
+        arm64_c_fn8_t hfn = (arm64_c_fn8_t)(cm_usize)cpu->pc;
+        if (g_arm64_trace > 0) {
+            fprintf(stderr, "[ARM64 host] 0x%llX(0x%llX, 0x%llX, 0x%llX) LR=0x%llX\n",
+                    (unsigned long long)cpu->pc, (unsigned long long)cpu->x[0],
+                    (unsigned long long)cpu->x[1], (unsigned long long)cpu->x[2],
+                    (unsigned long long)cpu->x[30]);
+        }
+        cm_usize r = hfn((cm_usize)cpu->x[0], (cm_usize)cpu->x[1], (cm_usize)cpu->x[2],
+                         (cm_usize)cpu->x[3], (cm_usize)cpu->x[4], (cm_usize)cpu->x[5],
+                         (cm_usize)cpu->x[6], (cm_usize)cpu->x[7]);
+        cpu->x[0] = (cm_u64)r;
+        cpu->pc = cpu->x[30];
+        return !cpu->halted;
     }
 
     cm_u32 insn = *(const cm_u32 *)guest_ptr(cpu->pc);
@@ -586,8 +663,14 @@ static int arm64_step(arm64_cpu_t *cpu) {
         return 1;
     }
     if ((insn & 0xFFE0001Fu) == 0xD4200000u || (insn & 0xFFE0001Fu) == 0xD4400000u) { /* BRK / HLT */
+        cm_u64 img_off = (cpu->img && cpu->img->mapped_base)
+                             ? cpu->pc - (cm_u64)(cm_usize)cpu->img->mapped_base : 0ull;
+        fprintf(stderr, "[CoMac ARM64] Trap %s #0x%X at PC=0x%llX (image+0x%llX) LR=0x%llX\n",
+                ((insn & 0xFFE0001Fu) == 0xD4200000u) ? "BRK" : "HLT",
+                (unsigned)((insn >> 5) & 0xFFFFu), (unsigned long long)cpu->pc,
+                (unsigned long long)img_off, (unsigned long long)cpu->x[30]);
         cpu->halted = 1;
-        cpu->exit_code = (cm_i32)cpu->x[0];
+        cpu->exit_code = 133;
         return 0;
     }
 
@@ -694,7 +777,7 @@ static int arm64_step(arm64_cpu_t *cpu) {
         cm_u32 rn = (insn >> 5) & 0x1Fu;
         cm_u32 rd = insn & 0x1Fu;
         cm_u64 imm = 0;
-        if (!decode_bitmasks(N, imms, immr, sf, &imm, NULL)) return 0;
+        if (!decode_bitmasks(N, imms, immr, sf, 1, &imm, NULL)) goto unhandled;
         cm_u64 a = get_r_zr(cpu, rn, sf);
         cm_u64 res = 0;
         switch (opc) {
@@ -749,7 +832,7 @@ static int arm64_step(arm64_cpu_t *cpu) {
         cm_u32 rn = (insn >> 5) & 0x1Fu;
         cm_u32 rd = insn & 0x1Fu;
         cm_u64 wmask = 0, tmask = 0;
-        if (!decode_bitmasks(N, imms, immr, sf, &wmask, &tmask)) return 0;
+        if (!decode_bitmasks(N, imms, immr, sf, 0, &wmask, &tmask)) goto unhandled;
         cm_u64 src = get_r_zr(cpu, rn, sf);
         cm_u64 dst = (opc == 1u) ? get_r_zr(cpu, rd, sf) : 0ull;
         cm_u64 bot = (dst & ~wmask) | (shift_val(src, 3u, immr, sf) & wmask);
@@ -1705,6 +1788,7 @@ static int arm64_step(arm64_cpu_t *cpu) {
         return 1;
     }
 
+unhandled:
     fprintf(stderr, "[CoMac ARM64] Unhandled AArch64 instruction 0x%08X at PC=0x%llX (step=%llu)\n",
             insn, (unsigned long long)cpu->pc, (unsigned long long)cpu->steps);
     cpu->halted = 1;
@@ -1789,6 +1873,11 @@ static cm_i32 arm64_call_entry(coxnu_kernel_t *k, const coxnu_image_t *img, void
         cpu.steps++;
         if (!arm64_step(&cpu)) break;
     }
+    if (g_arm64_trace > 0) {
+        fprintf(stderr, "[CoMac ARM64] Entry finished: PC=0x%llX steps=%llu halted=%d exit=%d kexited=%d\n",
+                (unsigned long long)cpu.pc, (unsigned long long)cpu.steps, cpu.halted,
+                (int)cpu.exit_code, k ? (int)k->exited : 0);
+    }
     return cpu.exit_code;
 }
 
@@ -1825,9 +1914,52 @@ cm_u64 coxnu_arm64_call_fn(coxnu_kernel_t *k, const coxnu_image_t *img, void *fn
     return ret;
 }
 
+cm_u64 coxnu_arm64_call_swift(coxnu_kernel_t *k, const coxnu_image_t *img, void *fn,
+                              const cm_u64 args[8], cm_u64 x20, cm_u64 x8, cm_u64 out_pair[2]) {
+    if (!fn) return 0;
+    const cm_usize stack_sz = 256u * 1024u;
+    cm_u8 *stack = (cm_u8 *)calloc(1, stack_sz);
+    if (!stack) return 0;
+
+    arm64_cpu_t cpu;
+    memset(&cpu, 0, sizeof(cpu));
+    cpu.k = k;
+    cpu.img = img ? img : (k ? k->active_image : NULL);
+    cpu.pc = (cm_u64)(cm_usize)fn;
+    cpu.sp = ((cm_u64)(cm_usize)(stack + stack_sz - 32u)) & ~0xFull;
+    if (args) {
+        for (int i = 0; i < 8; ++i) cpu.x[i] = args[i];
+    }
+    cpu.x[8] = x8;
+    cpu.x[20] = x20;
+    cpu.x[30] = COXNU_ARM64_EXIT_SENTINEL;
+
+    while (!cpu.halted && cpu.steps < ARM64_MAX_STEPS) {
+        cpu.steps++;
+        if (!arm64_step(&cpu)) break;
+    }
+    if (out_pair) {
+        out_pair[0] = cpu.x[0];
+        out_pair[1] = cpu.x[1];
+    }
+    cm_u64 ret = cpu.x[0];
+    free(stack);
+    return ret;
+}
+
+static int    g_arm64_argc;
+static char **g_arm64_argv;
+
+char **coxnu_arm64_argv(int *out_argc) {
+    if (out_argc) *out_argc = g_arm64_argc;
+    return g_arm64_argv;
+}
+
 cm_i32 coxnu_arm64_exec_image(coxnu_kernel_t *k, const coxnu_image_t *img,
                               int argc, char **argv, char **envp, char **apple) {
     if (!k || !img || !img->entry_point) return CM_ERR_INVAL;
+    g_arm64_argc = argc;
+    g_arm64_argv = argv;
     cm_u8 *stack = (cm_u8 *)calloc(1, ARM64_STACK_SIZE);
     if (!stack) return CM_ERR_NOMEM;
 

@@ -398,14 +398,110 @@ static sui_meta_stub_t g_sui_meta_generic = { NULL, 0x200, "SwiftUI.View", 16 };
 static cm_usize        g_sui_proto_desc[16];
 static cm_usize        g_sui_witness_tbl[16];
 
-typedef struct sui_meta_resp { void *value; cm_usize state; } sui_meta_resp_t;
-static sui_meta_resp_t sui_ma_generic(cm_usize req) {
-    (void)req; sui_meta_resp_t r = { &g_sui_meta_generic, 0 }; return r;
+static void *sui_ma_generic(cm_usize req) {
+    (void)req;
+    return proapps_swift_default_metadata();
 }
 static void *sui_fn_noop_ptr(void *a0, void *a1, void *a2, void *a3) {
     (void)a1; (void)a2; (void)a3; return a0;
 }
+typedef struct sui_swift_dict_storage {
+    void     *metadata;
+    cm_u64    refcount;
+    cm_isize  count;
+    cm_isize  capacity;
+    cm_u8     scale;
+    cm_u8     reserved_scale;
+    cm_u16    extra;
+    cm_u32    age;
+    cm_isize  seed;
+    void     *raw_keys;
+    void     *raw_values;
+    cm_u64    bitmap[16];
+} sui_swift_dict_storage_t;
+
+static void *sui_swift_dict_alloc(cm_isize cap) {
+    if (cap < 4) cap = 4;
+    if (cap > 65536) cap = 65536;
+    cm_u8 scale = 3;
+    cm_usize buckets = 8;
+    while (buckets < (cm_usize)cap * 2u && scale < 16) {
+        scale++;
+        buckets <<= 1;
+    }
+    cm_usize bmp_words = (buckets + 63u) / 64u;
+    if (bmp_words < 16u) bmp_words = 16u;
+    cm_usize total = sizeof(sui_swift_dict_storage_t) + bmp_words * sizeof(cm_u64);
+    sui_swift_dict_storage_t *st = (sui_swift_dict_storage_t *)calloc(1, total);
+    if (!st) return NULL;
+    st->metadata   = proapps_swift_default_metadata();
+    st->refcount   = 1u;
+    st->count      = 0;
+    st->capacity   = (cm_isize)(buckets - 1u);
+    st->scale      = scale;
+    st->seed       = 0x5A17C0DE;
+    st->raw_keys   = calloc(buckets, 64u);
+    st->raw_values = calloc(buckets, 64u);
+    return st;
+}
+static void *sui_swift_dict_copy(void *orig) {
+    return ((cm_usize)orig >= 0x10000u) ? orig : sui_swift_dict_alloc(8);
+}
+static void *sui_swift_dict_resize(void *orig, cm_isize cap, cm_usize move) {
+    (void)orig; (void)move;
+    return sui_swift_dict_alloc(cap);
+}
+static void *sui_swift_dict_convert(void *cocoa, cm_isize cap) {
+    (void)cocoa;
+    return sui_swift_dict_alloc(cap);
+}
+static void *sui_swift_array_alloc(cm_isize min_cap) {
+    cm_usize cap = (min_cap > 4 && min_cap < 65536) ? (cm_usize)min_cap : 16u;
+    cm_usize *buf = (cm_usize *)calloc(1, 32u + cap * 64u);
+    if (!buf) return NULL;
+    buf[0] = (cm_usize)proapps_swift_default_metadata();
+    buf[1] = 1u;
+    buf[2] = 0u;
+    buf[3] = cap << 1;
+    return buf;
+}
 static cm_usize sui_fn_zero(void *a0, void *a1) { (void)a0; (void)a1; return 0; }
+
+static cm_usize sui_string_compare_with_smol_check(cm_u64 a0, cm_u64 a1, cm_u64 b0, cm_u64 b1, cm_usize expecting) {
+    char sa[1024], sb[1024];
+    swift_string_extract_cstr(a0, a1, sa, sizeof(sa));
+    swift_string_extract_cstr(b0, b1, sb, sizeof(sb));
+    int cmp = strcmp(sa, sb);
+    if (expecting == 0) return (cmp == 0) ? 1u : 0u;
+    if (expecting == 1) return (cmp < 0) ? 1u : 0u;
+    return (cmp > 0) ? 1u : 0u;
+}
+
+static void sui_string_hash_into(cm_u64 *hasher, cm_u64 w0, cm_u64 w1) {
+    if (!hasher || (cm_usize)hasher < 0x10000u) return;
+    char s[1024];
+    swift_string_extract_cstr(w0, w1, s, sizeof(s));
+    cm_u64 h = (*hasher) ? *hasher : 1469598103934665603ULL;
+    for (cm_usize i = 0; s[i]; ++i) {
+        h ^= (cm_u8)s[i];
+        h *= 1099511628211ULL;
+    }
+    *hasher = h;
+}
+
+static cm_isize sui_hasher_hash_u64(cm_isize seed, cm_u64 val) {
+    cm_u64 h = ((cm_u64)seed ^ 1469598103934665603ULL) ^ val;
+    h *= 1099511628211ULL;
+    h ^= (h >> 33);
+    return (cm_isize)h;
+}
+
+static cm_isize sui_hasher_hash_bytes(cm_isize seed, cm_u64 bytes, cm_isize count) {
+    cm_u64 h = ((cm_u64)seed ^ 1469598103934665603ULL) ^ bytes ^ (cm_u64)count;
+    h *= 1099511628211ULL;
+    h ^= (h >> 33);
+    return (cm_isize)h;
+}
 
 typedef struct sui_export {
     const char *name;
@@ -1027,7 +1123,7 @@ static const sui_export_t g_swiftui_exports[] = {
     { "_$sSS14_fromSubstringySSSshFZ", (void *)sui_fn_noop_ptr, 0 },
     { "_$sSS17UnicodeScalarViewV13_foreignIndex5afterSS0E0VAF_tF", (void *)sui_fn_noop_ptr, 0 },
     { "_$sSS18_uncheckedFromUTF8ySSSRys5UInt8VGFZ", (void *)sui_fn_noop_ptr, 0 },
-    { "_$sSS4hash4intoys6HasherVz_tF", (void *)sui_fn_noop_ptr, 0 },
+    { "_$sSS4hash4intoys6HasherVz_tF", (void *)sui_string_hash_into, 0 },
     { "_$sSS5index5afterSS5IndexVAD_tF", (void *)sui_fn_noop_ptr, 0 },
     { "_$sSS5index_8offsetBy07limitedC0SS5IndexVSgAE_SiAEtF", (void *)sui_fn_noop_ptr, 0 },
     { "_$sSS6appendyySSF", (void *)sui_fn_noop_ptr, 0 },
@@ -1166,10 +1262,10 @@ static const sui_export_t g_swiftui_exports[] = {
     { "_$ss11AnyHashableVyABxcSHRzlufC", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss11CommandLineO10unsafeArgvSpySpys4Int8VGSgGvgZ", (void *)sui_fn_zero, 0 },
     { "_$ss11CommandLineO4argcs5Int32VvgZ", (void *)sui_fn_zero, 0 },
-    { "_$ss11_SetStorageC4copy8originalAByxGs05__RawaB0C_tFZ", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss11_SetStorageC6resize8original8capacity4moveAByxGs05__RawaB0C_SiSbtFZ", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss11_SetStorageC7convert_8capacityAByxGs07__CocoaA0V_SitFZ", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss11_SetStorageC8allocate8capacityAByxGSi_tFZ", (void *)sui_fn_noop_ptr, 0 },
+    { "_$ss11_SetStorageC4copy8originalAByxGs05__RawaB0C_tFZ", (void *)sui_swift_dict_copy, 0 },
+    { "_$ss11_SetStorageC6resize8original8capacity4moveAByxGs05__RawaB0C_SiSbtFZ", (void *)sui_swift_dict_resize, 0 },
+    { "_$ss11_SetStorageC7convert_8capacityAByxGs07__CocoaA0V_SitFZ", (void *)sui_swift_dict_convert, 0 },
+    { "_$ss11_SetStorageC8allocate8capacityAByxGSi_tFZ", (void *)sui_swift_dict_alloc, 0 },
     { "_$ss11_StringGutsV18foreignScalarAlignySS5IndexVAEF", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss11_StringGutsV27foreignErrorCorrectedScalar10startingAts7UnicodeO0F0V_Si12scalarLengthtSS5IndexV_tF", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss11_StringGutsV4growyySiF", (void *)sui_fn_noop_ptr, 0 },
@@ -1184,21 +1280,21 @@ static const sui_export_t g_swiftui_exports[] = {
     { "_$ss15ContiguousArrayV034_makeUniqueAndReserveCapacityIfNotD0yyFyXl_Ts5", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss15ContiguousArrayV12_endMutationyyFyXl_Ts5", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss15ContiguousArrayV15reserveCapacityyySiFyXl_Ts5", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss15ContiguousArrayV28_allocateBufferUninitialized15minimumCapacitys01_abD0VyxGSi_tFZ", (void *)sui_fn_noop_ptr, 0 },
+    { "_$ss15ContiguousArrayV28_allocateBufferUninitialized15minimumCapacitys01_abD0VyxGSi_tFZ", (void *)sui_swift_array_alloc, 0 },
     { "_$ss15ContiguousArrayV36_reserveCapacityAssumingUniqueBuffer8oldCountySi_tFyXl_Ts5", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss15ContiguousArrayV37_appendElementAssumeUniqueAndCapacity_03newD0ySi_xntFyXl_Ts5", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss15_print_unlockedyyx_q_zts16TextOutputStreamR_r0_lF", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss17__CocoaDictionaryV12makeIteratorAB0D0CyF", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss17__CocoaDictionaryV5countSivg", (void *)sui_fn_zero, 0 },
-    { "_$ss17__CocoaDictionaryV6lookupyyXlSgyXlF", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss17__CocoaDictionaryV8IteratorC4nextyXl3key_yXl5valuetSgyF", (void *)sui_fn_noop_ptr, 0 },
+    { "_$ss17__CocoaDictionaryV6lookupyyXlSgyXlF", (void *)sui_fn_zero, 0 },
+    { "_$ss17__CocoaDictionaryV8IteratorC4nextyXl3key_yXl5valuetSgyF", (void *)sui_fn_zero, 0 },
     { "_$ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_SSAHSus6UInt32VtF", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss17_bridgeCocoaArrayySayxGyXllF", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss18_CocoaArrayWrapperV8endIndexSivg", (void *)sui_fn_zero, 0 },
-    { "_$ss18_DictionaryStorageC4copy8originalAByxq_Gs05__RawaB0C_tFZ", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss18_DictionaryStorageC7convert_8capacityAByxq_Gs07__CocoaA0V_SitFZ", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss18_DictionaryStorageC8allocate8capacityAByxq_GSi_tFZ", (void *)sui_fn_noop_ptr, 0 },
+    { "_$ss18_DictionaryStorageC4copy8originalAByxq_Gs05__RawaB0C_tFZ", (void *)sui_swift_dict_copy, 0 },
+    { "_$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ", (void *)sui_swift_dict_resize, 0 },
+    { "_$ss18_DictionaryStorageC7convert_8capacityAByxq_Gs07__CocoaA0V_SitFZ", (void *)sui_swift_dict_convert, 0 },
+    { "_$ss18_DictionaryStorageC8allocate8capacityAByxq_GSi_tFZ", (void *)sui_swift_dict_alloc, 0 },
     { "_$ss20_SwiftNewtypeWrapperPSYTb", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss20_SwiftNewtypeWrapperPs35_HasCustomAnyHashableRepresentationTb", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss20_SwiftNewtypeWrapperPsSHRzSH8RawValueSYRpzrlE20_toCustomAnyHashables0hI0VSgyF", (void *)sui_fn_noop_ptr, 0 },
@@ -1235,7 +1331,7 @@ static const sui_export_t g_swiftui_exports[] = {
     { "_$ss25ExpressibleByArrayLiteralP05arrayD0x0cD7ElementQzd_tcfCTq", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss26DefaultStringInterpolationVs16TextOutputStreamsWP", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss26_stdlib_isOSVersionAtLeastyBi1_Bw_BwBwtF", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF", (void *)sui_fn_noop_ptr, 0 },
+    { "_$ss27_stringCompareWithSmolCheck__9expectingSbs11_StringGutsV_ADs01_G16ComparisonResultOtF", (void *)sui_string_compare_with_smol_check, 0 },
     { "_$ss28CustomDebugStringConvertibleP16debugDescriptionSSvgTq", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss28__ContiguousArrayStorageBaseC17staticElementTypeypXpvgTj", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss35_HasCustomAnyHashableRepresentationP03_tobcD0s0cD0VSgyFTq", (void *)sui_fn_noop_ptr, 0 },
@@ -1248,8 +1344,8 @@ static const sui_export_t g_swiftui_exports[] = {
     { "_$ss5Int32VSHsWP", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss5Int32Vs23CustomStringConvertiblesWP", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss5NeverOs5ErrorsWP", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss6HasherV5_hash4seed5bytes5countS2i_s6UInt64VSitFZ", (void *)sui_fn_noop_ptr, 0 },
-    { "_$ss6HasherV5_hash4seed_S2i_s6UInt64VtFZ", (void *)sui_fn_noop_ptr, 0 },
+    { "_$ss6HasherV5_hash4seed5bytes5countS2i_s6UInt64VSitFZ", (void *)sui_hasher_hash_bytes, 0 },
+    { "_$ss6HasherV5_hash4seed_S2i_s6UInt64VtFZ", (void *)sui_hasher_hash_u64, 0 },
     { "_$ss6HasherV5_seedABSi_tcfC", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss6HasherV8_combineyySuF", (void *)sui_fn_noop_ptr, 0 },
     { "_$ss6HasherV8_combineyys5UInt8VF", (void *)sui_fn_noop_ptr, 0 },
@@ -1307,8 +1403,59 @@ static const sui_export_t g_swiftui_exports[] = {
     { "__swift_stdlib_reportUnimplementedInitializer", (void *)sui_fn_noop_ptr, 0 },
 };
 
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+static cm_u8 *g_sui_hasher_stubs = NULL;
+static void *sui_get_sysv_hasher_stub(const char *sym_name) {
+    if (!g_sui_hasher_stubs) {
+        g_sui_hasher_stubs = (cm_u8 *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (g_sui_hasher_stubs) {
+            /* +0: Hasher._seed(seed: rdi) -> indirect out [rax] = rdi */
+            static const cm_u8 s_seed[] = {
+                0x48, 0x89, 0x38,                               /* mov [rax], rdi */
+                0xC3                                            /* ret */
+            };
+            /* +32: Hasher._finalize() with swiftself r13 -> rax = [r13] */
+            static const cm_u8 s_fin[] = {
+                0x49, 0x8B, 0x45, 0x00,                         /* mov rax, [r13] */
+                0xC3                                            /* ret */
+            };
+            /* +64: Hasher._combine(rdi) with swiftself r13 -> [r13] = ([r13] ^ rdi) * 0x01000193 */
+            static const cm_u8 s_comb[] = {
+                0x49, 0x8B, 0x45, 0x00,                         /* mov rax, [r13] */
+                0x48, 0x31, 0xF8,                               /* xor rax, rdi */
+                0x48, 0x69, 0xC0, 0x93, 0x01, 0x00, 0x01,       /* imul rax, rax, 0x01000193 */
+                0x49, 0x89, 0x45, 0x00,                         /* mov [r13], rax */
+                0xC3                                            /* ret */
+            };
+            memcpy(g_sui_hasher_stubs + 0,  s_seed, sizeof(s_seed));
+            memcpy(g_sui_hasher_stubs + 32, s_fin,  sizeof(s_fin));
+            memcpy(g_sui_hasher_stubs + 64, s_comb, sizeof(s_comb));
+        }
+    }
+    if (!g_sui_hasher_stubs) return NULL;
+    if (strcmp(sym_name, "_$ss6HasherV5_seedABSi_tcfC") == 0) return g_sui_hasher_stubs + 0;
+    if (strcmp(sym_name, "_$ss6HasherV9_finalizeSiyF") == 0) return g_sui_hasher_stubs + 32;
+    if (strcmp(sym_name, "_$ss6HasherV8_combineyySuF") == 0 ||
+        strcmp(sym_name, "_$ss6HasherV8_combineyys5UInt8VF") == 0 ||
+        strcmp(sym_name, "_$ss6HasherV8_combineyys6UInt32VF") == 0 ||
+        strcmp(sym_name, "_$ss6HasherV8_combineyys6UInt64VF") == 0)
+        return g_sui_hasher_stubs + 64;
+    return NULL;
+}
+#endif
+
 void *swiftui_shim_resolve_symbol(const char *sym_name, int *out_is_data, const char **out_name) {
     if (!sym_name) return NULL;
+#if defined(_M_AMD64) || defined(_M_X64) || defined(__x86_64__)
+    {
+        void *stub = sui_get_sysv_hasher_stub(sym_name);
+        if (stub) {
+            if (out_is_data) *out_is_data = 1; /* raw SysV x64 code: bind directly */
+            if (out_name)    *out_name    = sym_name;
+            return stub;
+        }
+    }
+#endif
     for (cm_usize i = 0; i < CM_ARRAY_LEN(g_swiftui_exports); ++i) {
         if (strcmp(g_swiftui_exports[i].name, sym_name) == 0) {
             if (out_is_data) *out_is_data = g_swiftui_exports[i].is_data;

@@ -327,16 +327,62 @@ void cm_dispatch_group_async(void *group, void *queue, void *block) {
     }
 }
 
+typedef struct gcd_notify_job {
+    cm_dispatch_group_t *group;
+    void                *queue;
+    void                *block;
+} gcd_notify_job_t;
+
+static DWORD WINAPI gcd_group_notify_thread(LPVOID param) {
+    gcd_notify_job_t *nj = (gcd_notify_job_t *)param;
+    if (nj) {
+        if (nj->group && nj->group->zero_evt) {
+            WaitForSingleObject(nj->group->zero_evt, INFINITE);
+        }
+        cm_block_invoke_void(nj->block);
+        cm_Block_release(nj->block);
+        free(nj);
+    }
+    return 0;
+}
+
 cm_isize cm_dispatch_group_wait(void *group, cm_u64 timeout) {
     cm_dispatch_group_t *g = (cm_dispatch_group_t *)group;
     if (!g || !g->zero_evt) return 0;
-    DWORD ms = (timeout == ~0ull) ? INFINITE : (DWORD)(timeout / 1000000ull);
+    DWORD ms;
+    if (timeout == ~0ull) {
+        ms = INFINITE;
+    } else if (timeout == 0ull) {
+        ms = 0;
+    } else {
+        cm_u64 now = darwin_mach_absolute_time();
+        cm_u64 diff = (timeout > now) ? ((timeout - now) / 1000000ull) : 0ull;
+        ms = (diff > 0x7FFFFFFFull) ? 0x7FFFFFFFu : (DWORD)diff;
+    }
+    if (ms > 1000 && getenv("COMAC_OBJC_TRACE")) {
+        fprintf(stderr, "  [GCD] dispatch_group_wait(%p, ms=%lu)\n", group, (unsigned long)ms);
+        fflush(stderr);
+    }
     return (WaitForSingleObject(g->zero_evt, ms) == WAIT_OBJECT_0) ? 0 : 1;
 }
 
 void cm_dispatch_group_notify(void *group, void *queue, void *block) {
-    cm_dispatch_group_wait(group, ~0ull);
-    cm_dispatch_async(queue, block);
+    cm_dispatch_group_t *g = (cm_dispatch_group_t *)group;
+    if (!block) return;
+    if (!g || !g->zero_evt || g->pending <= 0) {
+        cm_dispatch_async(queue, block);
+        return;
+    }
+    void *copied = cm_Block_copy(block);
+    if (!copied) return;
+    gcd_notify_job_t *nj = (gcd_notify_job_t *)calloc(1, sizeof(gcd_notify_job_t));
+    if (!nj) { cm_Block_release(copied); return; }
+    nj->group = g;
+    nj->queue = queue;
+    nj->block = copied;
+    HANDLE h = CreateThread(NULL, 0, gcd_group_notify_thread, nj, 0, NULL);
+    if (h) CloseHandle(h);
+    else { cm_Block_release(copied); free(nj); }
 }
 
 /* ==================== Itanium C++ & Objective-C++ Core ABI ==================== */

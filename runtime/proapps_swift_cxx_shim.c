@@ -56,6 +56,10 @@ static void *psc_swift_metadata_accessor(cm_usize req) {
     return (void *)&g_psc_swift_meta[0].words[0];
 }
 
+void *proapps_swift_default_metadata(void) {
+    return (void *)&g_psc_swift_meta[0].words[0];
+}
+
 void proapps_swift_cxx_init(void) {
     void *fn_noop = (void *)psc_ret_0;
     void *fn_zero = (void *)psc_ret_0;
@@ -653,6 +657,8 @@ static const psc_export_t g_psc_exports[] = {
     { "_$s7Combine10PublishersO10CompactMapVMa", (void *)psc_swift_metadata_accessor, 0 },
     { "_$s7Combine10PublishersO10CompactMapVMn", (void *)&g_psc_swift_meta[126].words[0], 1 },
     { "_$s7Combine10PublishersO10CompactMapVy_xq_GAA9PublisherAAMc", (void *)&g_psc_swift_meta[127].words[0], 1 },
+    { "_$s7Combine10PublishersO10MapKeyPathVMn", (void *)&g_psc_swift_meta[127].words[0], 1 },
+    { "_$s7Combine10PublishersO10MapKeyPathVy_xq_GAA9PublisherAAMc", (void *)&g_psc_swift_meta[127].words[0], 1 },
     { "_$s7Combine10PublishersO11AutoconnectCMn", (void *)&g_psc_swift_meta[128].words[0], 1 },
     { "_$s7Combine10PublishersO11AutoconnectCy_xGAA9PublisherAAMc", (void *)&g_psc_swift_meta[129].words[0], 1 },
     { "_$s7Combine10PublishersO16RemoveDuplicatesVMa", (void *)psc_swift_metadata_accessor, 0 },
@@ -1910,6 +1916,7 @@ static const psc_export_t g_psc_exports[] = {
     { "_$sSS10FoundationE14contentsOfFile8encodingS2Sh_SSAAE8EncodingVtKcfC", (void *)psc_ret_0, 0 },
     { "_$sSS10FoundationE25localizedStringWithFormatyS2S_s7CVarArg_pdtFZ", (void *)psc_ret_0, 0 },
     { "_$sSS10FoundationE4data5using20allowLossyConversionAA4DataVSgSSAAE8EncodingV_SbtF", (void *)psc_ret_0, 0 },
+    { "_$sSS10FoundationE6format6locale9argumentsS2Sh_AA6LocaleVSghSays7CVarArg_pGhtcfC", (void *)psc_ret_0, 0 },
     { "_$sSS10FoundationE6format6locale_S2Sh_AA6LocaleVSghs7CVarArg_pdtcfC", (void *)psc_ret_0, 0 },
     { "_$sSS10FoundationE6format_S2Sh_s7CVarArg_pdtcfC", (void *)psc_ret_0, 0 },
     { "_$sSS10reflectingSSx_tclufC", (void *)psc_ret_0, 0 },
@@ -2301,6 +2308,7 @@ static const psc_export_t g_psc_exports[] = {
     { "_$sSo8NSObjectCSQ10ObjectiveCMc", (void *)&g_psc_swift_meta[211].words[0], 1 },
     { "_$sSo8NSObjectCs7CVarArg10ObjectiveCMc", (void *)&g_psc_swift_meta[212].words[0], 1 },
     { "_$sSo8NSStringC10FoundationE13stringLiteralABs12StaticStringV_tcfC", (void *)psc_ret_0, 0 },
+    { "_$sSo8_NSRangeV10FoundationE_2inABx_q_tcSXRzSyR_SS5IndexV5BoundRtzr0_lufC", (void *)psc_ret_0, 0 },
     { "_$sSo9CGPathRefa12CoreGraphicsE8contains_5using9transformSbSo7CGPointV_AC0A8FillRuleOSo17CGAffineTransformVtF", (void *)psc_ret_0, 0 },
     { "_$sSo9NSScannerC10FoundationE10scanDouble14representationSdSgAbCE20NumberRepresentationO_tF", (void *)psc_ret_0, 0 },
     { "_$sSo9NSScannerC10FoundationE14scanCharacters4fromSSSgAC12CharacterSetV_tF", (void *)psc_ret_0, 0 },
@@ -2346,6 +2354,7 @@ static const psc_export_t g_psc_exports[] = {
     { "_$sSy10FoundationE16rangeOfCharacter4from7options0B0SnySS5IndexVGSgAA0D3SetV_So22NSStringCompareOptionsVAItF", (void *)psc_ret_0, 0 },
     { "_$sSy10FoundationE21addingPercentEncoding21withAllowedCharactersSSSgAA12CharacterSetV_tF", (void *)psc_ret_0, 0 },
     { "_$sSy10FoundationE22caseInsensitiveCompareySo18NSComparisonResultVqd__SyRd__lF", (void *)psc_ret_0, 0 },
+    { "_$sSy10FoundationE23removingPercentEncodingSSSgvg", (void *)psc_ret_0, 0 },
     { "_$sSy10FoundationE32localizedCaseInsensitiveContainsySbqd__SyRd__lF", (void *)psc_ret_0, 0 },
     { "_$sSy10FoundationE5range2of7optionsAB6localeSnySS5IndexVGSgqd___So22NSStringCompareOptionsVAiA6LocaleVSgtSyRd__lF", (void *)psc_ret_0, 0 },
     { "_$sSy10FoundationE7compare_7options5range6localeSo18NSComparisonResultVqd___So22NSStringCompareOptionsVSnySS5IndexVGSgAA6LocaleVSgtSyRd__lF", (void *)psc_ret_0, 0 },

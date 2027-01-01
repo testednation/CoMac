@@ -859,6 +859,21 @@ static cm_id imp_ud_boolForKey(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1
     cm_id v = cm_objc_msgSend(g_std_defaults_dict, cm_sel_registerName("objectForKey:"), a0, 0, 0, 0);
     return v ? cm_objc_msgSend(v, cm_sel_registerName("boolValue"), 0, 0, 0, 0) : (cm_id)0;
 }
+static cm_id imp_ud_initSuite(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
+    if (!g_std_defaults_dict) {
+        g_std_defaults_dict = cm_objc_msgSend(cm_objc_getClass("NSMutableDictionary"),
+                                              cm_sel_registerName("dictionary"), 0, 0, 0, 0);
+    }
+    return self ? self : imp_ud_standard(NULL, NULL, 0, 0, 0, 0);
+}
+static cm_id imp_ud_removeObj(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
+    (void)self; (void)_cmd; (void)a1; (void)a2; (void)a3;
+    if (g_std_defaults_dict) {
+        cm_objc_msgSend(g_std_defaults_dict, cm_sel_registerName("removeObjectForKey:"), a0, 0, 0, 0);
+    }
+    return NULL;
+}
 static cm_id imp_ud_sync(cm_id self, cm_SEL _cmd, cm_usize a0, cm_usize a1, cm_usize a2, cm_usize a3) {
     (void)self; (void)_cmd; (void)a0; (void)a1; (void)a2; (void)a3;
     return (cm_id)1;
@@ -1980,9 +1995,13 @@ void foundation_register_objc_classes(void) {
     cm_objc_registerMethod("NSDate", "timeIntervalSinceDate:", imp_nsdate_sinceDate);
 
     cm_objc_registerMethod("NSUserDefaults", "standardUserDefaults", imp_ud_standard);
+    cm_objc_registerMethod("NSUserDefaults", "initWithSuiteName:", imp_ud_initSuite);
     cm_objc_registerMethod("NSUserDefaults", "registerDefaults:", imp_ud_registerDefaults);
     cm_objc_registerMethod("NSUserDefaults", "objectForKey:", imp_ud_objForKey);
     cm_objc_registerMethod("NSUserDefaults", "stringForKey:", imp_ud_objForKey);
+    cm_objc_registerMethod("NSUserDefaults", "dictionaryForKey:", imp_ud_objForKey);
+    cm_objc_registerMethod("NSUserDefaults", "arrayForKey:", imp_ud_objForKey);
+    cm_objc_registerMethod("NSUserDefaults", "dataForKey:", imp_ud_objForKey);
     cm_objc_registerMethod("NSUserDefaults", "integerForKey:", imp_ud_intForKey);
     cm_objc_registerMethod("NSUserDefaults", "boolForKey:", imp_ud_boolForKey);
     cm_objc_registerMethod("NSUserDefaults", "doubleForKey:", imp_ud_doubleForKey);
@@ -1990,6 +2009,7 @@ void foundation_register_objc_classes(void) {
     cm_objc_registerMethod("NSUserDefaults", "setObject:forKey:", imp_ud_setObj);
     cm_objc_registerMethod("NSUserDefaults", "setInteger:forKey:", imp_ud_setInt);
     cm_objc_registerMethod("NSUserDefaults", "setBool:forKey:", imp_ud_setInt);
+    cm_objc_registerMethod("NSUserDefaults", "removeObjectForKey:", imp_ud_removeObj);
     cm_objc_registerMethod("NSUserDefaults", "synchronize", imp_ud_sync);
 
     cm_objc_registerSubclass("NSNotification", "NSObject");
@@ -2165,7 +2185,20 @@ void *cm_dispatch_semaphore_create(cm_isize value) {
 cm_isize cm_dispatch_semaphore_wait(void *dsema, cm_u64 timeout) {
     cm_dispatch_sema_t *s = (cm_dispatch_sema_t *)dsema;
     if (!s || s->magic != 0x4453454Du) return -1;
-    DWORD ms = (timeout == ~0ull) ? INFINITE : (DWORD)(timeout / 1000000ull);
+    DWORD ms;
+    if (timeout == ~0ull) {
+        ms = INFINITE;
+    } else if (timeout == 0ull) {
+        ms = 0;
+    } else {
+        cm_u64 now = darwin_mach_absolute_time();
+        cm_u64 diff = (timeout > now) ? ((timeout - now) / 1000000ull) : 0ull;
+        ms = (diff > 0x7FFFFFFFull) ? 0x7FFFFFFFu : (DWORD)diff;
+    }
+    if (ms > 1000 && getenv("COMAC_OBJC_TRACE")) {
+        fprintf(stderr, "  [GCD] dispatch_semaphore_wait(%p, ms=%lu)\n", dsema, (unsigned long)ms);
+        fflush(stderr);
+    }
     DWORD r = WaitForSingleObject(s->hsem, ms);
     return (r == WAIT_OBJECT_0) ? 0 : 1;
 }

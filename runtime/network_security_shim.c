@@ -506,6 +506,19 @@ const char *cm_kSecMatchLimit           = "m_Limit";
 const char *cm_kSecMatchLimitOne        = "m_LimitOne";
 void       *cm_kSecRandomDefault        = NULL;
 
+typedef struct kc_cfstr {
+    void       *isa;
+    cm_usize    flags;
+    const char *data;
+    cm_usize    length;
+} kc_cfstr_t;
+
+static const char *const g_kc_cfstr_names[8] = {
+    "class", "genp", "svce", "acct", "v_Data", "r_Data", "m_Limit", "m_LimitOne"
+};
+static kc_cfstr_t g_kc_cfstrs[8];
+static void      *g_kc_cfstr_ptrs[8];
+
 typedef struct kc_entry {
     char     service[128];
     char     account[128];
@@ -832,14 +845,14 @@ typedef struct ns_export {
 
 static const ns_export_t g_netsec_exports[] = {
     /* Security.framework */
-    { "_kSecClass",                              (void *)&cm_kSecClass, 1 },
-    { "_kSecClassGenericPassword",               (void *)&cm_kSecClassGenericPassword, 1 },
-    { "_kSecAttrService",                        (void *)&cm_kSecAttrService, 1 },
-    { "_kSecAttrAccount",                        (void *)&cm_kSecAttrAccount, 1 },
-    { "_kSecValueData",                          (void *)&cm_kSecValueData, 1 },
-    { "_kSecReturnData",                         (void *)&cm_kSecReturnData, 1 },
-    { "_kSecMatchLimit",                         (void *)&cm_kSecMatchLimit, 1 },
-    { "_kSecMatchLimitOne",                      (void *)&cm_kSecMatchLimitOne, 1 },
+    { "_kSecClass",                              (void *)&g_kc_cfstr_ptrs[0], 1 },
+    { "_kSecClassGenericPassword",               (void *)&g_kc_cfstr_ptrs[1], 1 },
+    { "_kSecAttrService",                        (void *)&g_kc_cfstr_ptrs[2], 1 },
+    { "_kSecAttrAccount",                        (void *)&g_kc_cfstr_ptrs[3], 1 },
+    { "_kSecValueData",                          (void *)&g_kc_cfstr_ptrs[4], 1 },
+    { "_kSecReturnData",                         (void *)&g_kc_cfstr_ptrs[5], 1 },
+    { "_kSecMatchLimit",                         (void *)&g_kc_cfstr_ptrs[6], 1 },
+    { "_kSecMatchLimitOne",                      (void *)&g_kc_cfstr_ptrs[7], 1 },
     { "_kSecRandomDefault",                      (void *)&cm_kSecRandomDefault, 1 },
     { "_SecItemAdd",                             (void *)cm_SecItemAdd, 0 },
     { "_SecItemCopyMatching",                    (void *)cm_SecItemCopyMatching, 0 },
@@ -919,6 +932,13 @@ void *network_security_shim_resolve_symbol(const char *sym_name, int *out_is_dat
 void network_security_register_objc_classes(void) {
     g_shared_session = NULL;
     memset(g_keychain, 0, sizeof(g_keychain));
+    for (cm_usize i = 0; i < CM_ARRAY_LEN(g_kc_cfstr_names); ++i) {
+        g_kc_cfstrs[i].isa    = (void *)&cm_cf_constant_string_class[0];
+        g_kc_cfstrs[i].flags  = 0x7C8u;
+        g_kc_cfstrs[i].data   = g_kc_cfstr_names[i];
+        g_kc_cfstrs[i].length = strlen(g_kc_cfstr_names[i]);
+        g_kc_cfstr_ptrs[i]    = (void *)&g_kc_cfstrs[i];
+    }
 
     cm_objc_registerSubclass("NSJSONSerialization", "NSObject");
     cm_objc_registerSubclass("NSNull", "NSObject");

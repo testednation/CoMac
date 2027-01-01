@@ -208,6 +208,10 @@ static const dyld_export_t g_exports[] = {
     { "___maskrune",                  (void *)darwin_maskrune,             DYLD_KIND_FUNC },
     { "___tolower",                   (void *)darwin_tolower_rune,         DYLD_KIND_FUNC },
     { "___toupper",                   (void *)darwin_toupper_rune,         DYLD_KIND_FUNC },
+    { "_getpagesize",                 (void *)darwin_getpagesize,          DYLD_KIND_FUNC },
+    { "_getpwuid",                    (void *)darwin_getpwuid,             DYLD_KIND_FUNC },
+    { "_getpwnam",                    (void *)darwin_getpwnam,             DYLD_KIND_FUNC },
+    { "_getpwuid_r",                  (void *)darwin_getpwuid_r,           DYLD_KIND_FUNC },
 
     /* Pthreads */
     { "_pthread_create",              (void *)darwin_pthread_create,       DYLD_KIND_FUNC },
@@ -798,10 +802,11 @@ static void *emit_sysv_trampoline(dyld_state_t *ds, const char *name, void *win6
         p[o++] = 0x49; p[o++] = 0x89; p[o++] = 0xD0;
         p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF2;
         p[o++] = 0x48; p[o++] = 0x89; p[o++] = 0xF9;
-        /* movabs rax, addr; call rax; add rsp, 56; ret */
+        /* movabs rax, addr; call rax; xor edx, edx; add rsp, 56; ret */
         p[o++] = 0x48; p[o++] = 0xB8;
         memcpy(p + o, &addr, 8); o += 8;
         p[o++] = 0xFF; p[o++] = 0xD0;
+        p[o++] = 0x31; p[o++] = 0xD2;
         p[o++] = 0x48; p[o++] = 0x83; p[o++] = 0xC4; p[o++] = 0x38;
         p[o++] = 0xC3;
     }
@@ -901,6 +906,38 @@ void *dyld_resolve_symbol(void *ctx, const char *dylib_hint, const char *sym_nam
     return NULL;
 }
 
+int cm_host_image_contains(cm_u64 addr) {
+    /* Executable sections of CoMac's own image only: a guest branch into host data is a bug, not
+     * a call. */
+    static cm_u64 lo[8], hi[8];
+    static int n = -1;
+    if (n < 0) {
+        n = 0;
+        const cm_u8 *base = (const cm_u8 *)GetModuleHandleA(NULL);
+        if (!base) return 0;
+        const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
+        const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+        const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+        for (WORD i = 0; i < nt->FileHeader.NumberOfSections && n < 8; ++i) {
+            if (sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE) {
+                lo[n] = (cm_u64)(cm_usize)base + sec[i].VirtualAddress;
+                hi[n] = lo[n] + sec[i].Misc.VirtualSize;
+                n++;
+            }
+        }
+    }
+    for (int i = 0; i < n; ++i) {
+        if (addr >= lo[i] && addr < hi[i]) return 1;
+    }
+    return 0;
+}
+
+/* ___chkstk_darwin: the arm64 stack probe (size in x15, every register preserved). Guest stacks
+ * are committed host allocations, so there is nothing to touch. */
+static void arm64_chkstk_darwin(cm_arm64_frame_t *f) {
+    (void)f;
+}
+
 /* Raw symbol resolver (no x64 SysV trampoline wrapping) for the ARM64 execution engine */
 void *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym_name, int *out_is_data) {
     (void)ctx; (void)dylib_hint;
@@ -917,6 +954,21 @@ void *dyld_resolve_raw_symbol(void *ctx, const char *dylib_hint, const char *sym
     }
     if (strncmp(sym_name, "_objc_msgSend$", 14) == 0) {
         return (void *)cm_objc_msgSend_sysv;
+    }
+
+    if (strcmp(sym_name, "___chkstk_darwin") == 0) {
+        if (out_is_data) *out_is_data = 2;
+        return (void *)arm64_chkstk_darwin;
+    }
+
+    /* ABI-laid-out Swift runtime for ARM64 guests takes precedence over the x64-era tables */
+    {
+        int abi_kind = 0;
+        void *abi_ptr = swift_abi_resolve_arm64(sym_name, &abi_kind);
+        if (abi_ptr) {
+            if (out_is_data) *out_is_data = abi_kind;
+            return abi_ptr;
+        }
     }
 
     for (cm_usize i = 0; i < CM_ARRAY_LEN(g_exports); ++i) {

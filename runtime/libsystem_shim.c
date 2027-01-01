@@ -43,6 +43,102 @@ cm_i32 darwin_toupper_rune(cm_i32 c) {
     return darwin_DefaultRuneLocale.__mapupper[c];
 }
 
+typedef struct darwin_passwd {
+    char   *pw_name;
+    char   *pw_passwd;
+    cm_u32  pw_uid;
+    cm_u32  pw_gid;
+    cm_i64  pw_change;
+    char   *pw_class;
+    char   *pw_gecos;
+    char   *pw_dir;
+    char   *pw_shell;
+    cm_i64  pw_expire;
+} darwin_passwd_t;
+
+static darwin_passwd_t g_darwin_pw;
+static char            g_darwin_pw_name[64];
+static char            g_darwin_pw_dir[512];
+
+static void fill_darwin_pw_strings(const char *name_override, char *out_name, cm_usize ncap,
+                                   char *out_dir, cm_usize dcap) {
+    const char *u = name_override;
+    if (!u || !u[0]) u = getenv("USERNAME");
+    if (!u || !u[0]) u = getenv("USER");
+    if (!u || !u[0]) u = "user";
+    snprintf(out_name, ncap, "%s", u);
+
+    const char *h = getenv("USERPROFILE");
+    if (!h || !h[0]) h = getenv("HOME");
+    if (!h || !h[0]) h = "C:\\Users\\Public";
+    snprintf(out_dir, dcap, "%s", h);
+    for (char *p = out_dir; *p; ++p) {
+        if (*p == '\\') *p = '/';
+    }
+}
+
+cm_i32 darwin_getpagesize(void) { return 4096; }
+
+void *darwin_getpwuid(cm_u32 uid) {
+    fill_darwin_pw_strings(NULL, g_darwin_pw_name, sizeof(g_darwin_pw_name),
+                           g_darwin_pw_dir, sizeof(g_darwin_pw_dir));
+    memset(&g_darwin_pw, 0, sizeof(g_darwin_pw));
+    g_darwin_pw.pw_name   = g_darwin_pw_name;
+    g_darwin_pw.pw_passwd = "*";
+    g_darwin_pw.pw_uid    = uid ? uid : 501u;
+    g_darwin_pw.pw_gid    = 20u;
+    g_darwin_pw.pw_class  = "";
+    g_darwin_pw.pw_gecos  = g_darwin_pw_name;
+    g_darwin_pw.pw_dir    = g_darwin_pw_dir;
+    g_darwin_pw.pw_shell  = "/bin/zsh";
+    return &g_darwin_pw;
+}
+
+void *darwin_getpwnam(const char *name) {
+    fill_darwin_pw_strings(name, g_darwin_pw_name, sizeof(g_darwin_pw_name),
+                           g_darwin_pw_dir, sizeof(g_darwin_pw_dir));
+    memset(&g_darwin_pw, 0, sizeof(g_darwin_pw));
+    g_darwin_pw.pw_name   = g_darwin_pw_name;
+    g_darwin_pw.pw_passwd = "*";
+    g_darwin_pw.pw_uid    = 501u;
+    g_darwin_pw.pw_gid    = 20u;
+    g_darwin_pw.pw_class  = "";
+    g_darwin_pw.pw_gecos  = g_darwin_pw_name;
+    g_darwin_pw.pw_dir    = g_darwin_pw_dir;
+    g_darwin_pw.pw_shell  = "/bin/zsh";
+    return &g_darwin_pw;
+}
+
+cm_i32 darwin_getpwuid_r(cm_u32 uid, void *pwd_in, char *buf, cm_usize bufsize, void **result) {
+    if (result) *result = NULL;
+    if (!pwd_in || !buf || bufsize < 64u) return 34; /* ERANGE */
+    darwin_passwd_t *pw = (darwin_passwd_t *)pwd_in;
+    char tmp_name[64], tmp_dir[512];
+    fill_darwin_pw_strings(NULL, tmp_name, sizeof(tmp_name), tmp_dir, sizeof(tmp_dir));
+    cm_usize nlen = strlen(tmp_name) + 1u;
+    cm_usize dlen = strlen(tmp_dir) + 1u;
+    const char *sh = "/bin/zsh";
+    cm_usize slen = strlen(sh) + 1u;
+    if (nlen + dlen + slen + 4u > bufsize) return 34; /* ERANGE */
+    char *p = buf;
+    memcpy(p, tmp_name, nlen); char *p_name = p; p += nlen;
+    memcpy(p, tmp_dir, dlen);  char *p_dir  = p; p += dlen;
+    memcpy(p, sh, slen);       char *p_sh   = p; p += slen;
+    p[0] = '*'; p[1] = '\0';   char *p_star = p; p += 2;
+    p[0] = '\0';               char *p_emp  = p;
+    memset(pw, 0, sizeof(*pw));
+    pw->pw_name   = p_name;
+    pw->pw_passwd = p_star;
+    pw->pw_uid    = uid ? uid : 501u;
+    pw->pw_gid    = 20u;
+    pw->pw_class  = p_emp;
+    pw->pw_gecos  = p_name;
+    pw->pw_dir    = p_dir;
+    pw->pw_shell  = p_sh;
+    if (result) *result = pw;
+    return 0;
+}
+
 void libsystem_init_streams(void) {
     darwin_stdinp  = (void *)stdin;
     darwin_stdoutp = (void *)stdout;

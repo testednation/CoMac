@@ -282,10 +282,12 @@ static int resolve_sym_for_image(coxnu_kernel_t *k, coxnu_image_t *img,
     int is_data = 0;
     void *raw = k->resolve_raw_sym ? k->resolve_raw_sym(k->dyld_ctx, dylib_hint, sym_name, &is_data) : NULL;
     if (raw) {
-        if (is_data) {
+        if (is_data == 1) {
             *out_val = (cm_u64)((cm_i64)(cm_usize)raw + addend);
         } else {
-            *out_val = coxnu_arm64_register_import(img, sym_name, raw, addend);
+            *out_val = coxnu_arm64_register_import_abi(img, sym_name, raw, addend,
+                                                       is_data == 2 ? COXNU_ARM64_ABI_FRAME
+                                                                    : COXNU_ARM64_ABI_C);
         }
         return (*out_val != 0);
     }
@@ -294,6 +296,15 @@ static int resolve_sym_for_image(coxnu_kernel_t *k, coxnu_image_t *img,
     if (gp) {
         *out_val = (cm_u64)((cm_i64)(cm_usize)gp + addend);
         return 1;
+    }
+    /* Diagnostic only: COMAC_TRAP_MISSING=1 binds a missing import to a sentinel that halts with
+     * the symbol's name when it is called (never enabled by default; loads otherwise refuse it). */
+    {
+        const char *trap_env = getenv("COMAC_TRAP_MISSING");
+        if (trap_env && trap_env[0] == '1') {
+            *out_val = coxnu_arm64_register_import(img, sym_name, NULL, addend);
+            return (*out_val != 0);
+        }
     }
     return 0;
 }
@@ -2136,6 +2147,8 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
     if (st->sys_lib_count > 20) printf("    ... (+%u more)\n", st->sys_lib_count - 20);
 
     printf("  Missing symbols    :\n");
+    const char *audit_all_env = getenv("COMAC_AUDIT_ALL");
+    cm_u32 miss_limit = (audit_all_env && audit_all_env[0] == '1') ? 0xFFFFFFFFu : 32u;
     for (cm_u32 i = 0; i < st->imported_syms.count; ++i) {
         const char *sym = st->imported_syms.items[i];
         if (audit_set_contains(&st->guest_exports, sym)) { by_guest++; continue; }
@@ -2144,10 +2157,10 @@ cm_i32 coxnu_macho_audit(coxnu_kernel_t *k, const char *host_path) {
             continue;
         }
         missing++;
-        if (missing <= 32) printf("    [MISSING] %s\n", sym);
+        if (missing <= miss_limit) printf("    [MISSING] %s\n", sym);
     }
     if (missing == 0) printf("    (none - 100%% of imported symbols resolved!)\n");
-    else if (missing > 32) printf("    ... (+%u more missing symbols)\n", missing - 32);
+    else if (missing > miss_limit) printf("    ... (+%u more missing symbols)\n", missing - miss_limit);
 
     cm_u32 total = by_shim + by_guest + missing;
     double pct = total ? (100.0 * (double)(by_shim + by_guest) / (double)total) : 100.0;

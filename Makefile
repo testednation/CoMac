@@ -21,6 +21,7 @@ CORE_SRCS := \
 	runtime/nib_shim.c \
 	runtime/cxx_shim.c \
 	runtime/swift_shim.c \
+	runtime/swift_abi.c \
 	runtime/swiftui_shim.c \
 	runtime/network_security_shim.c \
 	runtime/coregraphics_shim.c \
